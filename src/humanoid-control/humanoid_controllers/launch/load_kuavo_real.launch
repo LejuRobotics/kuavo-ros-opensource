@@ -52,10 +52,18 @@
     <!-- SG100 optional command filter parameter. -->
     <arg name="sg100_cmd_filter_alpha" default="0.2"/>
     <!-- 位置模式 PID。驱动先读这些参数，缺省才用代码里的同一组值。 -->
+    <arg name="sg100_test_profile" default="false" />
+    <arg name="sg100_left_port" default="$(eval '/dev/lefthand' if arg('sg100_test_profile') else '/dev/LJ485A')" />
+    <arg name="sg100_right_port" default="$(eval '/dev/righthand' if arg('sg100_test_profile') else '/dev/LJ485B')" />
+    <arg name="sg100_baudrate" default="1000000" />
+    <arg name="sg100_startup_grip" default="$(eval not arg('sg100_test_profile'))" />
+    <arg name="sg100_output_limit_units" default="$(eval 'sdk' if arg('sg100_test_profile') else 'normalized')" />
+    <arg name="sg100_init_retry" default="true" />
+    <arg name="sg100_init_retry_interval" default="5.0" />
     <arg name="sg100_kp" default="10.0"/>
     <arg name="sg100_ki" default="0.0"/>
-    <arg name="sg100_kd" default="0.02"/>
-    <arg name="sg100_output_limit" default="0.5"/>
+    <arg name="sg100_kd" default="$(eval '0.2' if arg('sg100_test_profile') else '0.02')"/>
+    <arg name="sg100_output_limit" default="$(eval '0.6' if arg('sg100_test_profile') else '0.5')"/>
 
     <!-- 如需使用手柄搬箱子和走楼梯，需要设置为 false -->
     <arg name="joy_execute_action" default="true"/>
@@ -151,9 +159,13 @@
     <param name="/timeout_warning_ms" value="20"/>
 
     <!-- SG100 hand params -->
-    <param name="sg100_left_port" value="/dev/LJ485A" />
-    <param name="sg100_right_port" value="/dev/LJ485B" />
-    <param name="sg100_baudrate" value="1000000" />
+    <param name="sg100_startup_grip" value="$(arg sg100_startup_grip)" />
+    <param name="sg100_output_limit_units" value="$(arg sg100_output_limit_units)" />
+    <param name="sg100_init_retry" value="$(arg sg100_init_retry)" />
+    <param name="sg100_init_retry_interval" value="$(arg sg100_init_retry_interval)" />
+    <param name="sg100_left_port" value="$(arg sg100_left_port)" />
+    <param name="sg100_right_port" value="$(arg sg100_right_port)" />
+    <param name="sg100_baudrate" value="$(arg sg100_baudrate)" />
     <param name="sg100_control_rate" value="100.0" />
     <param name="sg100_publish_joint_states" value="true" />
     <param name="sg100_cmd_filter_alpha" value="$(arg sg100_cmd_filter_alpha)" />
@@ -523,4 +535,5 @@
       </include>
     </group>
 
+    <param name="/sg100/test_profile" type="bool" value="$(arg sg100_test_profile)" />
 </launch>

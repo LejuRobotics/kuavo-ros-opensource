@@ -232,6 +232,13 @@
   <param name="/pinocchio_deployment/LEGACY_NORMAL_QUICK_SWITCH" value="DISABLED" type="str" />
   <param name="/pinocchio_deployment/IK_PIPELINE" value="PINOCCHIO_VELOCITY" type="str" />
   <arg name="ee_type" default="auto" />
+  <arg name="sg100_test_profile" default="false" />
+  <arg name="sg100_left_port" default="$(eval '/dev/lefthand' if arg('sg100_test_profile') else '/dev/LJ485A')" />
+  <arg name="sg100_right_port" default="$(eval '/dev/righthand' if arg('sg100_test_profile') else '/dev/LJ485B')" />
+  <arg name="sg100_baudrate" default="1000000" />
+  <arg name="sg100_startup_grip" default="$(eval not arg('sg100_test_profile'))" />
+  <arg name="sg100_init_retry" default="true" />
+  <arg name="sg100_init_retry_interval" default="5.0" />
   <arg name="sg100_kp" default="10" />
   <arg name="sg100_kd" default="0.2" />
   <arg name="sg100_output_limit" default="0.6" />
@@ -245,9 +252,12 @@
   <group if="$(arg use_custom_arm_prepare)">
     <rosparam command="load" file="$(find humanoid_controllers)/config/arm_prepare_pose.yaml" ns="arm_prepare" />
   </group>
-  <param name="sg100_left_port" value="/dev/LJ485A" />
-  <param name="sg100_right_port" value="/dev/LJ485B" />
-  <param name="sg100_baudrate" value="1000000" />
+  <param name="sg100_startup_grip" value="$(arg sg100_startup_grip)" />
+  <param name="sg100_init_retry" value="$(arg sg100_init_retry)" />
+  <param name="sg100_init_retry_interval" value="$(arg sg100_init_retry_interval)" />
+  <param name="sg100_left_port" value="$(arg sg100_left_port)" />
+  <param name="sg100_right_port" value="$(arg sg100_right_port)" />
+  <param name="sg100_baudrate" value="$(arg sg100_baudrate)" />
   <param name="sg100_control_rate" value="100.0" />
   <param name="sg100_publish_joint_states" value="true" />
   <param name="sg100_cmd_filter_alpha" value="$(arg sg100_cmd_filter_alpha)" />
@@ -291,4 +301,5 @@
   <param name="/referenceFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/reference.info" />
   <param name="/gaitCommandFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/gait.info" />
   <param name="/dynamicQrFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/mpc/dynamic_qr.info" />
+    <param name="/sg100/test_profile" type="bool" value="$(arg sg100_test_profile)" />
 </launch>

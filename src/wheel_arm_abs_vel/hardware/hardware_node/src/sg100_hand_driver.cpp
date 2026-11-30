@@ -367,6 +367,7 @@ int SG100HandROSNode::getHandJointsNum() const {
 }
 
 void SG100HandROSNode::shutdown() {
+    joint_limit_timer_.stop();
     gesture_.reset();
     if (!is_running_ && !sdk_initialized_) return;
 
@@ -400,6 +401,7 @@ void SG100HandROSNode::shutdown() {
 }
 
 void SG100HandROSNode::setupROSInterfaces() {
+    setupJointLimitMonitor();
     // Subscribe to hand commands
     cmd_sub_ = nh_.subscribe("/sg100_hand_command", 256,
                              &SG100HandROSNode::handCommandCallback, this);
@@ -1344,6 +1346,7 @@ void SG100HandROSNode::publishState() {
                               warnings.c_str());
         }
     }
+    checkJointPositionLimits();
     state_pub_.publish(state_msg);
 
     // Publish filtered command (the exact values sent to SDK this cycle, after low-pass filtering)

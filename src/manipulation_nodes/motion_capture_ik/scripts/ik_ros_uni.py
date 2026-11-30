@@ -741,7 +741,8 @@ class IkRos:
         self._sg100_pending_dir = 0
         self._sg100_pending_start = 0.0
         self._sg100_debounce = False
-        self._sg100_confirm_sec = 0.8
+        self._sg100_test_profile = rospy.get_param("/sg100/test_profile", False)
+        self._sg100_confirm_sec = 0.3 if self._sg100_test_profile else 0.8
         self._sg100_step_warn_time = 0.0
         self._sg100_frozen_trigger = (0.0, 0.0)
         if self.end_effector_type == HEIMAN:
@@ -2973,7 +2974,7 @@ class IkRos:
         """
         if joy is None or self._sg100_trigger_pub is None:
             return
-        y_pressed = bool(joy.left_second_button_pressed)
+        y_pressed = not getattr(self, "_sg100_test_profile", False) and joy.left_second_button_pressed
         if y_pressed and not self.__button_y_last:
             self.__freeze_finger = not self.__freeze_finger
             self._sg100_pending_dir = 0
@@ -3014,13 +3015,14 @@ class IkRos:
             self._sg100_pending_dir = 0
             self._sg100_debounce = False
             return
-        if x or pressed or (a and b) or not neutral:
+        modifier, other = (x, y) if getattr(self, "_sg100_test_profile", False) else (y, x)
+        if other or pressed or (a and b) or not neutral:
             self._sg100_pending_dir = 0
             self._sg100_debounce = True
             return
         if self._sg100_debounce:
             return
-        if not y or a == b:
+        if not modifier or a == b:
             self._sg100_pending_dir = 0
             return
         direction = 1 if a else -1

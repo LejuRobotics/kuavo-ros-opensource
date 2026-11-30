@@ -62,6 +62,18 @@ class LegacyGate:
 
 
 class GestureTouchTest(unittest.TestCase):
+    def test_test_profile_uses_x_and_confirms_once_after_300ms(self):
+        legacy = LegacyGate()
+        legacy._sg100_test_profile = True
+        legacy._sg100_confirm_sec = .3
+        for gate in (legacy, module.GestureTouchGate(True), incremental_module.GestureTouchGate(True)):
+            sample = packet(left_first_button_touched=True, left_second_button_touched=False)
+            self.assertEqual(gate.update(sample, True, 1.0), 0)
+            for now in (1.1, 1.2, 1.29):
+                self.assertEqual(gate.update(sample, True, now), 0)
+            self.assertEqual(gate.update(sample, True, 1.31), 1)
+            self.assertEqual(gate.update(sample, True, 2.0), 0)
+
     def gates(self):
         return (module.GestureTouchGate(), incremental_module.GestureTouchGate(), LegacyGate())
 
@@ -152,7 +164,7 @@ class LegacyHandRoutingTest(unittest.TestCase):
         def step(direction, side):
             requests.append((direction, side))
             return NS(success=True, current_id=3)
-        ros = NS(Publisher=lambda *a, **kw: NS(publish=messages.append),
+        ros = NS(get_param=lambda name, default: default, Publisher=lambda *a, **kw: NS(publish=messages.append),
                  ServiceProxy=lambda *a: step, loginfo=lambda *a: None,
                  logerr=lambda *a: None, ServiceException=RuntimeError)
         node = NS(robot_type=robot_type, end_effector_type=end_effector_type)

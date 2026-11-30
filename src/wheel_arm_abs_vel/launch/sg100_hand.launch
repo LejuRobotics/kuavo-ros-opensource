@@ -1,6 +1,7 @@
 <launch>
-  <arg name="left_port" default="/dev/LJ485A" />
-  <arg name="right_port" default="/dev/LJ485B" />
+  <arg name="sg100_test_profile" default="false" />
+  <arg name="left_port" default="$(eval '/dev/lefthand' if arg('sg100_test_profile') else '/dev/LJ485A')" />
+  <arg name="right_port" default="$(eval '/dev/righthand' if arg('sg100_test_profile') else '/dev/LJ485B')" />
   <arg name="baudrate" default="1000000" />
   <arg name="start_driver" default="true" />
   <arg name="start_mapper_bridge" default="false" />
@@ -19,4 +20,5 @@
     <param name="sg100_output_limit" value="$(arg sg100_output_limit)" />
   </node>
   <node pkg="wheel_arm_abs_vel" type="sg100_mapper_bridge" name="sg100_mapper_bridge" if="$(arg start_mapper_bridge)" output="screen" required="true" />
+    <param name="/sg100/test_profile" type="bool" value="$(arg sg100_test_profile)" />
 </launch>

@@ -642,6 +642,8 @@ namespace humanoid_controller
     double transport_base_height_{0.7};  // 搬运躯干高度(m)，低于正常 MPC 站高以降低重心
     double standupTime_{0.0};
     double pull_up_trigger_time_{0.0};  // 拉起保护触发时间
+    bool pull_up_below_threshold_{false};  // 滤波支撑力是否持续低于拉起阈值
+    double pull_up_below_since_{0.0};  // 滤波支撑力开始低于阈值的时刻
     double arm_mode_sync_time_{0.0};  // 手臂模式同步完成的时间（当前模式切换到期望模式的时间）
     std::shared_ptr<WbcBase> standUpWbc_;
     std::shared_ptr<WbcBase> sitDownWbc_;

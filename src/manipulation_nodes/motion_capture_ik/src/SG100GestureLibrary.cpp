@@ -34,6 +34,39 @@ bool parseCurve(const YAML::Node& node, std::vector<CurvePoint>& out) {
   return true;
 }
 
+// Position-only beta rows: [trigger_percent, joint_1_rad, ..., joint_11_rad].
+// beta interprets exactly three rows as mode/init/travel, not three positions;
+// reject that ambiguous force-control layout until it has a dedicated adapter.
+// Convert positions only; never infer degrees, gains or force-control modes.
+bool parseActionList(const YAML::Node& node, CurveGesture& gesture) {
+  if (!node.IsSequence() || node.size() < 2 || node.size() == 3 || gesture.name.empty()) {
+    return false;
+  }
+  gesture.joints.resize(SG100_HAND_CMD_DOF);
+  for (const YAML::Node& row : node) {
+    if (!row.IsSequence() || row.size() != SG100_HAND_CMD_DOF + 1) {
+      return false;
+    }
+    const float trigger = row[0].as<float>();
+    if (!std::isfinite(trigger) || trigger < 0.0f || trigger > 100.0f) {
+      return false;
+    }
+    for (int joint = 0; joint < SG100_HAND_CMD_DOF; ++joint) {
+      const float position = row[joint + 1].as<float>();
+      if (!std::isfinite(position)) {
+        return false;
+      }
+      gesture.joints[joint].position.push_back({trigger, position});
+    }
+  }
+  for (const JointCurves& joint : gesture.joints) {
+    if (!validateCurve(joint.position)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool validateCurve(const std::vector<CurvePoint>& curve) {
@@ -77,6 +110,7 @@ float sampleCurve(const std::vector<CurvePoint>& curve, float trig_pct) {
 
 bool SG100GestureLibrary::load(const std::string& yaml_path) {
   gestures_.clear();
+  loaded_path_.clear();
 
   YAML::Node root;
   try {
@@ -99,6 +133,31 @@ bool SG100GestureLibrary::load(const std::string& yaml_path) {
     CurveGesture g;
     if (const YAML::Node& n = item["name"]) {
       g.name = n.as<std::string>("");
+    }
+
+    if (const YAML::Node& actions = item["action_list"]) {
+      bool valid = true;
+      // Reject ambiguous entries instead of silently ignoring control fields.
+      for (const char* field : kFields) {
+        if (item[field]) valid = false;
+      }
+      try {
+        valid = valid && parseActionList(actions, g);
+      } catch (const YAML::Exception&) {
+        valid = false;
+      }
+      if (!valid) {
+        ROS_ERROR("[SG100GestureLibrary] Invalid action_list in %s, gesture '%s': "
+                  "expected named, finite [0..100, 11 joint radians] rows covering "
+                  "0 to 100 in order, without curve-format fields. Beta three-row hybrid "
+                  "and negative-tag force rows are unsupported; library disabled",
+                  yaml_path.c_str(), g.name.c_str());
+        // Dropping a bad entry would renumber the remaining gesture IDs.
+        gestures_.clear();
+        return false;
+      }
+      gestures_.push_back(std::move(g));
+      continue;
     }
 
     bool missing = false;
@@ -189,7 +248,8 @@ bool SG100GestureLibrary::load(const std::string& yaml_path) {
 std::size_t SG100GestureLibrary::modeCount() const { return gestures_.size(); }
 
 bool SG100GestureLibrary::buildTarget(int key_mode, float trigger,
-                                      SG100HandPose& out) const {
+                                      SG100HandPose& out,
+                                      const SG100CommandParameters* defaults) const {
   if (gestures_.empty()) {
     return false;
   }
@@ -198,19 +258,21 @@ bool SG100GestureLibrary::buildTarget(int key_mode, float trigger,
     mode = 0;
   }
   return buildCurveTarget(gestures_[static_cast<std::size_t>(mode)], trigger,
-                          out);
+                          out, defaults);
 }
 
 bool SG100GestureLibrary::buildCurveTarget(const CurveGesture& gesture,
                                            float trigger,
-                                           SG100HandPose& out) const {
+                                           SG100HandPose& out,
+                                      const SG100CommandParameters* defaults) const {
+  if (defaults && !defaults->valid()) return false;
   const float trig_pct = clampToRange(trigger * 100.0, 0.0, 100.0);
   const int dof = static_cast<int>(gesture.joints.size());
 
   bool has_torque = false;
-  bool has_kp = false;
-  bool has_kd = false;
-  bool has_ol = false;
+  bool has_kp = defaults != nullptr;
+  bool has_kd = defaults != nullptr;
+  bool has_ol = defaults != nullptr;
   for (const JointCurves& jc : gesture.joints) {
     if (!jc.torque_ff.empty()) has_torque = true;
     if (!jc.kp.empty()) has_kp = true;
@@ -247,9 +309,12 @@ bool SG100GestureLibrary::buildCurveTarget(const CurveGesture& gesture,
     }
 
     out.torque_ff[i] = has_torque ? sampleCurve(jc.torque_ff, trig_pct) : 0.0f;
-    if (has_kp) out.kp[i] = sampleCurve(jc.kp, trig_pct);
-    if (has_kd) out.kd[i] = sampleCurve(jc.kd, trig_pct);
-    if (has_ol) out.output_limit[i] = sampleCurve(jc.output_limit, trig_pct);
+    if (has_kp) out.kp[i] = defaults && jc.kp.empty()
+        ? defaults->kp : sampleCurve(jc.kp, trig_pct);
+    if (has_kd) out.kd[i] = defaults && jc.kd.empty()
+        ? defaults->kd : sampleCurve(jc.kd, trig_pct);
+    if (has_ol) out.output_limit[i] = defaults && jc.output_limit.empty()
+        ? defaults->output_limit : sampleCurve(jc.output_limit, trig_pct);
   }
 
   out.has_force_control = any_force;

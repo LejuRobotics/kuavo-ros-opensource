@@ -27,13 +27,13 @@ void SG100VrGestureClient::stop() {
 }
 
 void SG100VrGestureClient::start() {
+  nh_.param("/sg100/test_profile", test_profile_, false);
   trigger_pub_ = nh_.advertise<std_msgs::Float32MultiArray>(kSg100TriggerTopic, 10);
   step_client_ = nh_.serviceClient<kuavo_msgs::SG100StepGesture>("/sg100/vr_step_gesture");
   stop_.store(false);
   thread_ = std::thread(&SG100VrGestureClient::loop, this);
   ROS_INFO("[SG100VrGestureClient] publishing %s, stepping via /sg100/vr_step_gesture; "
-           "press Y to lock/unlock the current trigger",
-           kSg100TriggerTopic);
+           "%s", kSg100TriggerTopic, test_profile_ ? "X+A/B: 0.3 s" : "Y+A/B: 0.8 s; press Y to lock/unlock");
 }
 
 void SG100VrGestureClient::loop() {
@@ -66,7 +66,7 @@ void SG100VrGestureClient::loop() {
     }
     // 与 Drake 绝对式一致：左手 Y 按下沿锁定当前扳机，再按一次解除。
     // 锁定期间不再切手势，并继续发布按下瞬间的值，避免松手。
-    const bool y_pressed = vr_.left_second_pressed && vr_.left_second_pressed();
+    const bool y_pressed = !test_profile_ && vr_.left_second_pressed && vr_.left_second_pressed();
     if (y_pressed && !y_pressed_last_) {
       finger_locked_ = !finger_locked_;
       pending_dir_ = 0;
@@ -113,13 +113,15 @@ void SG100VrGestureClient::checkVrGestureSwitch() {
     debounce_ = false;
     return;
   }
-  if (x || pressed || (a && b) || !vr_.sticks_neutral()) {
+  const bool modifier = test_profile_ ? x : y;
+  const bool other = test_profile_ ? y : x;
+  if (other || pressed || (a && b) || !vr_.sticks_neutral()) {
     pending_dir_ = 0;
     debounce_ = true;
     return;
   }
   if (debounce_) return;
-  if (!y || a == b) {
+  if (!modifier || a == b) {
     pending_dir_ = 0;
     return;
   }
@@ -131,7 +133,7 @@ void SG100VrGestureClient::checkVrGestureSwitch() {
     return;
   }
 
-  if ((now - pending_start_).toSec() < kConfirmDelaySec) {
+  if ((now - pending_start_).toSec() < (test_profile_ ? 0.3 : kConfirmDelaySec)) {
     return;
   }
 

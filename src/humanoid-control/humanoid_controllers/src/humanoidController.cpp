@@ -5787,20 +5787,52 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       // 发布拉起保护启用状态
       ros_logger_->publishValue("/state_estimate/enable_pull_up", enable_pull_up);
 
+      bool pull_up_checked = false;
       bool new_pull_up_state = false;
+      bool force_below_threshold = false;
       if (enable_pull_up)
       {
         new_pull_up_state = stateEstimate_->checkPullUp(pull_up_force_threshold_);
+        pull_up_checked = true;
+        force_below_threshold = stateEstimate_->isPullUpSampleBelowThreshold();
       }
+      // 确认计时看本拍滤波力，不看 checkPullUp 的窗口锁存。
+      // 窗口在真假混合时会一直返回上一轮结果，短时低力后再在阈值附近波动也会被累加到 0.30 秒。
+      // 力回到阈值以上，或本拍没有做拉起检测，都重新计时。
+      constexpr double kPullUpConfirmSec = 0.30;
+      if (pull_up_checked && force_below_threshold)
+      {
+        if (!pull_up_below_threshold_)
+        {
+          pull_up_below_threshold_ = true;
+          pull_up_below_since_ = currentObservation_.time;
+        }
+      }
+      else
+      {
+        pull_up_below_threshold_ = false;
+      }
+      const bool pull_up_confirmed = pull_up_checked && force_below_threshold && pull_up_below_threshold_ &&
+                                     (currentObservation_.time - pull_up_below_since_ >= kPullUpConfirmSec);
+
       ros_logger_->publishValue("/state_estimate/pull_up_state", isPullUp_);
-      if (enable_pull_up &&  new_pull_up_state && !isPullUp_)
+      if (pull_up_confirmed && !isPullUp_)
       {
         ROS_WARN_STREAM("Pull up detected");
         isPullUp_ = true;
         setPullUpState_=true;
         pull_up_trigger_time_ = currentObservation_.time;  // 记录触发时间
         ROS_WARN_STREAM("now Contact Force: " << contactForce_[2]+contactForce_[8] <<
-                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81);
+                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81 <<
+                        ", low-force held for " << (currentObservation_.time - pull_up_below_since_) << " s");
+      }
+      else if (isPullUp_ && pull_up_checked && !new_pull_up_state)
+      {
+        // 支撑力在急停前恢复，说明是下蹲卸载而不是被拎起，解除锁存。
+        ROS_WARN_STREAM("Pull up cleared: contact force recovered before protection action");
+        isPullUp_ = false;
+        setPullUpState_ = false;
+        pull_up_below_threshold_ = false;
       }
       else if (isPullUp_ && (currentObservation_.time - pull_up_trigger_time_ > 2.0))
       {

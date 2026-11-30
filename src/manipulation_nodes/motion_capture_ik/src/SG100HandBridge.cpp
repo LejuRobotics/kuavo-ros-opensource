@@ -48,7 +48,10 @@ kuavo_msgs::SG100Curve fromCurve(const std::vector<CurvePoint>& curve) {
 
 }  // namespace
 
-SG100HandBridge::SG100HandBridge(ros::NodeHandle& nh) : nh_(nh), gesture_nh_(nh) {
+SG100HandBridge::SG100HandBridge(ros::NodeHandle& nh) : SG100HandBridge(nh, nullptr) {}
+
+SG100HandBridge::SG100HandBridge(ros::NodeHandle& nh, const ros::NodeHandle* parameter_nh)
+    : nh_(nh), gesture_nh_(nh), parameter_nh_(parameter_nh ? *parameter_nh : nh) {
   gesture_nh_.setCallbackQueue(&callback_queue_);
 }
 
@@ -145,6 +148,9 @@ bool SG100HandBridge::onUseVrControl(std_srvs::SetBool::Request& req,
 }
 
 void SG100HandBridge::start() {
+  std::string units;
+  parameter_nh_.param<std::string>("sg100_output_limit_units", units, "normalized");
+  sdk_command_defaults_ = units == "sdk";
   { std::lock_guard<std::mutex> lock(gate_mutex_); gate_ = SG100BridgeGate{}; }
   last_trigger_received_.store(0.0);
   nh_.param("/sg100/service_progress", service_progress_, 0.0);
@@ -207,8 +213,10 @@ void SG100HandBridge::start() {
   }
 
   // 限位就绪后再加载手势库(避免为一次注定失败的启动做无用功)
-  const std::string gesture_dir =
-      ros::package::getPath("motion_capture_ik") + "/config";
+  std::string gesture_dir;
+  const bool test_profile = nh_.param<bool>("/sg100/test_profile", false);
+  nh_.param<std::string>("/sg100/gesture_dir", gesture_dir,
+                         ros::package::getPath("motion_capture_ik") + (test_profile ? "/config/sg100_test" : "/config"));
   const std::string left_path = gesture_dir + "/sg100_left_gesture.yaml";
   const std::string right_path = gesture_dir + "/sg100_right_gesture.yaml";
 
@@ -290,6 +298,13 @@ void SG100HandBridge::publishLoop() {
     const float right_trigger =
         std::max(0.0f, std::min(1.0f, right_trigger_.load()));
 
+    SG100CommandParameters defaults;
+    if (sdk_command_defaults_) {
+      parameter_nh_.getParamCached("sg100_kp", defaults.kp);
+      parameter_nh_.getParamCached("sg100_kd", defaults.kd);
+      parameter_nh_.getParamCached("sg100_output_limit", defaults.output_limit);
+    }
+    const auto* command_defaults = sdk_command_defaults_ ? &defaults : nullptr;
     const int key_mode = key_mode_.load();
     bool command_left = left_enabled_, command_right = right_enabled_;
 
@@ -308,10 +323,10 @@ void SG100HandBridge::publishLoop() {
 
       ok_left = !command_left || left_lib_.buildTarget(
           service_control ? service_left_mode_ : key_mode,
-          service_control ? service_progress_ : left_trigger, left_pose);
+          service_control ? service_progress_ : left_trigger, left_pose, command_defaults);
       ok_right = !command_right || right_lib_.buildTarget(
           service_control ? service_right_mode_ : key_mode,
-          service_control ? service_progress_ : right_trigger, right_pose);
+          service_control ? service_progress_ : right_trigger, right_pose, command_defaults);
       if (ok_left && ok_right &&
           (!command_left || left_pose.positions.size() ==
               static_cast<std::size_t>(HighlyDynamic::SG100_HAND_CMD_DOF)) &&
@@ -341,7 +356,7 @@ void SG100HandBridge::publishLoop() {
     cmd.control_mode = kuavo_msgs::SG100HandCommand::MODE_JOINT_POSITION;
 
     // 力控/阻抗 per-joint 字段仅在 hybrid 手势时填充；否则留空走全局位置控制。
-    if (left_pose.has_force_control || right_pose.has_force_control) {
+    if (sdk_command_defaults_ || left_pose.has_force_control || right_pose.has_force_control) {
       const std::size_t dof =
           static_cast<std::size_t>(HighlyDynamic::SG100_HAND_CMD_DOF);
       cmd.left_hand_control_mode = left_pose.modes;
