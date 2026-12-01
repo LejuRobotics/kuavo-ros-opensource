@@ -250,10 +250,10 @@ namespace humanoid_controller
 
     loadEigenMatrix("defaultJointState", defalutJointPosRL_);
 
-    // The v55 SOFT policy infers locomotion from measured joint angles and velocities.
+    // v55 and v57 share the angle-guided SOFT policy.
     int robot_version = 0;
     nh_.param("/robot_version", robot_version, 0);
-    use_arm_angle_policy_ = robot_version == 55 &&
+    use_arm_angle_policy_ = (robot_version == 55 || robot_version == 57) &&
         getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER &&
         jointNum_ == 12 && waistNum_ == 1 && jointArmNum_ == 14;
 
@@ -2001,7 +2001,7 @@ namespace humanoid_controller
       for (int i = 0; i < static_cast<int>(output_buf_length); ++i)
         action[i] = output_buf[i];
 
-      // The v55 SOFT actor reads its raw actions back in the next observation.
+      // The angle-guided SOFT actor reads its raw actions back in the next observation.
       if (use_arm_angle_policy_)
         previous_raw_policy_action_ = action;
       clip(action, clipActions_);
