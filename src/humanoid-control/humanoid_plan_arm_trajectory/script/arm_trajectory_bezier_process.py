@@ -1921,11 +1921,19 @@ class ArmTrajectoryBezierDemo:
                 elif self.keep_arm_pose:
                     rospy.loginfo("After the action playback is complete, keep arm pose at the last tact frame")
                     self.keep_arm_pose = False  # 一次性语义，用完即清，避免污染后续其他入口的动作
-                    self._finish_action(2)
-                    # kuavodevlab#4415: 保持最后一帧时手臂停在 mode2(外部控制)，
-                    # 此后没有任何一方交还控制权，推摇杆走路时手臂被最后一帧指令冻结。
-                    # 动作终态已提交后立即把手臂交还自动摆臂(mode1)。
-                    self.call_change_arm_ctrl_mode_service(1)
+                    if self._action_owns_phase2 and self.get_current_control_mode() == "ocs2":
+                        # 先释放 WBC 缓存的预览末帧，避免下一次进入外部控制时重放旧目标。
+                        if not self.call_enable_wbc_arm_trajectory_control_service(0):
+                            self._finish_action(0)
+                            return
+                        self._action_owns_phase2 = False
+                        restored = (self.call_change_arm_ctrl_mode_service(1)
+                                    and self.wait_for_arm_mode_change_complete(1))
+                        self._finish_action(2 if restored else 0)
+                    else:
+                        # #4415: 预览结束后交还自动摆臂。
+                        self._finish_action(2)
+                        self.call_change_arm_ctrl_mode_service(1)
                 else:
                     rospy.loginfo("After the action playback is complete, arm restore is disabled")
                     self._finish_action(2)

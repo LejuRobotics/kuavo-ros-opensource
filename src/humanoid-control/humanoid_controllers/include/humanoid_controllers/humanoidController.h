@@ -82,6 +82,7 @@
 #include <sensor_msgs/JointState.h>
 #include "humanoid_controllers/rl/rl_switch_config.h"
 #include "humanoid_controllers/ControllerCmdBlend.h"
+#include "humanoid_controllers/LatestLocalizationBuffer.h"
 #include "humanoid_controllers/LowPassFilter5thOrder.h"
 #include "kuavo_solver/ankle/ankle_solver.h"
 #include "humanoid_interface/foot_planner/floatInterpolation.h"
@@ -556,9 +557,9 @@ namespace humanoid_controller
     ros::Time last_sensor_data_time_;
     ros::Time current_time_;
     std::queue<SensorData> sensorDataQueue;
-    std::queue<nav_msgs::Odometry> robotlocalizationDataQueue;
+    LatestLocalizationBuffer localization_buffer_;
+    ros::Time last_localization_diagnostics_;
     std::mutex sensor_data_mutex_;
-    std::mutex robotlocalization_data_mutex_;
 
     std::thread keyboardThread_;
     int imuType_;
@@ -943,7 +944,7 @@ namespace humanoid_controller
     vector6_t torso_interpolation_target_pose_;
     vector_t joint_interpolation_start_pose_;
     vector_t joint_interpolation_delta_;
-    double torso_interpolation_start_time_;
+    TransitionClock torso_transition_clock_;
     double torso_interpolation_duration_; // 总期望插值时间 (s)
     bool synchronize_mpc_rl_posture_{false};
     vector_t joint_interpolation_velocity_;
@@ -951,8 +952,6 @@ namespace humanoid_controller
     double arm_interpolation_max_velocity_ = 1.0; // 最大插值速度 (rad/s)
     vector3_t default_torso_position_; // 默认躯干位置
     vector_t default_state_; // 基准状态
-    vector6_t last_interpolated_pose_; // 上一次插值位姿
-    double last_interpolation_time_; // 上一次插值时间
     TargetTrajectories mpc_current_target_trajectories_;
     ArmJointTrajectory arm_joint_trajectory_;
     ArmJointTrajectory mm_arm_joint_trajectory_;
