@@ -211,6 +211,70 @@ int main() {
             << " max_elbow_step_m=" << maxElbowStep
             << " elbow_path_m=" << elbowPath << std::endl;
 
+  // Near-straight arm, no previous plane (#5226): millimetres of radial noise
+  // must not be amplified onto the elbow circle. Hold the measured elbow.
+  guide.reset();
+  WheelNaturalElbowGuideInput straight;
+  straight.shoulderPosition = Eigen::Vector3d(0.0, 0.29, 0.42);
+  straight.handPosition = straight.shoulderPosition + Eigen::Vector3d(0.0, 0.0, -0.55);
+  straight.currentElbowPosition =
+      straight.shoulderPosition + Eigen::Vector3d(0.005, -0.003, -0.28);
+  straight.humanPoseValid = false;
+  const auto held = guide.update(straight);
+  assertNear(held.elbowPosition, straight.currentElbowPosition, 1.0e-9);
+  assert(held.commandDirection.norm() < kTolerance);
+  assert(held.elbowTrackingActivation == 0.0);
+  const auto heldAgain = guide.update(straight);
+  assertNear(heldAgain.elbowPosition, straight.currentElbowPosition, 1.0e-9);
+
+  // Slight lift from a near-straight arm (#5226): 1 cm of lateral noise must
+  // not be amplified onto the opening elbow circle. Bend forward instead, and
+  // keep that plane on the next update.
+  guide.reset();
+  WheelNaturalElbowGuideInput lifted;
+  lifted.shoulderPosition = Eigen::Vector3d::Zero();
+  lifted.handPosition = Eigen::Vector3d(0.0, 0.0, -0.48);
+  lifted.currentElbowPosition = Eigen::Vector3d(0.0, 0.01, -0.28);
+  lifted.humanPoseValid = false;
+  const auto lift = guide.update(lifted);
+  assert(!lift.measuredPlaneTrusted);
+  assert(lift.circleRadius > 0.05);
+  assert(lift.elbowPosition.x() > 0.10);
+  assert(std::abs(lift.elbowPosition.y()) < 0.02);
+  assertCircleGeometry(lifted, lift, l1, l2);
+  const auto liftHeld = guide.update(lifted);
+  assert(liftHeld.elbowPosition.x() > 0.10);
+  assert(std::abs(liftHeld.elbowPosition.y()) < 0.02);
+
+  // A bend learned in the previous unlock must not come back after the arm is
+  // straight again. The next slight lift starts forward, like the first unlock.
+  guide.reset();
+  WheelNaturalElbowGuideInput bentHistory;
+  bentHistory.shoulderPosition = Eigen::Vector3d::Zero();
+  bentHistory.handPosition = Eigen::Vector3d(0.40, 0.0, 0.0);
+  bentHistory.currentElbowPosition = Eigen::Vector3d(0.20, 0.25, 0.0);
+  bentHistory.humanPoseValid = false;
+  const auto history = guide.update(bentHistory);
+  assert(history.measuredPlaneTrusted);
+  assert(std::abs(history.commandDirection.z()) > 0.9);
+  WheelNaturalElbowGuideInput relift;
+  relift.shoulderPosition = Eigen::Vector3d::Zero();
+  relift.handPosition = Eigen::Vector3d(0.0, 0.0, -0.48);
+  relift.currentElbowPosition = Eigen::Vector3d(0.0, 0.01, -0.28);
+  relift.humanPoseValid = false;
+  const auto relifted = guide.update(relift);
+  assert(!relifted.measuredPlaneTrusted);
+  assert(relifted.elbowPosition.x() > 0.10);
+  assert(std::abs(relifted.elbowPosition.y()) < 0.02);
+  assert(std::abs(relifted.commandDirection.z()) < 0.2);
+
+  // Once a real bend exists, the guide still places the elbow on the circle.
+  straight.currentElbowPosition =
+      straight.shoulderPosition + Eigen::Vector3d(0.12, 0.0, -0.22);
+  const auto bent = guide.update(straight);
+  assertCircleGeometry(straight, bent, l1, l2);
+  assert(bent.commandDirection.norm() > 0.5);
+
   std::cout << "wheel_natural_elbow_guide_test: PASS" << std::endl;
   return 0;
 }

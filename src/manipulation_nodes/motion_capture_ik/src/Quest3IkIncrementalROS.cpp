@@ -496,6 +496,11 @@ void Quest3IkIncrementalROS::fsmEnter() {
           }
           hasValidIkSolution_ = false;
         }
+        // 关节命令已归零，但 OneStage 的历史均值仍是上一轮遥操。
+        // 不在这里清掉的话，复位后的第一次求解会从旧弯臂热启动，直接翻到外拐支路。
+        if (oneStageIkEndEffectorPtr_ && latestIkSolution_.size() == jointStateSize_) {
+          oneStageIkEndEffectorPtr_->reseed(latestIkSolution_);
+        }
       } else {
         // 保持当前位置：用传感器关节角度初始化滤波状态
         if (sensorArmJointQ_.size() == jointStateSize_) {
@@ -510,6 +515,9 @@ void Quest3IkIncrementalROS::fsmEnter() {
               latestIkSolution_ = sensorArmJointQ_;
             }
             hasValidIkSolution_ = true;
+          }
+          if (oneStageIkEndEffectorPtr_ && latestIkSolution_.size() == jointStateSize_) {
+            oneStageIkEndEffectorPtr_->reseed(latestIkSolution_);
           }
         }
       }
@@ -917,6 +925,11 @@ void Quest3IkIncrementalROS::fsmProcess() {
   bool leftGripRisingEdge = currentLeftGripPressed && !lastLeftGripPressed_;
   bool rightGripRisingEdge = currentRightGripPressed && !lastRightGripPressed_;
 
+  // 模式切换最后一拍的逆解可能已经朝外翻支路迈出一步，并在握把按住、人还没动手时
+  // 被写进关节滤波器。上升沿先把命令和热启动拉回当前保持姿态，避免轻抬手把这步放出去。
+  if (leftGripRisingEdge) holdIncrementalArmAtCommandedPose(true);
+  if (rightGripRisingEdge) holdIncrementalArmAtCommandedPose(false);
+
   // 处理左臂 grip 上升沿：更新锚点，使增量归零
   if (leftGripRisingEdge && !leftMaintainProcess) {
     // 【核心修复】在grip激活瞬间，先通过FK计算当前真实位置，然后通过速度IK求解器优化，
@@ -1301,7 +1314,8 @@ bool Quest3IkIncrementalROS::processChangingDataLeftArm(bool leftHandCtrlModeCha
   // #4746: 连续跟踪对齐轮臂 — 自然肘圆导引（非刚性锁 ElbowFixedPoint）。
   // tip c887552 锁锚可消笛卡尔 |Y| 外张，但略抬手仍逼 L3/R3 大幅扭转；
   // 轮臂允许肘在肩-手圆上 out-and-back，1st≈2nd 电机幅值。
-  applyNaturalElbowTrackingRefs(true, scaledLeftHandPos, currentLeftElbowPos);
+  const bool leftPlaneTrusted =
+      applyNaturalElbowTrackingRefs(true, scaledLeftHandPos, currentLeftElbowPos);
 
   if (!leftVelocityIkSolverPtr_->hasMeasuredSeed()) {
     Eigen::Vector3d measuredLeftLink6;
@@ -1314,10 +1328,8 @@ bool Quest3IkIncrementalROS::processChangingDataLeftArm(bool leftHandCtrlModeCha
   }
   bool pointSolveSucceeded = false;
   const auto [p1Optimized, p2Optimized] =
-      leftVelocityIkSolverPtr_->solve(latestHumanLeftElbowPos_,  // p1Ref: 人肘部参考位置
-                                      leftElbowFixedPoint_,      // p1Fixed: 肘部固定点
-                                      scaledLeftHandPos, &pointSolveSucceeded  // p2Ref: 手部参考位置
-      );
+      solveArmPoint(true, leftPlaneTrusted, latestHumanLeftElbowPos_, leftElbowFixedPoint_, scaledLeftHandPos,
+                    &pointSolveSucceeded);
   if (!pointSolveSucceeded) {
     ROS_WARN_THROTTLE(1.0, "[Quest3IkIncrementalROS] Left arm point optimization failed; keep previous target and anchor");
     return false;
@@ -1470,7 +1482,8 @@ bool Quest3IkIncrementalROS::processChangingDataRightArm(bool rightHandCtrlModeC
   latestRightHandPosBeforeOpt_ = scaledRightHandPos;
 
   // #4746: 同左臂，连续跟踪用自然肘圆导引对齐轮臂。
-  applyNaturalElbowTrackingRefs(false, scaledRightHandPos, currentRightElbowPos);
+  const bool rightPlaneTrusted =
+      applyNaturalElbowTrackingRefs(false, scaledRightHandPos, currentRightElbowPos);
 
   if (!rightVelocityIkSolverPtr_->hasMeasuredSeed()) {
     Eigen::Vector3d measuredRightLink6;
@@ -1483,10 +1496,8 @@ bool Quest3IkIncrementalROS::processChangingDataRightArm(bool rightHandCtrlModeC
   }
   bool pointSolveSucceeded = false;
   const auto [p1Optimized, p2Optimized] =
-      rightVelocityIkSolverPtr_->solve(latestHumanRightElbowPos_,  // p1Ref: 人肘部参考位置
-                                       rightElbowFixedPoint_,      // p1Fixed: 肘部固定点
-                                       scaledRightHandPos, &pointSolveSucceeded  // p2Ref: 手部参考位置
-      );
+      solveArmPoint(false, rightPlaneTrusted, latestHumanRightElbowPos_, rightElbowFixedPoint_, scaledRightHandPos,
+                    &pointSolveSucceeded);
   if (!pointSolveSucceeded) {
     ROS_WARN_THROTTLE(1.0, "[Quest3IkIncrementalROS] Right arm point optimization failed; keep previous target and anchor");
     return false;
@@ -1565,13 +1576,12 @@ bool Quest3IkIncrementalROS::processDataLeftArm() {
     }
   }
   // #4746: processData 路径同样走自然肘圆导引。
-  applyNaturalElbowTrackingRefs(true, scaledLeftHandPos, currentLeftElbowPos);
+  const bool leftPlaneTrusted =
+      applyNaturalElbowTrackingRefs(true, scaledLeftHandPos, currentLeftElbowPos);
   bool pointSolveSucceeded = false;
   const auto [p1Optimized, p2Optimized] =
-      leftVelocityIkSolverPtr_->solve(latestHumanLeftElbowPos_,  // p1Ref: 人肘部参考位置
-                                      leftElbowFixedPoint_,      // p1Fixed: 肘部固定点
-                                      scaledLeftHandPos, &pointSolveSucceeded  // p2Ref: 手部参考位置
-      );
+      solveArmPoint(true, leftPlaneTrusted, latestHumanLeftElbowPos_, leftElbowFixedPoint_, scaledLeftHandPos,
+                    &pointSolveSucceeded);
   if (!pointSolveSucceeded) {
     ROS_WARN_THROTTLE(1.0, "[Quest3IkIncrementalROS] Left arm point optimization failed; keep previous target and anchor");
     return false;
@@ -1652,13 +1662,12 @@ bool Quest3IkIncrementalROS::processDataRightArm() {
     }
   }
   // #4746: processData 路径同样走自然肘圆导引。
-  applyNaturalElbowTrackingRefs(false, scaledRightHandPos, currentRightElbowPos);
+  const bool rightPlaneTrusted =
+      applyNaturalElbowTrackingRefs(false, scaledRightHandPos, currentRightElbowPos);
   bool pointSolveSucceeded = false;
   const auto [p1Optimized, p2Optimized] =
-      rightVelocityIkSolverPtr_->solve(latestHumanRightElbowPos_,  // p1Ref: 人肘部参考位置
-                                       rightElbowFixedPoint_,      // p1Fixed: 肘部固定点
-                                       scaledRightHandPos, &pointSolveSucceeded  // p2Ref: 手部参考位置
-      );
+      solveArmPoint(false, rightPlaneTrusted, latestHumanRightElbowPos_, rightElbowFixedPoint_, scaledRightHandPos,
+                    &pointSolveSucceeded);
   if (!pointSolveSucceeded) {
     ROS_WARN_THROTTLE(1.0, "[Quest3IkIncrementalROS] Right arm point optimization failed; keep previous target and anchor");
     return false;
@@ -2299,7 +2308,12 @@ void Quest3IkIncrementalROS::publishJointStates() {
     const bool gripActive =
         (i <= 6 && joyStickHandlerPtr_->isLeftGrip()) ||
         (i > 6 && i <= 13 && joyStickHandlerPtr_->isRightGrip());
-    if (gripActive) {
+    const bool armMoved =
+        incrementalController_ &&
+        ((i <= 6 && incrementalController_->hasLeftArmMoved()) ||
+         (i > 6 && i <= 13 && incrementalController_->hasRightArmMoved()));
+    // 握把按住但手还没动时，继续保持复位姿态。这时去追 IK 解，会把模式切换留下的外翻步预积进 q_。
+    if (gripActive && armMoved) {
       ruckigTarget(i) = targetAngle;
       if (!armJointRuckigFilterPtr_) {
         leju_utils::fhanStepForwardWithVelLimit(q_(i),
@@ -3539,7 +3553,8 @@ void Quest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   // 初始化 Drake 二连杆肘手点优化求解器
   {
     // Load DrakeVelocityIKWeights from JSON
-    auto drakeVelocityWeights = loadDrakeVelocityIKWeightsFromJson(configJson);
+    drakeVelocityWeights_ = loadDrakeVelocityIKWeightsFromJson(configJson);
+    const auto& drakeVelocityWeights = drakeVelocityWeights_;
     auto drakeVelocityBounds = loadDrakeVelocityIKBoundsFromJson(configJson);
 
     // 初始化 leftVelocityIkSolverPtr_
@@ -3644,7 +3659,61 @@ void Quest3IkIncrementalROS::resetNaturalElbowGuides() {
   }
 }
 
-void Quest3IkIncrementalROS::applyNaturalElbowTrackingRefs(
+void Quest3IkIncrementalROS::holdIncrementalArmAtCommandedPose(bool isLeft) {
+  if (jointStateSize_ <= 0 || latest_q_.size() != jointStateSize_) return;
+  const int begin = isLeft ? 0 : 7;
+  if (begin >= jointStateSize_) return;
+  const int count = std::min(7, jointStateSize_ - begin);
+
+  {
+    std::lock_guard<std::mutex> lock(ikResultMutex_);
+    if (latestIkSolution_.size() != jointStateSize_) {
+      latestIkSolution_ = latest_q_;
+    } else {
+      latestIkSolution_.segment(begin, count) = latest_q_.segment(begin, count);
+    }
+    hasValidIkSolution_ = true;
+  }
+  if (q_.size() == jointStateSize_) {
+    q_.segment(begin, count) = latest_q_.segment(begin, count);
+    if (dq_.size() == jointStateSize_) dq_.segment(begin, count).setZero();
+  }
+  if (armJointRuckigFilterPtr_) {
+    for (int i = begin; i < begin + count; ++i) {
+      armJointRuckigFilterPtr_->resetDof(i, latest_q_(i));
+    }
+  }
+  if (oneStageIkEndEffectorPtr_ && latestIkSolution_.size() == jointStateSize_) {
+    oneStageIkEndEffectorPtr_->reseed(latestIkSolution_);
+  }
+}
+
+std::pair<Eigen::Vector3d, Eigen::Vector3d> Quest3IkIncrementalROS::solveArmPoint(
+    bool isLeft, bool planeTrusted, const Eigen::Vector3d& p1Ref, const Eigen::Vector3d& p1Fixed,
+    const Eigen::Vector3d& p2Ref, bool* success) {
+  DrakeVelocityIKSolver* solver =
+      isLeft ? leftVelocityIkSolverPtr_.get() : rightVelocityIkSolverPtr_.get();
+  if (solver == nullptr) {
+    if (success) *success = false;
+    return {p1Ref, p2Ref};
+  }
+  if (!planeTrusted) {
+    // 伸直臂的肘圆刚张开时，上一拍伸直解是奇异初值，弱肘代价会翻到圆的另一侧。
+    // 用导引肘重新热启动，并暂时抬高肘权重，使手部代价不能把肘翻过去。
+    solver->seedFromMeasured(p1Ref, p2Ref);
+    DrakeVelocityIKWeightConfig locked = drakeVelocityWeights_;
+    locked.q11 = std::max(locked.q11, 50.0);
+    locked.q12 = std::max(locked.q12, 50.0);
+    solver->setWeights(locked);
+  }
+  const auto solution = solver->solve(p1Ref, p1Fixed, p2Ref, success);
+  if (!planeTrusted) {
+    solver->setWeights(drakeVelocityWeights_);
+  }
+  return solution;
+}
+
+bool Quest3IkIncrementalROS::applyNaturalElbowTrackingRefs(
     bool isLeft, const Eigen::Vector3d& handTarget, const Eigen::Vector3d& currentElbowFk) {
   // #4746: 对齐轮臂效果。轮臂用 WheelNaturalElbowGuide 的重力自然方向落在肩-手圆上，
   // 弯曲平面被重力钉住，1st/2nd unlock 电机幅值接近；纯 projectElbowToCircle 连续投影
@@ -3660,7 +3729,7 @@ void Quest3IkIncrementalROS::applyNaturalElbowTrackingRefs(
   if (!enableNaturalElbowGuide_ || guide == nullptr) {
     // 回退：与 tip c887552 一致，锁定建锚固定点，避免几何 ee→腕外拉。
     humanElbowRef = elbowFixed;
-    return;
+    return true;
   }
 
   const Eigen::Vector3d current =
@@ -3694,6 +3763,7 @@ void Quest3IkIncrementalROS::applyNaturalElbowTrackingRefs(
       output.gravityDirectionValid ? "true" : "false",
       output.waistSafetyActivation,
       output.circleRadius);
+  return output.measuredPlaneTrusted;
 }
 
 void Quest3IkIncrementalROS::updateLeftConstraintList(const Eigen::Vector3d& leftHandPos,

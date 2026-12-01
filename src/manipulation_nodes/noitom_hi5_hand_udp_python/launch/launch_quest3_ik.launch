@@ -87,7 +87,7 @@
     <arg name="delta_scale_pitch" default="1.0" />
     <arg name="delta_scale_yaw" default="1.0" />
     <arg name="max_pos_diff" default="0.45" />
-    <arg name="arm_move_threshold" default="0.002" />
+    <arg name="arm_move_threshold" default="0.01" /> <!-- 静止握把的手部噪声约 2mm，1cm 才视为开始移动 -->
     <arg name="reset_joint_to_default" default="true" /> <!-- true: 进入增量控制时重置到默认位置, false: 保持当前FK位置 -->
     <arg name="pos_vel_limit" default="30.0" /> <!-- 位置速度限制 -->
     <!-- 增量控制核心参数（ik_ros_uni_cpp_node 需要，缺失会卡在 hasParam 等待） -->
