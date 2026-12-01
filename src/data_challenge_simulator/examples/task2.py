@@ -26,6 +26,7 @@ from utils.task2_pick_planner import Task2PickPlanner
 from utils.task2_randomization import Task2RandomizationPlanner
 
 from task2_base_motion import ChassisMotion
+from utils.model_base_placement import ModelInitializationChassis
 from task2_initialize import (
     DEFAULT_CONFIG as INITIALIZATION_CONFIG,
     DEFAULT_SCENE,
@@ -101,7 +102,7 @@ def main():
     if not robot.control_head(yaw=0.0, pitch=HEAD_SCAN_PITCH_RAD):
         raise RuntimeError("Failed to command the 20-degree head scan pose")
 
-    initialization_chassis = ChassisMotion(
+    initialization_chassis = ModelInitializationChassis(
         linear_speed=float(
             initialization_config["open_loop_linear_speed_mps"]),
         angular_speed=0.20,

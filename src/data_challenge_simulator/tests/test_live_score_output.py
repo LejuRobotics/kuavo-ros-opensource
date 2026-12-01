@@ -66,7 +66,7 @@ def test_model_live_score_reset_finalization_and_average(tmp_path, monkeypatch):
     assert read(path2) == invalid
     with pytest.raises(RuntimeError, match="invalid"):
         next_observer.finish()
-    with pytest.raises(ValueError, match="unfinished or invalid"):
+    with pytest.raises(ValueError, match="already finalized"):
         store.annotate(path2, "shutdown")
     assert read(store.average_file)["valid_rounds"] == 1
 

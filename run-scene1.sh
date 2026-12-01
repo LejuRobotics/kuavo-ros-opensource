@@ -222,6 +222,13 @@ show_status() {
 }
 
 mode="${1:-}"
+case "$mode" in
+  build|task|task-headless|collect|model|replay|replay-headless)
+    if [[ -z "${KUAVO_SIM_LOCK_FD:-}" ]]; then
+      exec python3 "${SCRIPT_DIR}/scripts/simulation_guard.py" bash "$0" --internal-task-id "${TASK_ID}" "$@"
+    fi
+    ;;
+esac
 case "${mode}" in
   setup|build)
     exec "${SCRIPT_DIR}/scene1.sh" "$@"

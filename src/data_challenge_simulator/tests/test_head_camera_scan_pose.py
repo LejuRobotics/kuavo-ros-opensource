@@ -57,9 +57,13 @@ def test_formal_task_entries_command_the_same_20_degree_head_pose():
             in source, path
 
 
-def test_model_entry_uses_the_matching_upstream_head_pose():
+def test_model_entry_uses_the_same_head_pose_as_collect():
     entry = PACKAGE / "scripts/model_entry.py"
-    values = _literal_assignments(entry)
-    assert math.isclose(
-        values["UPSTREAM_HEAD_INIT"][1], math.radians(12.0),
-        abs_tol=5e-4)
+    assignment = next(node for node in ast.parse(entry.read_text()).body
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name)
+                              and target.id == "MODEL_HEAD_INIT"
+                              for target in node.targets))
+    pose = eval(compile(ast.Expression(assignment.value), str(entry), "eval"),
+                {"math": math, "__builtins__": {}})
+    assert pose == (0.0, math.radians(20.0))

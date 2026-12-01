@@ -2340,9 +2340,11 @@ bool setObjectPositionCallback(kuavo_msgs::SetObjectPosition::Request &req,
     }
 
     base_weld_id = mj_name2id(m, mjOBJ_EQUALITY, "scene_base_lock");
-    if (base_weld_id < 0 || m->eq_type[base_weld_id] != mjEQ_WELD) {
+    // Mobile task scenes have a free chassis and no scene_base_lock.
+    // Preserve the lock target only for scenes that actually define a weld.
+    if (base_weld_id >= 0 && m->eq_type[base_weld_id] != mjEQ_WELD) {
       res.success = false;
-      res.message = "scene_base_lock weld is unavailable";
+      res.message = "scene_base_lock is not a weld";
       return true;
     }
   }
@@ -2358,14 +2360,16 @@ bool setObjectPositionCallback(kuavo_msgs::SetObjectPosition::Request &req,
   }
 
   if (req.object_name == "base_link") {
-    mjtNum *weld_data = m->eq_data + mjNEQDATA * base_weld_id;
-    weld_data[3] = -x;
-    weld_data[4] = -y;
-    weld_data[5] = -z;
-    weld_data[6] = 1.0;
-    weld_data[7] = 0.0;
-    weld_data[8] = 0.0;
-    weld_data[9] = 0.0;
+    if (base_weld_id >= 0) {
+      mjtNum *weld_data = m->eq_data + mjNEQDATA * base_weld_id;
+      weld_data[3] = -x;
+      weld_data[4] = -y;
+      weld_data[5] = -z;
+      weld_data[6] = 1.0;
+      weld_data[7] = 0.0;
+      weld_data[8] = 0.0;
+      weld_data[9] = 0.0;
+    }
 
     if (qpos_init.size() >= static_cast<size_t>(qpos_addr + 7)) {
       std::copy(d->qpos + qpos_addr, d->qpos + qpos_addr + 7,

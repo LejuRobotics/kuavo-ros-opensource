@@ -1,0 +1,64 @@
+<launch>
+  <arg name="eval_mode" default="false"/>
+  <param name="/competition/eval_mode" value="$(arg eval_mode)"/>
+  <param name="/competition/eval_external_control" value="false"/>
+  <param name="/competition/eval_commands_blocked" value="false"/>
+  <arg name="robot_version" default="200049"/>
+  <include file="$(find humanoid_controllers)/launch/robot_version_manager.launch">
+    <arg name="robot_version" value="$(arg robot_version)"/>
+    <arg name="rviz" value="false"/>
+  </include>
+  <param name="robot_type" value="2"/>
+  <param name="nodelet_robot_type" value="2"/>
+  <param name="real" value="false"/>
+  <param name="wbc_frequency" value="1000"/>
+  <param name="sensor_frequency" value="1000"/>
+  <param name="inference_frequency" value="100"/>
+  <param name="use_external_mpc" value="true"/>
+  <param name="wbc_only" value="false"/>
+  <param name="with_estimation" value="true"/>
+  <param name="use_joint_filter" value="false"/>
+  <param name="estimator_type" value="1"/>
+  <param name="play_back" value="false"/>
+  <param name="only_half_up_body" value="false"/>
+  <param name="is_rl_start" value="false"/>
+  <param name="rl_controllers_config" value="$(find robot_competition)/config/controllers.yaml"/>
+  <param name="rl_param" value=""/>
+  <param name="network_model_file" value="$(find humanoid_controllers)/model/networks"/>
+  <param name="visualize_humanoid" value="false"/>
+  <param name="arm_move_spd" value="1.2"/>
+  <param name="waist_move_spd" value="2.3"/>
+  <param name="deformation_flag" value="false"/>
+  <param name="init_fall_down_state" value="false"/>
+  <param name="use_sit_init" value="false"/>
+  <param name="use_estimator_contact" value="false"/>
+  <param name="use_shm_communication" value="false"/>
+  <param name="teach_pendant" value="0"/>
+  <param name="start_way" value="auto"/>
+  <param name="build_cppad_state" value="0"/>
+  <param name="enable_pull_up_protect" value="true"/>
+  <param name="pull_up_force_threshold" value="0.70"/>
+  <rosparam command="load" file="$(find robot_competition)/config/torque_control.yaml"/>
+  <!-- Dexterous-hand payload tracking; leave Task1/2 gripper gains unchanged. -->
+  <rosparam if="$(eval arg('robot_version') == 100049)" param="/competition/tracking_kp">[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 150.0, 150.0, 100.0, 100.0, 40.0, 80.0, 80.0, 150.0, 150.0, 100.0, 100.0, 40.0, 80.0, 80.0, 100.0, 100.0]</rosparam>
+  <rosparam if="$(eval arg('robot_version') == 100049)" param="/competition/tracking_kd">[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0, 7.0, 4.0, 5.0, 0.7, 1.8, 2.0, 7.0, 7.0, 4.0, 5.0, 0.7, 1.8, 2.0, 3.0, 3.0]</rosparam>
+  <rosparam param="isolated_cpus">[]</rosparam>
+  <node pkg="humanoid_interface_ros" type="humanoid_sqp_mpc" name="humanoid_sqp_mpc" output="log" required="true"/>
+  <!-- 提供 Kuavo SDK 初始化所需的步态切换接口 -->
+  <node pkg="humanoid_interface_ros" type="humanoid_gait_switch_by_name" name="humanoid_gait_switch_by_name" output="log" required="true"/>
+  <node pkg="humanoid_interface_ros" type="humanoid_VR_hand_control" name="competition_arm_reference" output="log" required="true">
+    <remap from="/kuavo_arm_traj" to="/competition/arm_target"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="competition_controller_manager" args="manager" output="log" required="true">
+    <param name="num_worker_threads" value="4"/>
+    <param name="competition_final_torque" value="true"/>
+    <param name="competition_joint_tf_from_feedback" value="true"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="competition_controller" args="load HumanoidControllerNodelet competition_controller_manager" output="log" required="true">
+    <remap from="/control_robot_hand_position" to="/competition/hand_target"/>
+    <remap from="/kuavo_arm_traj" to="/competition/arm_target"/>
+  </node>
+  <node pkg="nodelet" type="nodelet" name="competition_ekf" args="load RobotLocalization/EkfNodelet competition_controller_manager" output="log" required="true">
+    <rosparam command="load" file="$(find humanoid_estimation)/params/ekf_template.yaml"/>
+  </node>
+</launch>

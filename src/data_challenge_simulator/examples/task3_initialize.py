@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import math
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -18,19 +17,17 @@ if str(PACKAGE_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGE_DIR))
 
 from kuavo_humanoid_sdk import KuavoRobot, KuavoRobotState, KuavoSDK
-from utils.task3_initialization import right_ready_target
 from utils.trajectory_controller import TrajectoryController
 from utils.arm_state import wait_for_first_arm_state
-from utils.utils import Utils
 
-from task2_base_motion import ChassisMotion
+from utils.model_base_placement import ModelInitializationChassis
+from utils.model_base_motion import close_chassis
+from task3_model_initialize import run_initialization as place_and_prepare
 
 
 DEFAULT_CONFIG = PACKAGE_DIR / "config/task3_initialization.json"
 DEFAULT_SCENE = PACKAGE_DIR / (
     "models/biped_s400062/xml/task3.xml")
-ARM_JOINT_COUNT = 14
-TRAJECTORY_SLEEP = 0.02
 
 
 def wait_for_arm_state(robot_state, timeout=30.0):
@@ -70,65 +67,21 @@ def run_initialization(
     the same live measurement and left running, so ``/kuavo_arm_traj`` does not
     break between this stage and the first grasp.
     """
-    del scene_path
+    del scene_path, motion_timeout
     initial_arm = wait_for_arm_state(robot_state)
-    initial_base = tuple(chassis.pose())
-    retreat_m = float(config["safe_retreat_m"])
-    safe_base = (
-        initial_base[0] - retreat_m * math.cos(initial_base[2]),
-        initial_base[1] - retreat_m * math.sin(initial_base[2]),
-        initial_base[2],
-    )
-    target = right_ready_target(
-        initial_arm, config["right_arm_ready_rad"])
-    rospy.loginfo(
-        "Task3 preprocessing: B0=(%.3f, %.3f, %.1f deg), retreat=%.3f m",
-        initial_base[0], initial_base[1], math.degrees(initial_base[2]),
-        retreat_m)
     if dry_run:
-        return initial_base, initial_arm
-
-    chassis.move_to_pose(
-        safe_base[0], safe_base[1], safe_base[2], timeout=motion_timeout)
-    measured_safe_arm = wait_for_arm_state(robot_state)
-    measured_target = right_ready_target(
-        measured_safe_arm, config["right_arm_ready_rad"])
+        return tuple(chassis.pose()), initial_arm
 
     owns_trajectory = trajectory is None
     if owns_trajectory:
-        trajectory = TrajectoryController(
-            robot, initial_positions=measured_safe_arm)
+        trajectory = TrajectoryController(robot, initial_positions=initial_arm)
         if on_trajectory_started is not None:
             on_trajectory_started(trajectory)
-    else:
-        # Same live start the stage used to pass into its own controller.
-        trajectory.set_target_positions(list(measured_safe_arm))
     try:
-        trajectory.execute_trajectory(
-            Utils.interpolate_joint_trajectory(
-                [math.degrees(value) for value in measured_target],
-                [math.degrees(value) for value in measured_safe_arm],
-                num=int(config["ready_trajectory_points"])),
-            sleep_time=TRAJECTORY_SLEEP)
+        return place_and_prepare(robot_state, chassis, config, trajectory)
     finally:
         if owns_trajectory and not retain_owned_trajectory:
             trajectory.stop()
-    wait_for_arm_state(robot_state)
-
-    chassis.move_to_pose(
-        initial_base[0], initial_base[1], initial_base[2],
-        timeout=motion_timeout)
-    returned_base = tuple(chassis.pose())
-    measured_seed = wait_for_arm_state(robot_state)
-    rospy.set_param("/task3_initial_base_pose", initial_base)
-    rospy.set_param("/task3_returned_base_pose", returned_base)
-    rospy.set_param("/task3_initialized_arm_seed", measured_seed)
-    rospy.loginfo(
-        "Task3 preprocessing complete: returned base=(%.3f, %.3f, "
-        "%.1f deg); stored measured 14-joint IK seed",
-        returned_base[0], returned_base[1],
-        math.degrees(returned_base[2]))
-    return returned_base, measured_seed
 
 
 def init_runtime(args):
@@ -139,7 +92,7 @@ def init_runtime(args):
         raise RuntimeError("KuavoSDK initialization failed")
     robot = KuavoRobot()
     robot_state = KuavoRobotState()
-    chassis = ChassisMotion(
+    chassis = ModelInitializationChassis(
         linear_speed=args.linear_speed,
         angular_speed=0.20,
         minimum_linear_speed=min(
@@ -177,15 +130,28 @@ def main(runtime=None, argv=None, retain_trajectory=False):
 
     if runtime is None:
         runtime = init_runtime(args)
-    run_initialization(
-        runtime.robot, runtime.robot_state, runtime.chassis, config,
-        args.scene,
-        motion_timeout=args.motion_timeout, dry_run=args.dry_run,
-        trajectory=getattr(runtime, "trajectory", None),
-        retain_owned_trajectory=retain_trajectory,
-        on_trajectory_started=(
-            (lambda value: setattr(runtime, "trajectory", value))
-            if retain_trajectory else None))
+    # Only preparation uses direct placement. The merged task keeps its
+    # ordinary chassis controller for all subsequent navigation stages.
+    initialization_chassis = (ModelInitializationChassis(
+        linear_speed=args.linear_speed, angular_speed=0.20,
+        minimum_linear_speed=args.minimum_linear_speed,
+        minimum_angular_speed=0.06,
+        position_tolerance=args.position_tolerance, yaw_tolerance_deg=3.0)
+        if merged else runtime.chassis)
+    try:
+        initialization_chassis.wait_until_ready(timeout=30.0)
+        run_initialization(
+            runtime.robot, runtime.robot_state, initialization_chassis, config,
+            args.scene,
+            motion_timeout=args.motion_timeout, dry_run=args.dry_run,
+            trajectory=getattr(runtime, "trajectory", None),
+            retain_owned_trajectory=retain_trajectory,
+            on_trajectory_started=(
+                (lambda value: setattr(runtime, "trajectory", value))
+                if retain_trajectory else None))
+    finally:
+        close_chassis(initialization_chassis)
+
 
 
 if __name__ == "__main__":

@@ -44,8 +44,8 @@ def test_task2_entries_read_the_transport_chassis_config():
     assert 'pick_config["chassis"]["angular_speed_radps"]' in task_source
     assert 'initialization_config["open_loop_linear_speed_mps"]' in task_source
     model_source = MODEL_ENTRY.read_text()
-    assert "linear_speed=None" in model_source
-    assert "        config)" in model_source
+    assert 'linear_speed=float(config["open_loop_linear_speed_mps"])' in model_source
+    assert "chassis = ModelInitializationChassis(" in model_source
 
 
 def test_final_release_ends_at_conveyor_contact_without_return_route():

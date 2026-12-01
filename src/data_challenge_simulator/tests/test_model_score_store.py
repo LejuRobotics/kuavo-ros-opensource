@@ -119,6 +119,7 @@ def test_only_finalized_rounds_contribute_to_session_average(tmp_path):
             "seed": 20,
             "finish_reason": "reset",
             "score": 80,
+            "score_values": {"total":80,"components":{}},
         },
         {
             "model_name": "policy_a",
@@ -128,6 +129,7 @@ def test_only_finalized_rounds_contribute_to_session_average(tmp_path):
             "seed": 30,
             "finish_reason": "shutdown",
             "score": 40,
+            "score_values": {"total":40,"components":{}},
         },
     ]
 
@@ -153,3 +155,43 @@ def test_one_round_cannot_be_added_to_the_average_twice(tmp_path):
 def test_model_name_rejects_paths_and_unsafe_labels(name):
     with pytest.raises(ValueError):
         validate_model_name(name)
+
+
+def test_cumulative_round_keeps_dynamic_scores_after_next_prepare(tmp_path):
+    store = ModelScoreStore(1, "future-policy", root=str(tmp_path), process_id=91)
+    score_file = Path(store.allocate(7))
+    score_file.with_suffix(".json").write_text(json.dumps(dict(
+        store.metadata(str(score_file)), total=42.5,
+        components={"future_metric_xyz": 55, "new_penalty": 12.5, "over_sec": 9},
+        status="completed")), encoding="utf-8")
+    store.annotate(str(score_file), "reset")
+    store.prepare(8)
+    document = json.loads(Path(store.average_json_file).read_text())
+    assert document["rounds"][0]["score_values"] == {
+        "total": 42.5,
+        "components": {"future_metric_xyz": 55, "new_penalty": 12.5, "over_sec": 9}}
+
+
+def test_invalid_round_is_retained_once_without_changing_valid_average(tmp_path):
+    store=ModelScoreStore(1,root=str(tmp_path))
+    first=Path(store.allocate(1))
+    first.with_suffix('.json').write_text(json.dumps(dict(store.metadata(str(first)),total=0,components={},status='completed')))
+    store.annotate(str(first),'reset')
+    store.allocate(2)
+    store.invalidate('explicit scoring failure')
+    store.invalidate('same failure again')
+    document=json.loads(Path(store.average_json_file).read_text())
+    assert document['run_rounds']==2
+    assert document['valid_rounds']==1
+    assert document['average']==0
+    assert [r['valid'] for r in document['all_rounds']]==[True,False]
+    assert [r['round'] for r in document['all_rounds']]==[1,2]
+    store.prepare(3)
+    assert json.loads(Path(store.average_json_file).read_text())==document
+
+
+def test_preparation_failure_does_not_fabricate_a_completed_round(tmp_path):
+    store=ModelScoreStore(1,root=str(tmp_path))
+    store.invalidate('initialization not started')
+    document=json.loads(Path(store.average_json_file).read_text())
+    assert document['run_rounds']==0 and document['all_rounds']==[]

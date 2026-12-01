@@ -39,11 +39,11 @@ sys.exit(0 if matches else 1)
 PY
   then
     echo "[INFO] Clearing build/devel caches to use the bundled installed dependencies."
-    catkin clean --build --devel --yes
+    catkin clean --profile default --build --devel --yes
   fi
 fi
 
-catkin config --extend "${PWD}/installed"
+catkin config --profile default --extend "${PWD}/installed"
 
 # Prebuilt libraries depend on Drake even when the consuming target does not
 # link Drake directly. Register the image's existing libraries for ld and ld.so.

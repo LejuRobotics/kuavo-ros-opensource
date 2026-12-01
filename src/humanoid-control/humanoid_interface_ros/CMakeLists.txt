@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(humanoid_interface_ros)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_installed.cmake)
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_arch.cmake)
 
 set(CMAKE_CXX_STANDARD 17)

@@ -1,6 +1,21 @@
 cmake_minimum_required(VERSION 3.10)
 project(humanoid_controllers)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_installed.cmake)
+
+# The unchanged release pipeline builds this public package after source stripping.
+get_filename_component(OPENLET_RELEASE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND EXISTS "${OPENLET_RELEASE_ROOT}/src/robot_competition/scripts/release_bundle.py"
+   AND NOT EXISTS "${OPENLET_RELEASE_ROOT}/src/humanoid-control/humanoid_interface/package.xml")
+    execute_process(COMMAND /usr/bin/python3
+        "${OPENLET_RELEASE_ROOT}/src/robot_competition/scripts/release_bundle.py"
+        check-public "${OPENLET_RELEASE_ROOT}" RESULT_VARIABLE OPENLET_RELEASE_RESULT)
+    if(NOT OPENLET_RELEASE_RESULT EQUAL 0)
+        message(FATAL_ERROR "OpenLET 4Pro release dependencies are invalid; rebuild the full-source release install/cache.")
+    endif()
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_arch.cmake)
 
 set(CMAKE_CXX_STANDARD 17)

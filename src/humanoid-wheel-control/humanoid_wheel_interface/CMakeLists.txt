@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(humanoid_wheel_interface)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_installed.cmake)
+
 # Generate compile_commands.json for clang tools
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 

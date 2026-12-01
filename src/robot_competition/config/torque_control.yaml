@@ -1,0 +1,78 @@
+# Publisher-side tracking and native bounded q/v interpolation (native damping ratio 3).
+# Gain order: legs12, arms14, head2. Units: Nm/rad and Nm/(rad/s).
+competition:
+  # Pilot calibration: head error <0.02 deg, residual speed peaks ~1.12 deg/s.
+  # 1.2 deg/s moves <0.2 head-camera pixel per 30 Hz frame; angle must still
+  # remain within 0.1 deg continuously for one second before every mode starts.
+  ready_limits:
+    l_position_m: 0.025
+    r_position_m: 0.025
+    l_angle_deg: 1.0
+    r_angle_deg: 1.0
+    head_error_deg: 0.1
+    head_speed_deg_s: 1.2
+    joint_speed_rad_s: 0.05
+    base_linear_speed_m_s: 0.01
+    base_angular_speed_rad_s: 0.03
+    gripper_error_rad: 0.005
+  arm_command_acceleration: 8.0
+  arm_command_frequency: 35.0
+  arm_command_velocity: 2.0
+  tracking_kd:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 7.0
+  - 7.0
+  - 4.0
+  - 5.0
+  - 0.7
+  - 0.9
+  - 1.0
+  - 7.0
+  - 7.0
+  - 4.0
+  - 5.0
+  - 0.7
+  - 0.9
+  - 1.0
+  - 3.0
+  - 3.0
+  tracking_kp:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 150.0
+  - 150.0
+  - 100.0
+  - 100.0
+  - 40.0
+  - 40.0
+  - 40.0
+  - 150.0
+  - 150.0
+  - 100.0
+  - 100.0
+  - 40.0
+  - 40.0
+  - 40.0
+  - 100.0
+  - 100.0

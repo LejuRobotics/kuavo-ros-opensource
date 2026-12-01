@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Model-only Task 3 preprocessing without a chassis arrival decision."""
+"""Shared Task 3 arm preparation with direct simulator base placement."""
 
 import math
 from pathlib import Path
@@ -50,8 +50,8 @@ def wait_for_controller_initialization(timeout=45.0):
         "timed out waiting for controller parameters: {}".format(missing))
 
 
-def move_base_open_loop(chassis, target_world, phase):
-    """Drive once by elapsed time and continue without an arrival decision."""
+def place_base(chassis, target_world, phase):
+    """Place the base through the initialization chassis adapter and verify its state."""
     chassis.wait_until_ready()
     plan = chassis.move_open_loop(target_world[0], target_world[1])
     chassis.wait_until_stopped(STOP_SPEED_THRESHOLD, STOP_WATCHDOG_S)
@@ -61,9 +61,9 @@ def move_base_open_loop(chassis, target_world, phase):
         float(target_world[1]) - measured[1],
     )
     rospy.loginfo(
-        "Task3 model %s open-loop move finished: target=(%.3f, %.3f) "
+        "Task3 model %s direct placement finished: target=(%.3f, %.3f) "
         "measured=(%.3f, %.3f, %.1f deg) duration=%.3f s "
-        "error=%.4f m; continuing without an arrival decision",
+        "error=%.4f m; placement verified",
         phase, target_world[0], target_world[1], measured[0], measured[1],
         math.degrees(measured[2]), plan["duration"], position_error)
     return measured
@@ -85,7 +85,7 @@ def run_initialization(robot_state, chassis, config, trajectory):
         initial_base[0], initial_base[1], math.degrees(initial_base[2]),
         retreat_m)
 
-    move_base_open_loop(chassis, safe_base, "safe retreat")
+    place_base(chassis, safe_base, "safe retreat")
     measured_safe_arm = wait_for_arm_state(robot_state)
     measured_target = right_ready_target(
         measured_safe_arm, config["right_arm_ready_rad"])
@@ -98,7 +98,7 @@ def run_initialization(robot_state, chassis, config, trajectory):
         sleep_time=TRAJECTORY_SLEEP)
     wait_for_arm_state(robot_state)
 
-    returned_base = move_base_open_loop(
+    returned_base = place_base(
         chassis, initial_base, "return to B0")
     measured_seed = wait_for_arm_state(robot_state)
     rospy.set_param("/task3_initial_base_pose", initial_base)

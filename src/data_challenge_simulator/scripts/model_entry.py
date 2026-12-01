@@ -3,8 +3,9 @@
 
 The initialization stage mirrors what the accepted task entries do before
 their first task motion (see ``examples/task1.py``, ``task2.py``,
-``task3.py``): randomize the layout, retreat the base, raise the arm to the
-fixed ready posture, and return once to the measured random base.  Only after
+``task3.py``): randomize the layout and raise the arm to the ready posture.
+Tasks 2 and 3 place the base directly at the safe arm-preparation position,
+then back at the initial position, without driving the wheels. Only after
 that does this entry hand over arm control and publish
 ``/model_simulator/ready``. No task policy and no rosbag are started; the
 external inference process owns the arm, hand and base action topics from that
@@ -13,13 +14,13 @@ point on.
 
 import argparse
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 import rospy
 import rostopic
@@ -80,13 +81,8 @@ SUCCESS_POLL_INTERVAL = 0.1
 ROUND_READY_TIMEOUT = 120.0
 CONTROLLER_READY_TIMEOUT = 45.0
 
-# Upstream's ``head_init`` for simulation, taken verbatim from
-# ``configs/deploy/kuavo_env.yaml`` in kuavo_data_challenge ("Robot head
-# initial position.  Use this value for simulation so that the observation is
-# consistent.").  It is not zero on purpose: the model was trained against
-# this head pose, so resetting to it is what keeps the head camera view
-# comparable to training.
-UPSTREAM_HEAD_INIT = (0.0, 0.209)
+# Match the collect entries: yaw zero, head pitched down by 20 degrees.
+MODEL_HEAD_INIT = (0.0, math.radians(20.0))
 
 
 class ResetHandoff(object):
@@ -298,7 +294,7 @@ def load_config(path):
 def initialize_task2(robot, robot_state, seed, trajectory):
     """Initialize Task 2 from the same seeded scene as task/collect."""
     from task2_initialize import (
-        DEFAULT_CONFIG, DEFAULT_SCENE, make_chassis, run_initialization)
+        DEFAULT_CONFIG, DEFAULT_SCENE, run_initialization)
     from utils.object_randomizer import ObjectRandomizer
     from utils.task2_pick_planner import Task2PickPlanner
     from utils.task2_randomization import Task2RandomizationPlanner
@@ -324,12 +320,12 @@ def initialize_task2(robot, robot_state, seed, trajectory):
     config = load_config(DEFAULT_CONFIG)
     pick_config = load_config(
         os.path.join(PACKAGE_DIR, "config/task2_pick.json"))
-    chassis = make_chassis(
-        SimpleNamespace(
-            linear_speed=None,
-            minimum_linear_speed=0.06,
-            position_tolerance=0.03),
-        config)
+    from utils.model_base_placement import ModelInitializationChassis
+    chassis = ModelInitializationChassis(
+        linear_speed=float(config["open_loop_linear_speed_mps"]),
+        angular_speed=0.20, minimum_linear_speed=0.06,
+        minimum_angular_speed=0.06, position_tolerance=0.03,
+        yaw_tolerance_deg=3.0)
     try:
         return run_initialization(
             robot, robot_state, chassis, config, DEFAULT_SCENE,
@@ -347,7 +343,7 @@ def initialize_task3(robot, robot_state, seed, trajectory):
         wait_for_controller_initialization)
     from utils.object_randomizer import ObjectRandomizer
     from utils.task3_randomization import Task3RandomizationPlanner
-    from task2_base_motion import ChassisMotion
+    from utils.model_base_placement import ModelInitializationChassis
 
     config = load_config(DEFAULT_CONFIG)
 
@@ -369,7 +365,7 @@ def initialize_task3(robot, robot_state, seed, trajectory):
         seed, plan.catalogue_seed))
 
     wait_for_controller_initialization()
-    chassis = ChassisMotion(
+    chassis = ModelInitializationChassis(
         linear_speed=0.20, angular_speed=0.20, minimum_linear_speed=0.08,
         minimum_angular_speed=0.06, position_tolerance=0.03,
         yaw_tolerance_deg=3.0)
@@ -570,9 +566,7 @@ class EvaluationProtocol:
         gripper part of that upstream reset is a no-op in simulation and there
         is nothing to mirror here.
 
-        ``[0, 0.209]`` is upstream's ``head_init`` for simulation (see
-        ``configs/deploy/kuavo_env.yaml``, "use this value for simulation so
-        that the observation is consistent"); it is deliberately not zero.
+        The simulator uses the same 20-degree head pose as collect.
         """
         # The two services this needs are advertised by the controller, not by
         # the launch, so they may not be up yet at this point -- the same
@@ -613,16 +607,16 @@ class EvaluationProtocol:
             self._log_arm_control_mode()
         started = time.time()
         try:
-            head_ok = self.robot.control_head(*UPSTREAM_HEAD_INIT)
+            head_ok = self.robot.control_head(*MODEL_HEAD_INIT)
         except Exception as error:
             rospy.logwarn(
                 "model entry: could not reset the head to %s after %.3fs "
-                "(%s)", list(UPSTREAM_HEAD_INIT), time.time() - started,
+                "(%s)", list(MODEL_HEAD_INIT), time.time() - started,
                 error)
         else:
             rospy.loginfo(
-                "model entry: head reset to upstream head_init %s in %.3fs "
-                "(-> %s)", list(UPSTREAM_HEAD_INIT), time.time() - started,
+                "model entry: head reset to model initialization pose %s in %.3fs "
+                "(-> %s)", list(MODEL_HEAD_INIT), time.time() - started,
                 head_ok)
             self._log_head_angles()
         return bool(handed_over)
@@ -652,7 +646,7 @@ class EvaluationProtocol:
             return
         rospy.loginfo(
             "model entry: measured head angles after reset: %s rad "
-            "(commanded %s)", positions, list(UPSTREAM_HEAD_INIT))
+            "(commanded %s)", positions, list(MODEL_HEAD_INIT))
 
     def _notify_initialized(self):
         """Try once; a missing, stalled or rejecting peer never resets the scene."""

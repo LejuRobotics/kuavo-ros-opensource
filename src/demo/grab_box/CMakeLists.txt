@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.5)
 
 project(grab_box)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_installed.cmake)
+
 set(_kuavo_arch_cmake "${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_common/cmake/kuavo_arch.cmake")
 if(EXISTS "${_kuavo_arch_cmake}")
   include("${_kuavo_arch_cmake}")

@@ -49,6 +49,7 @@ class ModelScoreStore(object):
         self._records = {}
         self._committed_rounds = set()
         self._round_results = []
+        self._all_rounds = []
         self._clear_previous_session()
 
     def _clear_previous_session(self):
@@ -58,7 +59,8 @@ class ModelScoreStore(object):
         atomic_write(self.average_json_file, json.dumps({
             "model_name": self.model_name, "session_id": self.session_id,
             "task_id": self.task_id, "valid_rounds": 0,
-            "score_sum": 0, "average": 0, "rounds": []}, indent=2) + "\n")
+            "score_sum": 0, "average": 0, "rounds": [],
+            "run_rounds": 0, "all_rounds": []}, indent=2) + "\n")
 
     def prepare(self, seed):
         """Expose the next round immediately, without committing an average."""
@@ -71,6 +73,30 @@ class ModelScoreStore(object):
 
     def invalidate(self, reason):
         invalidate_score(self.score_file, reason)
+        metadata = self._records.get(self.score_file)
+        if metadata is None or metadata["round"] in self._committed_rounds:
+            return
+        with open(os.path.splitext(self.score_file)[0] + ".json", encoding="utf-8") as stream:
+            payload = json.load(stream)
+        # Preparing a future round must not invalidate the already allocated one.
+        if any(payload.get(key) != value for key, value in metadata.items()):
+            return
+        values = {k: v for k, v in payload.items()
+                  if k not in set(metadata) | {"status", "model_run", "updated_at", "invalid_reason", "finish_reason"}}
+        record = dict(metadata, valid=False, score_values=values, finish_reason="invalid")
+        self._publish(self._round_results, self._all_rounds + [record])
+        self._all_rounds.append(record)
+        self._committed_rounds.add(metadata["round"])
+
+    def _publish(self, results, all_rounds):
+        score_sum = sum(item["score"] for item in results)
+        average = score_sum / len(results) if results else 0
+        payload = {"model_name": self.model_name, "session_id": self.session_id,
+                   "task_id": self.task_id, "valid_rounds": len(results),
+                   "score_sum": score_sum, "average": average, "rounds": results,
+                   "run_rounds": len(all_rounds), "all_rounds": all_rounds}
+        atomic_write(self.average_file, "{:.2f}\n".format(average))
+        atomic_write(self.average_json_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
     def allocate(self, seed):
         """Return the fixed score path; each completed round overwrites it."""
@@ -113,21 +139,15 @@ class ModelScoreStore(object):
 
         round_result = dict(model_run)
         round_result["score"] = total
+        # Persist the entire score payload for each committed round; the live
+        # score.json is overwritten before a polling evaluator may see it.
+        metadata_keys = set(metadata) | {"status", "model_run", "updated_at"}
+        round_result["score_values"] = {
+            key: value for key, value in payload.items() if key not in metadata_keys}
         results = self._round_results + [round_result]
-        score_sum = sum(item["score"] for item in results)
-        average = score_sum / len(results)
-        average_payload = {
-            "model_name": self.model_name,
-            "session_id": self.session_id,
-            "task_id": self.task_id,
-            "valid_rounds": len(results),
-            "score_sum": score_sum,
-            "average": average,
-            "rounds": results,
-        }
-        atomic_write(self.average_file, "{:.2f}\n".format(average))
-        atomic_write(self.average_json_file,
-                     json.dumps(average_payload, ensure_ascii=False, indent=2) + "\n")
+        all_rounds = self._all_rounds + [dict(round_result, valid=True)]
+        self._publish(results, all_rounds)
+        self._all_rounds = all_rounds
         self._round_results = results
         self._committed_rounds.add(round_id)
         return json_file

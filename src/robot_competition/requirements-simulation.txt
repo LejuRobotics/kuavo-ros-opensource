@@ -1,0 +1,2 @@
+mujoco==3.2.3
+PyOpenGL==3.1.7

@@ -1,0 +1,11 @@
+# Export the second robot's dependency prefix during the normal package install.
+if(NOT "$ENV{DESTDIR}" STREQUAL "")
+  message(FATAL_ERROR "4Pro dependency export requires an unstaged producer install; stage the resulting installed tree afterwards")
+endif()
+execute_process(
+  COMMAND /usr/bin/python3 "@OPENLET_ROOT@/src/robot_competition/scripts/install_4pro.py"
+          "@OPENLET_ROOT@" "@CMAKE_CURRENT_BINARY_DIR@" "${CMAKE_INSTALL_PREFIX}/4pro"
+  RESULT_VARIABLE openlet_result)
+if(NOT openlet_result EQUAL 0)
+  message(FATAL_ERROR "4Pro dependency export failed (${openlet_result}); release installation is incomplete")
+endif()

@@ -87,8 +87,16 @@ setup_container() {
     echo "[INFO] Reusing validated container ${CONTAINER_NAME}."
   else
     local -a gpu_args=()
+    if [[ -f "${REPO_DIR}/.git" ]]; then
+      local metadata
+      metadata="$(git -C "${REPO_DIR}" rev-parse --git-common-dir)"
+      [[ "$metadata" == /* ]] || metadata="${REPO_DIR}/${metadata}"
+      metadata="$(realpath "$metadata")"
+      # --git-common-dir may already be absolute.
+      gpu_args+=(--mount "type=bind,src=${metadata},dst=${metadata},readonly")
+    fi
     case "${SCENE1_GPU:-1}" in
-      1) gpu_args=(--gpus all) ;;
+      1) gpu_args+=(--gpus all) ;;
       0) ;;
       *) die "SCENE1_GPU must be 0 or 1" ;;
     esac
@@ -149,7 +157,7 @@ build_workspace() {
       cd /root/kuavo_ws
       mkdir -p /root/.config/lejuconfig
       source scripts/prepare_opensource_build.sh
-      catkin build kuavo_msgs mujoco_cpp humanoid_controllers \
+      catkin build --profile default kuavo_msgs mujoco_cpp humanoid_controllers \
         data_challenge_simulator --no-status -j"$1" \
         --cmake-args -Dpybind11_DIR=/opt/drake/lib/cmake/pybind11
     ' bash "${jobs}"
@@ -314,6 +322,13 @@ show_status() {
 }
 
 mode="${1:-}"
+case "$mode" in
+  build|task|task-headless|collect|model|replay|replay-headless)
+    if [[ -z "${KUAVO_SIM_LOCK_FD:-}" ]]; then
+      exec python3 "${SCRIPT_DIR}/scripts/simulation_guard.py" bash "$0" "$@"
+    fi
+    ;;
+esac
 case "${mode}" in
   setup)
     setup_container

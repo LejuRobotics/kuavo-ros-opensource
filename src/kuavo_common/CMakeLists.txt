@@ -167,3 +167,16 @@ else()
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}
     )
 endif()
+# Package-level export of the independent 4Pro dependencies. Normal no-install
+# builds do not execute this step; the nested dependency build disables it.
+option(OPENLET_EXPORT_4PRO "Export 4Pro dependencies during the release install" ON)
+get_filename_component(OPENLET_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+if(CATKIN_DEVEL_PREFIX AND OPENLET_EXPORT_4PRO
+   AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND CMAKE_INSTALL_PREFIX STREQUAL "${OPENLET_ROOT}/installed"
+   AND EXISTS "${OPENLET_ROOT}/src/robot_competition/scripts/install_4pro.py"
+   AND EXISTS "${OPENLET_ROOT}/src/humanoid-control/humanoid_interface/package.xml")
+    configure_file("${OPENLET_ROOT}/src/robot_competition/cmake/install_4pro.cmake.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/install_4pro.cmake" @ONLY)
+    install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install_4pro.cmake")
+endif()

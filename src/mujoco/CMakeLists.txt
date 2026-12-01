@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(mujoco_cpp)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../kuavo_common/cmake/kuavo_installed.cmake)
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/../kuavo_common/cmake/kuavo_arch.cmake)
 
 ## Compile as C++11, supported in ROS Kinetic and newer

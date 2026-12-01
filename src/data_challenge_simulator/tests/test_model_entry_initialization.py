@@ -271,7 +271,7 @@ def test_tasks_start_arm_publishers_after_required_sensor_or_base_gates():
         "chassis.wait_until_stopped(stop_speed_threshold, settle_timeout)") \
         < task2_init.index("trajectory = TrajectoryController(")
     assert "TrajectoryController(" not in task3
-    assert task3_init.index("chassis.move_to_pose(") < task3_init.index(
+    assert task3_init.index("initial_arm = wait_for_arm_state(robot_state)") < task3_init.index(
         "trajectory = TrajectoryController(")
 
 
@@ -282,18 +282,19 @@ def test_all_task_initializers_use_the_real_message_gate():
         assert "return wait_for_first_arm_state(timeout=timeout)" in function
 
 
-def test_task3_model_uses_isolated_open_loop_initialization():
+def test_task3_model_uses_isolated_direct_placement_initialization():
     entry = ENTRY.read_text()
     initialize = entry.index("def initialize_task3(")
     body = entry[initialize:entry.index("INITIALIZERS =")]
     assert "from task3_model_initialize import (" in body
     assert "from task3_initialize import (" not in body
+    assert "chassis = ModelInitializationChassis(" in body
 
     source = TASK3_MODEL_INIT.read_text()
     order = [
-        'move_base_open_loop(chassis, safe_base, "safe retreat")',
+        'place_base(chassis, safe_base, "safe retreat")',
         "trajectory.execute_trajectory(",
-        "move_base_open_loop(\n        chassis, initial_base, "
+        "place_base(\n        chassis, initial_base, "
         '"return to B0")',
     ]
     positions = [source.index(token) for token in order]
@@ -303,6 +304,14 @@ def test_task3_model_uses_isolated_open_loop_initialization():
         assert forbidden not in source
 
 
-def test_accepted_task3_initialization_is_unchanged():
+def test_task_collect_share_model_placement_without_changing_task_navigation():
+    task2 = TASK2.read_text()
+    assert "initialization_chassis = ModelInitializationChassis(" in task2
+    assert "pick_chassis = ChassisMotion(" in task2
     source = TASK3.read_text()
-    assert source.count("chassis.move_to_pose(") == 2
+    assert "from task3_model_initialize import run_initialization as place_and_prepare" in source
+    assert "return place_and_prepare(robot_state, chassis, config, trajectory)" in source
+    assert "initialization_chassis = (ModelInitializationChassis(" in source
+    assert "close_chassis(initialization_chassis)" in source
+    assert "chassis.move_to_pose(" not in source
+    assert "chassis=ChassisMotion(" in TASK3_SINGLE.read_text()

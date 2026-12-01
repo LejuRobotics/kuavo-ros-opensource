@@ -312,11 +312,10 @@ def test_ready_is_published_only_after_arm_handover():
 
     # Both halves of the upstream reset that the simulator has to mirror.
     assert "self.robot.set_external_control_arm_mode()" in handover_body
-    assert "self.robot.control_head(*UPSTREAM_HEAD_INIT)" in handover_body
+    assert "self.robot.control_head(*MODEL_HEAD_INIT)" in handover_body
 
-    # Upstream's simulation head_init is [0, 0.209], not zero: the model was
-    # trained against this head pose, so this value must not drift.
-    assert "UPSTREAM_HEAD_INIT = (0.0, 0.209)" in source
+    # Model initialization must match the collect camera pose.
+    assert "MODEL_HEAD_INIT = (0.0, math.radians(20.0))" in source
 
     # The helper reports failure through its return value; _initialize turns
     # that into a hard readiness gate after cleanup.
