@@ -32,8 +32,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <ctime>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -102,7 +104,20 @@ class MRT_ROS_Interface : public MRT_BASE {
    * @brief getPolicyReceiveCount returns the number of policy receive count
    * @return the number of policy receive count
    */
-  size_t getPolicyReceiveCount() const { return policyReceiveCount_; }
+  size_t getPolicyReceiveCount() const;
+
+  /**
+   * Reset completion and the policies received after that completion.
+   * requested advances when resetMpcNode() is called. completed advances only
+   * after that reset's service call finishes and the policy counter is cleared.
+   * policies_since_reset counts callbacks after the latest completed reset.
+   */
+  struct ResetObservation {
+    uint64_t requested{0};
+    uint64_t completed{0};
+    size_t policies_since_reset{0};
+  };
+  ResetObservation getResetObservation() const;
   /**
    * Launches the ROS publishers and subscribers to communicate with the MPC node.
    * @param nodeHandle
@@ -160,6 +175,10 @@ class MRT_ROS_Interface : public MRT_BASE {
   std::thread publisherWorker_;
   std::mutex publisherMutex_;
   std::condition_variable msgReady_;
+  mutable std::mutex policyCountMutex_;
+  uint64_t resetRequestedGeneration_{0};
+  uint64_t resetCompletedGeneration_{0};
+  size_t policiesSinceReset_{0};
   size_t policyReceiveCount_{0};
 };
 

@@ -90,6 +90,10 @@ namespace ocs2
       {
         stance_mode_ = stance_mode;
       }
+      bool lastSolveOk() const
+      {
+        return last_solve_ok_;
+      }
       void setPullUpState(bool pull_up_state)
       {
         pull_up_state_ = pull_up_state;
@@ -176,7 +180,12 @@ namespace ocs2
       Task formulateJointAccelTask(const vector_t &stateDesied, const vector_t &inputDesired, scalar_t period);
 
       void compensateFriction(vector_t &x);
+      void setLastSolveOk(bool ok)
+      {
+        last_solve_ok_ = ok;
+      }
 
+      bool last_solve_ok_{true};
       size_t numDecisionVars_;
       PinocchioInterface pinocchioInterfaceMeasured_, pinocchioInterfaceDesired_;
       CentroidalModelInfo info_;

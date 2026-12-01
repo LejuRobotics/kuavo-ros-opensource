@@ -295,6 +295,8 @@ namespace humanoid_controller
     bool startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose,
                                 const vector_t& target_arm_pos, bool synchronize_posture = true);
     void updateMPCRLInterpolation(double current_time);
+    // RL→MPC 插值结束后，用当前测量状态重置 MPC，新策略到达前保持 RESET_BASE。
+    bool finishRlToMpcInterpolation(double current_time);
     void startTransportMPCInterpolation();
 
     //waao： RL-RL插值
@@ -600,6 +602,7 @@ namespace humanoid_controller
     // 跨线程触发: service 回调/keyboard 置位, 主循环 update 消费。原子避免数据竞争。
     std::atomic<bool> reset_mpc_{false};
     ResettingMpcState resetting_mpc_state_{ResettingMpcState::NORMAL};
+    bool mpc_handoff_realign_pending_{false};
     bool disable_mpc_{false};
     bool disable_wbc_{false};
     int hardware_status_ = 0;
@@ -915,6 +918,9 @@ namespace humanoid_controller
     kuavo_msgs::jointCmd arm_cmd_stream_base_;
     vector_t arm_cmd_stream_q_;
     vector_t arm_cmd_stream_v_;
+    // WBC 失败时两个发布入口共用。为真期间 2ms 线程只重发 joint_cmd_hold_cmd_，不再推进手臂插补。
+    bool joint_cmd_hold_last_{false};
+    kuavo_msgs::jointCmd joint_cmd_hold_cmd_;
 
     double sensor_frequency_{1000.0};   // 传感器数据频率
     double sensor_dt_{0.001};           // 传感器数据采样周期，用于滤波器和数据缓冲区
