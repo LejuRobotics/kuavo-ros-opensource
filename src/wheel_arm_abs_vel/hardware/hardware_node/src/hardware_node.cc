@@ -478,7 +478,8 @@ namespace HighlyDynamic
         }
         // 与常规轮臂一致：手臂先到位，再做黑漫启动抓握。
         if (shutdownRequested() || !ros::ok()) return;
-        if (hardware_plant_->end_effector_type_ == "heiman") {
+        if (hardware_plant_->end_effector_type_ == "heiman" &&
+            nh_.param<bool>("sg100_startup_grip", true)) {
             static std::atomic<bool> startup_grip_started{false};
             if (!startup_grip_started.exchange(true) &&
                 !sg100::runStartupGrip(nh_, [this] { return shutdownRequested(); })) {

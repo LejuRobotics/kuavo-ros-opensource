@@ -125,10 +125,18 @@ namespace ocs2
       {
         return latestStanceposition_;
       }
+      bool isPullUpSampleBelowThreshold() const
+      {
+        return pullup_sample_below_threshold_;
+      }
+
       bool checkPullUp(double mass_threshold = 0.70, double alpha = 0.01)
       {
         if (estContactforce_.size() < 12)
+        {
+          pullup_sample_below_threshold_ = false;
           return false;
+        }
         
         // 检查时间间隔，如果相邻两次调用时间>0.5s，则重置滤波器
         ros::Time current_time = ros::Time::now();
@@ -147,8 +155,9 @@ namespace ocs2
         total_est_contact_force_ = total_est_contact_force_ * (1 - alpha) + new_total_est_contact_force_ * alpha;
         ros_logger_->publishValue("/state_estimate/checkPullUp/total_est_contact_force_", total_est_contact_force_);
 
-        // 计算当前时刻的判断结果
+        // 本拍滤波力是否低于阈值。窗口不一致时 checkPullUp 仍返回上一轮锁存，确认计时不能用那个返回值。
         bool current_result = (total_est_contact_force_ < mass_threshold * robotMass_ * 9.81);
+        pullup_sample_below_threshold_ = current_result;
         
         // 更新滑动窗口
         pullup_window_.push_back(current_result);
@@ -177,6 +186,7 @@ namespace ocs2
       {
         total_est_contact_force_ = robotMass_ * 9.81;
         last_pullup_state_ = false;
+        pullup_sample_below_threshold_ = false;
         pullup_window_.clear();
         last_pullup_check_time_ = ros::Time(); // 重置时间戳，让下次调用时重新初始化
         std::cout << "[StateEstimateBase] resetPullUpFilter called" << std::endl;
@@ -407,6 +417,7 @@ namespace ocs2
       std::deque<bool> pullup_window_;  // 滑动窗口用于存储历史判断结果
       const size_t pullup_window_size_ = 20;  // 滑动窗口大小
       bool last_pullup_state_ = false;  // 保存上一次的pullup状态
+      bool pullup_sample_below_threshold_ = false;  // 本拍滤波支撑力是否低于阈值
       ros::Time last_pullup_check_time_;
 
       int waistNum_ = 0;

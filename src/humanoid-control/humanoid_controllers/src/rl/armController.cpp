@@ -21,6 +21,8 @@ constexpr double kSwitchReturnPositionTolerance = 0.08;  // rad (~4.6 deg)
 constexpr double kSwitchReturnVelocityTolerance = 0.20;  // rad/s
 constexpr int kSwitchReturnSettledCycles = 3;
 constexpr double kSwitchReturnInterpolationEpsilon = 1e-6;
+// 进入外部控制时，只有目标贴近当前测量才开始跟踪，避免接上旧增量会话的过时姿势。
+constexpr double kFreshExternalTargetNearThreshold = 0.35;
 }  // namespace
 
 // 判断手臂关节是否为手腕关节（每侧 7 个关节，最后 3 个为手腕）：
@@ -166,6 +168,7 @@ void ArmController::reset()
     external_target_v_.setZero();
     external_target_received_ = false;
     fresh_external_target_pending_.store(false);
+    accept_distant_fresh_external_target_ = false;
     buffered_mode2_target_q_ = current_arm_pos_;
     buffered_mode2_target_v_.setZero();
     buffered_mode2_target_received_ = false;
@@ -1276,6 +1279,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
     arm_control_mode_ = ControlMode::kLocked;
     arm_vr_enabled_ = false;
     is_returning_from_external_ = false;
+    accept_distant_fresh_external_target_ = false;
     auto_swing_state_ = AutoSwingState::kSwing;  // 子状态仅在自动摆臂时有意义，离开时复位
   }
   else if (target_mode == 1)
@@ -1322,6 +1326,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
       arm_control_mode_ = ControlMode::kAutoSwing;
     }
      arm_vr_enabled_ = false;
+     accept_distant_fresh_external_target_ = false;
   }
   else if (target_mode == 2)
   {
@@ -1351,19 +1356,31 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
       use_absolute_handover = !use_incremental_ik;
     }
 
-    // Wait for a target published after this mode change.
+    // 尚未收到外部目标。切入前缓存的旧遥操姿势不能直接当成新目标。
+    // 复位中途再按 X+A：live 目标虽然可能距当前测量较远，但是恢复跟随，应当接受并限速跟上。
+    // 绝对 IK 另走 absolute_handover_active_：完整有效的新目标直接限速过渡。
+    const bool mid_reset_resume_follow = is_returning_from_external_;
     {
       std::lock_guard<std::mutex> lock(external_target_mutex_);
       external_target_received_ = false;
       absolute_handover_active_.store(use_absolute_handover);
       fresh_external_target_pending_.store(true);
+      accept_distant_fresh_external_target_ = mid_reset_resume_follow;
     }
     
     // 3. 标记开始插值阶段
     is_interpolating_ = true;
     
-    ROS_INFO("[ArmController] Switching to External Control: Waiting for external target to start interpolation (v_interp=%.2f)",
-             mode_interpolation_velocity_);
+    if (mid_reset_resume_follow)
+    {
+      ROS_INFO("[ArmController] Switching to External Control: mid-reset resume, waiting for the live target and rate-limit interpolating toward it even if farther than %.2f rad (v_interp=%.2f)",
+               kFreshExternalTargetNearThreshold, mode_interpolation_velocity_);
+    }
+    else
+    {
+      ROS_INFO("[ArmController] Switching to External Control: Waiting for external target to start interpolation (v_interp=%.2f)",
+               mode_interpolation_velocity_);
+    }
 
     arm_control_mode_ = ControlMode::kExternal;
     arm_vr_enabled_ = true;
@@ -1415,6 +1432,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
     arm_control_mode_ = ControlMode::kImpedance;
     arm_vr_enabled_ = false;
     is_returning_from_external_ = false;
+    accept_distant_fresh_external_target_ = false;
     auto_swing_state_ = AutoSwingState::kSwing;
   }
   else if (target_mode == 4)
@@ -1452,6 +1470,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
     arm_control_mode_ = ControlMode::kCartesianImpedance;
     arm_vr_enabled_ = false;
     is_returning_from_external_ = false;
+    accept_distant_fresh_external_target_ = false;
     auto_swing_state_ = AutoSwingState::kSwing;
   }
 
@@ -1900,6 +1919,8 @@ void ArmController::updateExternalControl(double dt)
   bool target_received = false;
   bool absolute_handover_active = false;
   bool handover_target_accepted = false;
+  bool accepted_distant_target = false;
+  double fresh_pose_error = std::numeric_limits<double>::infinity();
   std::uint64_t owner_epoch = 0;
   {
     // 与输入回调相同的加锁顺序：先 owner，再 target。这样读到的 epoch 和目标属于同一次切换。
@@ -1913,12 +1934,17 @@ void ArmController::updateExternalControl(double dt)
       raw_target_q = raw_external_target_q_;
       if (fresh_external_target_pending_.load(std::memory_order_acquire))
       {
-        // An incremental stream can still be publishing a pose from its previous session.
+        // 旧增量会话会继续发布切走之前的姿势。贴近当前测量才开始跟踪。
+        // 绝对 IK 不看距离。复位中途恢复跟随时，远目标也限速跟上。
         const bool valid_target = raw_target_q.size() == current_arm_pos_.size() &&
                                   raw_target_q.allFinite() && current_arm_pos_.allFinite();
+        const bool accept_distant = accept_distant_fresh_external_target_;
+        fresh_pose_error = valid_target
+                               ? (raw_target_q - current_arm_pos_).lpNorm<Eigen::Infinity>()
+                               : std::numeric_limits<double>::infinity();
         if (!valid_target ||
-            (!absolute_handover_active &&
-             (raw_target_q - current_arm_pos_).lpNorm<Eigen::Infinity>() > 0.35))
+            (!absolute_handover_active && !accept_distant &&
+             fresh_pose_error > kFreshExternalTargetNearThreshold))
         {
           external_target_received_ = false;
           target_received = false;
@@ -1926,6 +1952,11 @@ void ArmController::updateExternalControl(double dt)
         else
         {
           fresh_external_target_pending_.store(false, std::memory_order_release);
+          if (accept_distant)
+          {
+            accept_distant_fresh_external_target_ = false;
+            accepted_distant_target = fresh_pose_error > kFreshExternalTargetNearThreshold;
+          }
           handover_target_accepted = true;
         }
       }
@@ -1933,9 +1964,19 @@ void ArmController::updateExternalControl(double dt)
   }
   if (handover_target_accepted)
   {
-    ROS_INFO("[ArmController] %s", absolute_handover_active
-                 ? "Fresh absolute arm target received, starting rate-limited handover"
-                 : "External target matches the current arm pose, start tracking");
+    if (absolute_handover_active)
+    {
+      ROS_INFO("[ArmController] Fresh absolute arm target received, starting rate-limited handover");
+    }
+    else if (accepted_distant_target)
+    {
+      ROS_INFO("[ArmController] Mid-reset resume: live external target is %.3f rad from the current arm pose, start rate-limited interpolation",
+               fresh_pose_error);
+    }
+    else
+    {
+      ROS_INFO("[ArmController] External target matches the current arm pose, start tracking");
+    }
   }
   // 输入源切换由回调递增 epoch。这里等到新源的首个目标再作废差分，避免用上一个源的位置。
   if (target_received && owner_epoch != external_velocity_diff_owner_epoch_)

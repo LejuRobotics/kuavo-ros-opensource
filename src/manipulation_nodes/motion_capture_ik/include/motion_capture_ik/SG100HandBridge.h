@@ -47,6 +47,7 @@ class SG100HandBridge {
   using CommandHandler = std::function<void(const kuavo_msgs::SG100HandCommand&)>;
 
   explicit SG100HandBridge(ros::NodeHandle& nh);
+  SG100HandBridge(ros::NodeHandle& nh, const ros::NodeHandle* parameter_nh);
   ~SG100HandBridge();
 
   /// 在 start 前设置；直送驱动的同时仍发布命令话题。
@@ -104,6 +105,8 @@ class SG100HandBridge {
   bool right_enabled_ = true;
   ros::NodeHandle nh_;
   ros::NodeHandle gesture_nh_;
+  ros::NodeHandle parameter_nh_;
+  bool sdk_command_defaults_{false};
   ros::CallbackQueue callback_queue_;
   std::unique_ptr<ros::AsyncSpinner> spinner_;
 

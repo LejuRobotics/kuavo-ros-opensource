@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,19 @@ namespace HighlyDynamic {
 
 // SG100 dexterous hand command DOF (per hand): 11 joints.
 constexpr int SG100_HAND_CMD_DOF = 11;
+
+// Deployment contract: output_limit is the SDK value (0..1), not a fraction
+// to be rescaled to the SDK quantizer range. YAML joint curves override these.
+struct SG100CommandParameters {
+  float kp = 10.0f;
+  float kd = 0.2f;
+  float output_limit = 0.6f;
+  bool valid() const {
+    return std::isfinite(kp) && kp >= 0 && kp <= 10 &&
+           std::isfinite(kd) && kd >= 0 && kd <= 10 &&
+           std::isfinite(output_limit) && output_limit >= 0 && output_limit <= 1;
+  }
+};
 
 // 单手控制目标:11 维关节位置 + 可选逐关节控制元数据。
 // 逐关节数组为空时,由组装方回落到全局 control_mode / launch 默认值。
@@ -54,18 +68,23 @@ float sampleCurve(const std::vector<CurvePoint>& curve, float trig_pct);
 // 手势库(折线图格式)
 class SG100GestureLibrary {
  public:
-  // 加载折线图 YAML 文件。失败返回 false(并清空状态)。
+  // 加载折线图或 action_list YAML 文件。action_list 每行为
+  // [trigger_percent, 11 joint radians]，转换为位置曲线，保存时使用折线格式。
+  // 非法 action_list 使整库加载失败，避免跳过动作后改变手势编号。
+  // 失败返回 false(并清空状态)。
   bool load(const std::string& yaml_path);
 
   // 手势数量。
   std::size_t modeCount() const;
 
   // 按 key_mode(clamp 到 [0, modeCount)) 和 trigger(0~1) 解算单手目标。
-  bool buildTarget(int key_mode, float trigger, SG100HandPose& out) const;
+  bool buildTarget(int key_mode, float trigger, SG100HandPose& out,
+                   const SG100CommandParameters* defaults = nullptr) const;
 
   // 折线图解算:根据 trigger 采样 gesture 的 6 条折线,输出 SG100HandPose。
   bool buildCurveTarget(const CurveGesture& gesture, float trigger,
-                        SG100HandPose& out) const;
+                        SG100HandPose& out,
+                        const SG100CommandParameters* defaults = nullptr) const;
 
   // 新增单个手势。返回 false 当名称重复或关节数非法。
   bool addGesture(const std::string& name,

@@ -606,6 +606,7 @@ class IkRos:
                               and end_effector_type == "heiman")
         if self.sg100_enabled:
             self.sg100_gesture_client = Sg100VrGestureClient()
+            self._sg100_test_profile = self.sg100_gesture_client.gate.test_profile
             self.sg100_trigger_pub = rospy.Publisher(
                 "/sg100/mapper_triggers", Vector3Stamped, queue_size=1, tcp_nodelay=True)
             self._sg100_finger_locked = False
@@ -5009,7 +5010,8 @@ class IkRos:
         # 与 Drake 绝对式一致：左手 Y 按下沿锁定当前扳机，再按一次解除。
         # 锁定期间持续发布按下瞬间的值，并不再切手势。
         y_pressed = bool(getattr(msg, "left_second_button_pressed", False))
-        toggled = y_pressed and not getattr(self, "_sg100_y_pressed_last", False)
+        toggled = (not getattr(self, "_sg100_test_profile", False) and y_pressed
+                   and not getattr(self, "_sg100_y_pressed_last", False))
         self._sg100_y_pressed_last = y_pressed
         if toggled:
             self._sg100_finger_locked = not getattr(self, "_sg100_finger_locked", False)

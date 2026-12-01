@@ -178,6 +178,12 @@ install(FILES ${PLANTIK_LIBRARY}
 )
 endif()
 
+install(FILES launch/sg100_hand_control.launch DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch)
+install(FILES config/sg100_left_gesture.yaml config/sg100_right_gesture.yaml config/sg100_gesture_formats.md
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config)
+install(DIRECTORY config/sg100_test
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config)
+
 install(DIRECTORY include/${PROJECT_NAME}/
   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
 )

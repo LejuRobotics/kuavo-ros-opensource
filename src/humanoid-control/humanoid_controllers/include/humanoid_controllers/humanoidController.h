@@ -295,6 +295,8 @@ namespace humanoid_controller
     bool startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose,
                                 const vector_t& target_arm_pos, bool synchronize_posture = true);
     void updateMPCRLInterpolation(double current_time);
+    // RL→MPC 插值结束后，用当前测量状态重置 MPC，新策略到达前保持 RESET_BASE。
+    bool finishRlToMpcInterpolation(double current_time);
     void startTransportMPCInterpolation();
 
     //waao： RL-RL插值
@@ -600,6 +602,7 @@ namespace humanoid_controller
     // 跨线程触发: service 回调/keyboard 置位, 主循环 update 消费。原子避免数据竞争。
     std::atomic<bool> reset_mpc_{false};
     ResettingMpcState resetting_mpc_state_{ResettingMpcState::NORMAL};
+    bool mpc_handoff_realign_pending_{false};
     bool disable_mpc_{false};
     bool disable_wbc_{false};
     int hardware_status_ = 0;
@@ -642,6 +645,8 @@ namespace humanoid_controller
     double transport_base_height_{0.7};  // 搬运躯干高度(m)，低于正常 MPC 站高以降低重心
     double standupTime_{0.0};
     double pull_up_trigger_time_{0.0};  // 拉起保护触发时间
+    bool pull_up_below_threshold_{false};  // 滤波支撑力是否持续低于拉起阈值
+    double pull_up_below_since_{0.0};  // 滤波支撑力开始低于阈值的时刻
     double arm_mode_sync_time_{0.0};  // 手臂模式同步完成的时间（当前模式切换到期望模式的时间）
     std::shared_ptr<WbcBase> standUpWbc_;
     std::shared_ptr<WbcBase> sitDownWbc_;
@@ -913,6 +918,9 @@ namespace humanoid_controller
     kuavo_msgs::jointCmd arm_cmd_stream_base_;
     vector_t arm_cmd_stream_q_;
     vector_t arm_cmd_stream_v_;
+    // WBC 失败时两个发布入口共用。为真期间 2ms 线程只重发 joint_cmd_hold_cmd_，不再推进手臂插补。
+    bool joint_cmd_hold_last_{false};
+    kuavo_msgs::jointCmd joint_cmd_hold_cmd_;
 
     double sensor_frequency_{1000.0};   // 传感器数据频率
     double sensor_dt_{0.001};           // 传感器数据采样周期，用于滤波器和数据缓冲区

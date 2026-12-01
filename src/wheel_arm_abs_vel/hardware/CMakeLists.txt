@@ -80,6 +80,7 @@ set(PRIVATE_SOURCES ${CAN_SOURCES} ${MOTOR_SOURCES} ${CLAW_SOURCES} ${DEX_SOURCE
   ${PRIVATE_SDK}/canbus_sdk/src/canbus_ctrl.cpp
   ${PRIVATE_SDK}/leju_claw_driver/src/lejuclaw_can_customed.cpp
   hardware_node/src/hardware_node.cc hardware_node/src/sg100_hand_driver.cpp
+  ${HW_BASE}/hardware_node/src/sg100_joint_limit_monitor.cpp
   ${HW_BASE}/hardware_node/include/hardware_node/touch_dexhand_ros1.cpp
   ${HW_BASE}/hardware_node/src/revo2_dexhand_ros.cpp
   sg100/src/SG100GestureLibrary.cpp sg100/src/SG100HandBridge.cpp ${MOTION}/src/SG100JointLimits.cpp

@@ -642,9 +642,13 @@ private:
     std::uint64_t external_velocity_diff_owner_epoch_{0};
     bool external_target_received_;      // 是否已收到外部输入
     // 进入外部控制后，等待符合接管条件的新目标。
+    // 增量 IK：丢掉离当前手臂太远的旧目标，直到出现一帧贴近当前姿势的目标。
+    // 复位中途再按 X+A：即使目标较远，也限速跟上 live 目标。
+    // 绝对 IK：不看距离，收到完整有效的新目标后限速过渡。
     std::atomic<bool> fresh_external_target_pending_{false};
     const ExternalHandover external_handover_;
     std::atomic<bool> absolute_handover_active_{false};
+    bool accept_distant_fresh_external_target_{false};
     Eigen::VectorXd buffered_mode2_target_q_; // 自动切换缓冲期缓存的最新外部目标
     Eigen::VectorXd buffered_mode2_target_v_;
     bool buffered_mode2_target_received_{false};

@@ -1865,21 +1865,44 @@ namespace ocs2
             hand_wrench_enabled_ = false;
         }
 
-        // 获取当前步态名称
+        // 获取当前步态名称。单步转向每个摇杆周期都会问一次，服务在控制器起来前和关机后都不存在。
+        // 这时 call() 会马上失败；按周期打 ERROR 就会刷屏。失败后隔一段时间再试，关机过程不再调用。
         std::string getCurrentGaitName()
         {
-            kuavo_msgs::getCurrentGaitName srv;
-            if (get_current_gait_name_service_client_.call(srv)) {
-                if (srv.response.success) {
-                    return srv.response.gait_name;
-                } else {
-                    ROS_WARN("Failed to get current gait name - service returned success: false");
-                    return "";
-                }
-            } else {
-                ROS_ERROR("Failed to call /humanoid_get_current_gait_name service");
+            if (!ros::ok())
+            {
                 return "";
             }
+
+            const ros::Time now = ros::Time::now();
+            if (!gait_name_retry_time_.isZero() && now < gait_name_retry_time_)
+            {
+                return "";
+            }
+
+            kuavo_msgs::getCurrentGaitName srv;
+            if (!get_current_gait_name_service_client_.call(srv))
+            {
+                gait_name_retry_time_ = now + ros::Duration(0.5);
+                if (gait_name_service_available_)
+                {
+                    ROS_WARN_THROTTLE(5.0, "/humanoid_get_current_gait_name call failed, retry in 0.5s");
+                }
+                else
+                {
+                    ROS_DEBUG_THROTTLE(5.0, "/humanoid_get_current_gait_name is not available yet");
+                }
+                return "";
+            }
+
+            gait_name_retry_time_ = ros::Time(0);
+            gait_name_service_available_ = true;
+            if (srv.response.success)
+            {
+                return srv.response.gait_name;
+            }
+            ROS_WARN_THROTTLE(5.0, "Failed to get current gait name - service returned success: false");
+            return "";
         }
 
         void updateSingleStepTurning()
@@ -2316,6 +2339,8 @@ namespace ocs2
         
         ros::ServiceClient get_current_gait_service_client_;
         ros::ServiceClient get_current_gait_name_service_client_;
+        ros::Time gait_name_retry_time_;                 // 步态名服务失败后的下次重试时刻
+        bool gait_name_service_available_{false};        // 本次进程里是否成功调用过步态名服务
         
         // 控制器切换保护相关变量
         bool controller_switching_{false};              // 标志控制器是否正在切换

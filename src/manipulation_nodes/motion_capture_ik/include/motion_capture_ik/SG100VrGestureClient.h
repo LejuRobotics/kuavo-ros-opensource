@@ -60,6 +60,7 @@ class SG100VrGestureClient {
   int pending_dir_ = 0;
   bool debounce_ = false;
   ros::WallTime pending_start_;
+  bool test_profile_ = false;
   bool finger_locked_ = false;
   bool y_pressed_last_ = false;
   float frozen_left_ = 0.f;

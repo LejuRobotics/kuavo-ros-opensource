@@ -115,6 +115,59 @@ namespace humanoid_controller
       return out;
     }
 
+    bool jointCommandBodyFinite(const kuavo_msgs::jointCmd& cmd, size_t body_count)
+    {
+      if (body_count == 0 || cmd.joint_q.size() < body_count || cmd.joint_v.size() < body_count || cmd.tau.size() < body_count)
+        return false;
+      for (size_t i = 0; i < body_count; ++i)
+      {
+        if (!std::isfinite(cmd.joint_q[i]) || !std::isfinite(cmd.joint_v[i]) || !std::isfinite(cmd.tau[i]))
+          return false;
+      }
+      return true;
+    }
+
+    bool jointCommandFinite(const kuavo_msgs::jointCmd& cmd)
+    {
+      const size_t count = cmd.joint_q.size();
+      if (count == 0 || cmd.joint_v.size() < count || cmd.tau.size() < count)
+        return false;
+      for (size_t i = 0; i < count; ++i)
+      {
+        if (!std::isfinite(cmd.joint_q[i]) || !std::isfinite(cmd.joint_v[i]) || !std::isfinite(cmd.tau[i]))
+          return false;
+      }
+      return true;
+    }
+
+    void copyBodyCommandToOutput(const kuavo_msgs::jointCmd& cmd, int joint_num_real, int waist_num, int joint_num, int arm_num,
+                                 vector_t& output_pos, vector_t& output_vel, vector_t& output_tau)
+    {
+      const int leg_waist = joint_num_real + waist_num;
+      for (int i = 0; i < leg_waist; ++i)
+      {
+        if (i < output_pos.size())
+          output_pos(i) = cmd.joint_q[static_cast<size_t>(i)];
+        if (i < output_vel.size())
+          output_vel(i) = cmd.joint_v[static_cast<size_t>(i)];
+        if (i < output_tau.size())
+          output_tau(i) = cmd.tau[static_cast<size_t>(i)];
+      }
+      for (int i = 0; i < arm_num; ++i)
+      {
+        const int out_index = waist_num + joint_num + i;
+        const size_t cmd_index = static_cast<size_t>(leg_waist + i);
+        if (cmd_index >= cmd.joint_q.size())
+          break;
+        if (out_index >= 0 && out_index < output_pos.size())
+          output_pos(out_index) = cmd.joint_q[cmd_index];
+        if (out_index >= 0 && out_index < output_vel.size())
+          output_vel(out_index) = cmd.joint_v[cmd_index];
+        if (out_index >= 0 && out_index < output_tau.size())
+          output_tau(out_index) = cmd.tau[cmd_index];
+      }
+    }
+
     template <typename T>
     void loadOptionalTaskParam(const std::string& taskFile, const std::string& key, T& value)
     {
@@ -2826,6 +2879,7 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
         {
           std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
           arm_cmd_stream_halted_ = false;
+          joint_cmd_hold_last_ = false;
         }
         last_ultra_fast_mode_ = true;
         last_wbc_arm_cmd_q_.resize(0);
@@ -2909,6 +2963,7 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     {
       std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
       arm_cmd_stream_halted_ = false;
+      joint_cmd_hold_last_ = false;
     }
     // Initial state
     // set the initial state = {0, 0, 0, 0, 0, 0, 0, 0, 0.976, 0, 0, 0, 0, 0, 0.35, -0.90, -0.55, 0, 0, 0, 0.35, -0.90, -0.55, 0}
@@ -3901,6 +3956,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
     revokeArmCmdStreamLocked();
     arm_cmd_stream_halted_ = true;
+    joint_cmd_hold_last_ = false;
     ++arm_cmd_stream_epoch_;
   }
 
@@ -3957,6 +4013,17 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       {
         continue;
       }
+      if (joint_cmd_hold_last_)
+      {
+        // 失败期间直接重发最后一条有效全身指令，插补器停在原地。
+        if (!jointCommandFinite(joint_cmd_hold_cmd_))
+          continue;
+        kuavo_msgs::jointCmd held = joint_cmd_hold_cmd_;
+        held.header.stamp = ros::Time::now();
+        publishControlCommands(held);
+        last_published_joint_cmd_ = held;
+        continue;
+      }
       vector_t q;
       vector_t v;
       if (!applyArmTrajInterpolator(ros::Time::now(), period, q, v))
@@ -3981,6 +4048,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       arm_cmd_stream_v_ = v;
       arm_cmd_stream_output_valid_ = true;
       publishControlCommands(cmd);
+      last_published_joint_cmd_ = cmd;
     }
   }
 
@@ -3996,6 +4064,8 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     }
     wbc_ran_this_frame_ = false;  // 本帧复位，endTimer 时置位
     bool finish_posture_interpolation_after_frame = false;
+    bool hold_last_published_joint_cmd = false;
+    bool publish_joint_cmd = true;
     uint64_t arm_cmd_frame_epoch = 0;
     {
       std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
@@ -4433,11 +4503,11 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                 }
                 else if (transport_mode_state_ != TRANSPORT_READY)
                 {
-                  const bool mpc_ready = mrtRosInterface_->initialPolicyReceived() &&
-                                         mrtRosInterface_->updatePolicy() &&
-                                         mrtRosInterface_->isPolicyUpdated() &&
-                                         mrtRosInterface_->getPolicyReceiveCount() > 1;
-                  if (is_rl_controller_ || mpc_ready)
+                  // MPC→RL 插值结束即交接。RL→MPC 先用当前测量状态重置 MPC，
+                  // 新策略到达前继续留在 RESET_BASE，避免用切换起点的旧策略进常规 WBC。
+                  const bool handoff_ready = is_rl_controller_ ||
+                                             finishRlToMpcInterpolation(currentObservation_.time);
+                  if (handoff_ready)
                   {
                     if (!is_rl_controller_)
                       standupTime_ = currentObservation_.time;
@@ -4885,16 +4955,19 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         else
         {
           static vector_t x;
+          WbcBase* solved_wbc = wbc_.get();
 
           if (resetting_mpc_state_ != ResettingMpcState::NORMAL || is_torso_interpolation_active_)
           {
             x = standUpWbc_->update(optimizedState2WBC_mrt_, optimizedInput2WBC_mrt_, measuredRbdStateReal_,
                                     ModeNumber::SS, period.toSec(), false);
+            solved_wbc = standUpWbc_.get();
           }
           else if (seat_offset_running)
           {
             x = sitDownWbc_->update(optimizedState2WBC_mrt_, optimizedInput2WBC_mrt_, measuredRbdStateReal_,
                                      ModeNumber::SS, period.toSec(), false);
+            solved_wbc = sitDownWbc_.get();
           }
           else
           {
@@ -4902,35 +4975,58 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                               period.toSec(), is_mpc_updated);
           }
 
-          vector_t torque = x.tail(infoWBC.actuatedDofNum);
-          const vector_t& wbc_planned_joint_acc = x.segment(6, infoWBC.actuatedDofNum);
-          const vector_t& wbc_planned_body_acc = x.head(6);
-          const vector_t& wbc_planned_contact_force =
-              x.segment(6 + infoWBC.actuatedDofNum, wbc_->getContactForceSize());
-          ros_logger_->publishVector("/humanoid_controller/torque", torque);
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_joint_acc", wbc_planned_joint_acc);
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/linear", wbc_planned_body_acc.head<3>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/angular", wbc_planned_body_acc.tail<3>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/left_foot",
-                                      wbc_planned_contact_force.head<12>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/right_foot",
-                                      wbc_planned_contact_force.tail<12>());
+          const int actuated_dof = infoWBC.actuatedDofNum;
+          const int contact_force_dim = static_cast<int>(wbc_->getContactForceSize());
+          const bool wbc_shape_ok = actuated_dof > 0 && contact_force_dim > 0 &&
+                                    x.size() == 6 + actuated_dof + contact_force_dim + actuated_dof;
+          const bool qp_failed = solved_wbc == nullptr || !solved_wbc->lastSolveOk();
+          vector_t torque;
+          vector_t wbc_planned_joint_acc;
+          vector_t wbc_planned_body_acc = vector_t::Zero(6);
+          vector_t wbc_planned_contact_force;
+          if (wbc_shape_ok)
+          {
+            torque = x.tail(actuated_dof);
+            wbc_planned_joint_acc = x.segment(6, actuated_dof);
+            wbc_planned_body_acc = x.head(6);
+            wbc_planned_contact_force = x.segment(6 + actuated_dof, contact_force_dim);
+          }
+          if (wbc_shape_ok)
+          {
+            ros_logger_->publishVector("/humanoid_controller/torque", torque);
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_joint_acc", wbc_planned_joint_acc);
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/linear", wbc_planned_body_acc.head<3>());
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/angular", wbc_planned_body_acc.tail<3>());
+            if (contact_force_dim >= 24)
+            {
+              ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/left_foot",
+                                          wbc_planned_contact_force.head<12>());
+              ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/right_foot",
+                                          wbc_planned_contact_force.tail<12>());
+            }
+          }
 
           vector_t posDes = centroidal_model::getJointAngles(optimizedState2WBC_mrt_, infoWBC);
           vector_t velDes = centroidal_model::getJointVelocities(optimizedInput2WBC_mrt_, infoWBC);
 
           scalar_t dt = period.toSec();
-          // P3 座椅偏置：关节参考已由 SitControlManager 写入 optimizedState，勿再对 WBC 关节加速度积分叠加
-          if (!seat_offset_running)
+          const bool acc_unusable = !wbc_shape_ok || !wbc_planned_joint_acc.allFinite() || !torque.allFinite() ||
+                                    wbc_planned_joint_acc.array().abs().maxCoeff() > 2000.0;
+          // QP 失败、解非有限或加速度超限时，等关节指令组完再换成上一拍真正发出的 q/v/tau。
+          // output_* 初始化是 0，RL 也不更新它，不能把它当成上一拍。
+          const bool discard_wbc_solution = qp_failed || acc_unusable;
+          if (discard_wbc_solution)
           {
-            bool is_joint_acc_out_of_range = wbc_planned_joint_acc.array().abs().maxCoeff() > 2000;
-            if (is_joint_acc_out_of_range)
-            {
-              ROS_INFO_STREAM("wbc_planned_joint_acc is out of range!");
+            hold_last_published_joint_cmd = true;
+            ROS_WARN_STREAM_THROTTLE(0.2, "discard WBC solution, hold last published joint command. qp_failed="
+                                              << qp_failed << " shape_ok=" << wbc_shape_ok);
+            if (wbc_shape_ok)
               std::cerr << "wbc_planned_joint_acc: " << wbc_planned_joint_acc.transpose() << std::endl;
-              torque = output_tau_;
-            }
-            else
+          }
+          else
+          {
+            // P3 座椅偏置：关节参考已由 SitControlManager 写入 optimizedState，勿再对 WBC 关节加速度积分叠加
+            if (!seat_offset_running)
             {
               posDes = posDes + 0.5 * wbc_planned_joint_acc * dt * dt;
               velDes = velDes + wbc_planned_joint_acc * dt;
@@ -4945,6 +5041,9 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                 velDes.tail(armNumReal_) = armVelKeep;
               }
             }
+            output_pos_ = posDes;
+            output_vel_ = velDes;
+            output_tau_ = torque;
           }
 
           if (!safetyChecker_->check(currentObservation_, optimizedState_mrt, optimizedInput_mrt))
@@ -4972,9 +5071,6 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             return;
           }
 
-          output_pos_ = posDes;
-          output_vel_ = velDes;
-          output_tau_ = torque;
           if (seat_offset_running)
             ros_logger_->publishValue("/seat/leg_l3_cmd_rad", output_pos_(2));
           wbcTimer_.endTimer();
@@ -5166,6 +5262,11 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     }
     else   //RL控制器
     {
+      kuavo_msgs::jointCmd published_snapshot;
+      {
+        std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+        published_snapshot = last_published_joint_cmd_;
+      }
       if (is_mpc_controller_) // 处理一次从MPC切换的逻辑
       {
         std::cout << "HumanoidController::update: pause MPC" << std::endl;
@@ -5173,7 +5274,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         // The prepared IK pose and the first live AMP policy need not agree.
         // Continue the entire last emitted WBC command, including torque;
         // AMP joint_q alone is not its desired joint posture on v55.
-        mpc_to_amp_blend_pending_ = current_controller_ptr_ && !last_published_joint_cmd_.control_modes.empty() &&
+        mpc_to_amp_blend_pending_ = current_controller_ptr_ && !published_snapshot.control_modes.empty() &&
             (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
              current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
              current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
@@ -5209,8 +5310,8 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
           ROS_ERROR_THROTTLE(1.0, "[RL] Target joint command unavailable; keeping the last valid command");
           stopRLToRLInterpolation();
           is_rl_to_rl_switch = false;
-          if (mpc_to_amp_blend_pending_ && !last_published_joint_cmd_.control_modes.empty())
-            jointCmdMsg = last_published_joint_cmd_;
+          if (mpc_to_amp_blend_pending_ && !published_snapshot.control_modes.empty())
+            jointCmdMsg = published_snapshot;
           else if (has_last_rl_joint_cmd_)
             jointCmdMsg = last_rl_joint_cmd_;
           else
@@ -5220,7 +5321,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         else if (mpc_to_amp_blend_pending_)
         {
           // Start the clock only once the complete target command is ready.
-          cmd_blend_.start(currentObservation_.time, last_published_joint_cmd_,
+          cmd_blend_.start(currentObservation_.time, published_snapshot,
                            static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_), "MPC->AMP");
           mpc_to_amp_blend_pending_ = false;
         }
@@ -5478,11 +5579,74 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       cmd_blend_.apply(currentObservation_.time, jointCmdMsg,
                        static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_), ros_logger_);
 
+    // 续接会改写本拍指令，保持必须放在它后面，否则 0.2s 混合会把上一拍再写掉。
+    // 快照和保持标志与 2ms 线程共用同一把锁，避免读到指令流启动时的旧全身力矩。
+    if (hold_last_published_joint_cmd)
+    {
+      const size_t body_count = static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_);
+      kuavo_msgs::jointCmd snapshot;
+      bool have_snapshot = false;
+      {
+        std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+        snapshot = last_published_joint_cmd_;
+        have_snapshot = jointCommandFinite(snapshot) && jointCommandBodyFinite(snapshot, body_count);
+        if (have_snapshot)
+        {
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = snapshot;
+        }
+      }
+      bool restored = false;
+      if (have_snapshot)
+      {
+        jointCmdMsg = snapshot;
+        jointCmdMsg.header.stamp = time;
+        restored = true;
+      }
+      else if (jointPosWBC_.size() >= static_cast<Eigen::Index>(body_count) &&
+               jointPosWBC_.head(static_cast<Eigen::Index>(body_count)).allFinite() &&
+               jointCmdMsg.joint_q.size() >= body_count && jointCmdMsg.joint_v.size() >= body_count &&
+               jointCmdMsg.tau.size() >= body_count)
+      {
+        for (size_t i = 0; i < jointCmdMsg.joint_q.size(); ++i)
+        {
+          if (i < body_count)
+            jointCmdMsg.joint_q[i] = jointPosWBC_(static_cast<Eigen::Index>(i));
+          if (i < jointCmdMsg.joint_v.size())
+            jointCmdMsg.joint_v[i] = 0.0;
+          if (i < jointCmdMsg.tau.size())
+            jointCmdMsg.tau[i] = 0.0;
+        }
+        restored = jointCommandFinite(jointCmdMsg);
+        if (restored)
+        {
+          std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = jointCmdMsg;
+        }
+      }
+      if (restored)
+      {
+        copyBodyCommandToOutput(jointCmdMsg, jointNumReal_, waistNum_, jointNum_, armNumReal_,
+                                output_pos_, output_vel_, output_tau_);
+      }
+      else
+      {
+        publish_joint_cmd = false;
+        {
+          std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = kuavo_msgs::jointCmd();
+        }
+        ROS_ERROR_THROTTLE(1.0, "[humanoid Controller] discard WBC solution and no finite previous or measured command; skip joint command");
+      }
+    }
+
     // 发布控制命令
     // 延迟测量: 发布滤波后的手臂轨迹数据 + WBC处理延迟
     {
       // 发布滤波后的手臂轨迹数据（弧度转角度，与IK节点发布格式一致）
-      if (armTrajFilteredPub_ && armNumReal_ > 0) {
+      if (publish_joint_cmd && armTrajFilteredPub_ && armNumReal_ > 0) {
         sensor_msgs::JointState filteredMsg;
         filteredMsg.header.stamp = time;
         filteredMsg.position.resize(armNumReal_);
@@ -5521,8 +5685,26 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       {
         // 安全停机已经作废这一拍。不能在这里重新打开 2ms 指令流，也不能再发这一拍。
       }
+      else if (!publish_joint_cmd)
+      {
+        // 没有可用的上一拍或实测位置。本拍不发，2ms 线程也不再推进插补。
+      }
+      else if (hold_last_published_joint_cmd)
+      {
+        // 只按本拍是否失败保持。成员标志留给后面的正常发布分支清除，否则一次失败后再也走不出去。
+        const bool stream_already = arm_cmd_stream_active_ && arm_cmd_stream_base_valid_;
+        if (!stream_already)
+        {
+          arm_cmd_stream_active_ = false;
+          arm_cmd_stream_base_valid_ = false;
+          publishControlCommands(jointCmdMsg);
+          last_published_joint_cmd_ = jointCmdMsg;
+          posture_frame_published = true;
+        }
+      }
       else if (publish_arm_from_stream && !arm_cmd_stream_halted_)
       {
+        joint_cmd_hold_last_ = false;
         const bool stream_already = arm_cmd_stream_active_ && arm_cmd_stream_base_valid_;
         arm_cmd_stream_base_ = jointCmdMsg;
         arm_cmd_stream_base_valid_ = !jointCmdMsg.joint_q.empty();
@@ -5531,17 +5713,21 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             ultra_fast_mode_ == kuavo_msgs::changeArmCtrlMode::Request::ik_ultra_fast_mode;
         arm_cmd_stream_active_ = arm_cmd_stream_base_valid_ && still_ultra_fast;
         // 指令流已经在发时，本拍不再发，避免和 2ms 线程各写一次 SHM。
+        // 实际发出的指令由 2ms 线程写入 last_published_joint_cmd_。
         if (!stream_already && still_ultra_fast)
         {
           publishControlCommands(jointCmdMsg);
+          last_published_joint_cmd_ = jointCmdMsg;
           posture_frame_published = true;
         }
       }
       else
       {
+        joint_cmd_hold_last_ = false;
         arm_cmd_stream_active_ = false;
         arm_cmd_stream_base_valid_ = false;
         publishControlCommands(jointCmdMsg);
+        last_published_joint_cmd_ = jointCmdMsg;
         posture_frame_published = true;
       }
     }
@@ -5553,12 +5739,8 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       if (is_rl_controller_ && current_controller_ptr_)
         current_controller_ptr_->onInterpolationComplete();
     }
-    if (posture_frame_published)
-    {
-      last_published_joint_cmd_ = jointCmdMsg;
-      if (is_rl_controller_ && !transport_flow)
-        last_rl_joint_cmd_ = jointCmdMsg;
-    }
+    if (posture_frame_published && is_rl_controller_ && !transport_flow)
+      last_rl_joint_cmd_ = jointCmdMsg;
     {
       robotVisualizer_->updateSimplifiedArmPositions(simplifiedJointPos_);
       if (is_rl_controller_ || resetting_mpc_state_ != ResettingMpcState::NORMAL)
@@ -5787,20 +5969,52 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       // 发布拉起保护启用状态
       ros_logger_->publishValue("/state_estimate/enable_pull_up", enable_pull_up);
 
+      bool pull_up_checked = false;
       bool new_pull_up_state = false;
+      bool force_below_threshold = false;
       if (enable_pull_up)
       {
         new_pull_up_state = stateEstimate_->checkPullUp(pull_up_force_threshold_);
+        pull_up_checked = true;
+        force_below_threshold = stateEstimate_->isPullUpSampleBelowThreshold();
       }
+      // 确认计时看本拍滤波力，不看 checkPullUp 的窗口锁存。
+      // 窗口在真假混合时会一直返回上一轮结果，短时低力后再在阈值附近波动也会被累加到 0.30 秒。
+      // 力回到阈值以上，或本拍没有做拉起检测，都重新计时。
+      constexpr double kPullUpConfirmSec = 0.30;
+      if (pull_up_checked && force_below_threshold)
+      {
+        if (!pull_up_below_threshold_)
+        {
+          pull_up_below_threshold_ = true;
+          pull_up_below_since_ = currentObservation_.time;
+        }
+      }
+      else
+      {
+        pull_up_below_threshold_ = false;
+      }
+      const bool pull_up_confirmed = pull_up_checked && force_below_threshold && pull_up_below_threshold_ &&
+                                     (currentObservation_.time - pull_up_below_since_ >= kPullUpConfirmSec);
+
       ros_logger_->publishValue("/state_estimate/pull_up_state", isPullUp_);
-      if (enable_pull_up &&  new_pull_up_state && !isPullUp_)
+      if (pull_up_confirmed && !isPullUp_)
       {
         ROS_WARN_STREAM("Pull up detected");
         isPullUp_ = true;
         setPullUpState_=true;
         pull_up_trigger_time_ = currentObservation_.time;  // 记录触发时间
         ROS_WARN_STREAM("now Contact Force: " << contactForce_[2]+contactForce_[8] <<
-                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81);
+                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81 <<
+                        ", low-force held for " << (currentObservation_.time - pull_up_below_since_) << " s");
+      }
+      else if (isPullUp_ && pull_up_checked && !new_pull_up_state)
+      {
+        // 支撑力在急停前恢复，说明是下蹲卸载而不是被拎起，解除锁存。
+        ROS_WARN_STREAM("Pull up cleared: contact force recovered before protection action");
+        isPullUp_ = false;
+        setPullUpState_ = false;
+        pull_up_below_threshold_ = false;
       }
       else if (isPullUp_ && (currentObservation_.time - pull_up_trigger_time_ > 2.0))
       {
@@ -7022,6 +7236,60 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
   }
 
   
+  bool humanoidController::finishRlToMpcInterpolation(double current_time)
+  {
+    if (!std::isfinite(current_time) || !currentObservation_.state.allFinite() ||
+        currentObservation_.input.size() == 0)
+    {
+      ROS_ERROR_THROTTLE(1.0, "[Switch/RL->MPC] measured state is not finite, keep RESET_BASE");
+      return false;
+    }
+
+    if (!mpc_handoff_realign_pending_)
+    {
+      vector_t target_input = vector_t::Zero(currentObservation_.input.size());
+      const auto& info = centroidalModelInfo_;
+      const int force_dim = static_cast<int>(3 * info.numThreeDofContacts);
+      if (force_dim >= 24 && target_input.size() >= force_dim && contactForce_.size() >= 9)
+      {
+        const double fz_left = std::max(0.0, static_cast<double>(contactForce_(2)));
+        const double fz_right = std::max(0.0, static_cast<double>(contactForce_(8)));
+        for (int i = 0; i < 4; ++i)
+          target_input(3 * i + 2) = fz_left / 4.0;
+        for (int i = 4; i < 8; ++i)
+          target_input(3 * i + 2) = fz_right / 4.0;
+      }
+      currentObservation_.input = target_input;
+      const TargetTrajectories target({current_time}, {currentObservation_.state}, {target_input});
+      mrtRosInterface_->resetMpcNode(target);
+      mpc_handoff_realign_pending_ = true;
+      ROS_INFO("[Switch/RL->MPC] interpolation done, realign MPC to measured state");
+      return false;
+    }
+
+    // 重置在独立线程里清计数，主循环可能先收到新策略。用重置代号判断这一轮是否已经完成。
+    const auto reset_observation = mrtRosInterface_->getResetObservation();
+    const bool reset_settled = reset_observation.requested != 0 &&
+                               reset_observation.completed == reset_observation.requested &&
+                               reset_observation.policies_since_reset > 1;
+    const bool ready = reset_settled &&
+                       mrtRosInterface_->initialPolicyReceived() &&
+                       mrtRosInterface_->updatePolicy() &&
+                       mrtRosInterface_->isPolicyUpdated();
+    if (!ready)
+    {
+      ROS_INFO_THROTTLE(1.0, "[Switch/RL->MPC] waiting for realigned MPC policy (requested=%llu completed=%llu policies=%zu)",
+                        static_cast<unsigned long long>(reset_observation.requested),
+                        static_cast<unsigned long long>(reset_observation.completed),
+                        reset_observation.policies_since_reset);
+      return false;
+    }
+
+    mpc_handoff_realign_pending_ = false;
+    ROS_INFO("[Switch/RL->MPC] realigned MPC policy ready, enter NORMAL");
+    return true;
+  }
+
   // ==================== MPC-RL 插值系统实现 ====================
   // 注意：target_torso_pose 输入约定为 [x,y,z, roll,pitch,yaw]，
   // 但 torso_interpolation_result_ 输出到 WBC 时约定为 [x,y,z, yaw,pitch,roll]，
@@ -7126,6 +7394,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     last_interpolated_pose_ = current_torso_pose;
     last_interpolation_time_ = current_time - 0.01;
     is_torso_interpolation_active_ = true;
+    mpc_handoff_realign_pending_ = false;
     ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs (t=%.2fm a=%.2frad)",
              is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
              duration, torso_distance, arm_distance);
