@@ -117,7 +117,10 @@ void AmpWaqController::updateObservation(const Eigen::VectorXd&, const SensorDat
     }
     command.scale();
     const bool standing = command.cmdStance_ >= 0.5;
-    if (!standing) applyYawCompensation(command);
+    if (!standing) {
+      applyYawCompensation(command);
+      gaitReceiver()->limitPolicyMixedMotion(command);
+    }
     Eigen::Vector3d velocity(command.cmdVelLineX_, command.cmdVelLineY_, command.cmdVelAngularZ_);
     if (standing) velocity.setZero();
     if (sensors.jointPos_.size() < AmpWaqObservation::kJoints ||

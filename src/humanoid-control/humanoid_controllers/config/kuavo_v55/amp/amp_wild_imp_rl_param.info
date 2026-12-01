@@ -22,7 +22,7 @@ use_interploate_from_mpc     true       ; 从MPC切换到这个模型时是使�
 use_default_motor_csp_kpkd       false  ; ECmaster的电机是否使用默认的kpkd(kuavo.json),还是当前info中定义的，motor_pdo_kp、motor_pdo_kd
 use_amp_ruiwo_kpkd          true  ; 是否在 AMP 控制器中使用并切换 AMP 专用 Ruiwo 手臂增益(true/false)
 
-networkModelFile          /ampwildimp_1.onnx;
+networkModelFile          /ampsoftjzx261201_1.onnx;
 commandData
 {
     inital
@@ -150,20 +150,19 @@ armImpedance
     ; （默认=配置了阻抗时取 3；激活瞬间若手臂正在归位，ArmController 会拒绝，控制器会在 2s 内重试）
     enterOnActivate     3
     ; 阻抗刚度/阻尼（arm-sized：左臂 zarm_l1..l7 在前，右臂 zarm_r1..r7 在后，共14维）
-    ; 固定关节阻抗：直接使用下列 kp/kd，不启用肩部可变阻抗与平滑回位。
-    ; 当前调试值：第二关节 kp=20，第三关节 kp=12、kd=0.15。
+    ; 固定关节阻抗，使用部署仓库原有的手臂 kp/kd。
     kp
     {
-        (0,0)   18.0     ; zarm_l1
+        (0,0)   14.0     ; zarm_l1
         (1,0)   25.0     ; zarm_l2：第二关节回位加强
-        (2,0)   8.0      ; zarm_l3：固定阻抗回位
+        (2,0)   12.0      ; zarm_l3：固定阻抗回位
         (3,0)   4.0     ; zarm_l4
         (4,0)   7.0     ; zarm_l5
         (5,0)   7.0     ; zarm_l6
         (6,0)   7.0     ; zarm_l7
-        (7,0)   18.0     ; zarm_r1
+        (7,0)   14.0     ; zarm_r1
         (8,0)   25.0     ; zarm_r2：第二关节回位加强
-        (9,0)   8.0      ; zarm_r3：固定阻抗回位
+        (9,0)   12.0      ; zarm_r3：固定阻抗回位
         (10,0)  4.0     ; zarm_r4
         (11,0)  7.0     ; zarm_r5
         (12,0)  7.0     ; zarm_r6
@@ -196,7 +195,8 @@ armImpedance
     ;   肘目标 = 肘参考位 + k · min(0, 肩pitch位移)；肩 pitch 只有【负向】偏移时肘才跟，正向偏移肘不动。
     ;   位移量 = 肩pitch测量值 − 肩pitch参考位（参考位与阻抗目标一致：targetSource=0 时即默认位）。
     ;   关节约定：l1/r1 = 肩 pitch（绕Y），l4/r4 = 肘；ratio 即 k，0.5 表示 pitch 动 10° 肘跟 5°。
-    elbowFollowEnabled      true
+    elbowFollowEnabled      false
+    holdElbowPosition       true   ; 模式3下肘关节以 CSP 保持阻抗参考位
     elbowFollowRatio        1.5
     elbowFollowMaxOffsetDeg 50.0    ; 随动角度上限（度，相对参考位；<=0 不限制）
     ; obsInputEnabled 默认 true：真实手臂角度/速度进入模型，是拉手臂带动身体的输入链路。
@@ -207,14 +207,16 @@ armImpedance
     ;   obsPitchClipDeg 管肩 pitch(l1/r1) 与腕 pitch(l6/r6)；obsElbowClipDeg 管肘(l4/r4)。
     ;   肘默认位≈0（伸直）且物理上只能向负走，所以 ±30° 实际就是把“肘弯曲量”限制在 30° 内。
     ;   两者 <=0 则关闭（肘 <=0 时沿用 obsPitchClipDeg）。
-    ; 这是观测幅度上限，不是触发阈值或速度限幅；肩偏转30度仍只按15度喂模型。
+    ; F 轮对肩 pitch、腕 pitch 和肘关节的相对角度观测使用 ±15° 饱和。
     ; 跟随力度需结合实际肩/肘偏转、观测及身体速度标定，不能从该值直接换算m/s。
-    obsPitchClipDeg     20.0
+    obsPitchClipDeg     40.0
+    obsRollClipDeg      20.0    ; 左右肩 roll 的相对角度观测限幅（度）
+    obsYawClipDeg       20.0    ; 左右肩 yaw 的相对角度观测限幅（度）
     ; 肘关节观测限幅（度）：单独可调；<=0 时沿用 obsPitchClipDeg
-    obsElbowClipDeg     20.0
+    obsElbowClipDeg     0.0
     ; 锁死手腕开关：true=模式3阻抗不控制手腕，手腕三关节（l5/l6/l7 与 r5/r6/r7）目标固定默认位，
     ; 并以 CSP(2)+motorPdo 高增益位置锁定（不参与柔顺）；false=手腕照常参与阻抗柔顺
-    lockWristJoints  true
+    lockWristJoints  false
 }
 
 ; ==================== 手臂笛卡尔空间阻抗控制配置（柔顺交互 Phase 2） ====================
@@ -274,14 +276,14 @@ defaultJointState
     (13,0)  0.1        ; zarm_l1_joint
     (14,0)  0.05        ; zarm_l2_joint
     (15,0)  0        ; zarm_l3_joint
-    (16,0)  -0.15        ; zarm_l4_joint
+    (16,0)  -0.3        ; zarm_l4_joint
     (17,0)  0        ; zarm_l5_joint
     (18,0)  0        ; zarm_l6_joint
     (19,0)  0        ; zarm_l7_joint
     (20,0)  0.1        ; zarm_r1_joint
     (21,0)  -0.05        ; zarm_r2_joint
     (22,0)  0        ; zarm_r3_joint
-    (23,0)  -0.15        ; zarm_r4_joint
+    (23,0)  -0.3        ; zarm_r4_joint
     (24,0)  0        ; zarm_r5_joint
     (25,0)  0        ; zarm_r6_joint
     (26,0)  0        ; zarm_r7_joint

@@ -656,6 +656,19 @@ CommandDataRL RlGaitReceiver::getPolicyCommand() const
   return sanitizeGaitCommandLocked(command);
 }
 
+void RlGaitReceiver::limitPolicyMixedMotion(CommandDataRL& command) const
+{
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  geometry_msgs::Twist velocity;
+  velocity.linear.x = command.cmdVelLineX_;
+  velocity.linear.y = command.cmdVelLineY_;
+  velocity.angular.z = command.cmdVelAngularZ_;
+  const auto limited = applyMixedMotionLimits(velocity);
+  command.cmdVelLineX_ = limited.linear.x;
+  command.cmdVelLineY_ = limited.linear.y;
+  command.cmdVelAngularZ_ = limited.angular.z;
+}
+
 bool RlGaitReceiver::shouldBlockCommandExecution() const
 {
   const bool allow_walking_during_action = resolveAllowWalkingDuringAction();
@@ -1194,8 +1207,11 @@ geometry_msgs::Twist RlGaitReceiver::smoothVelocityCommand(const geometry_msgs::
     smoothed_vel.linear.z = cmd_vel.linear.z;
   }
   
-  // Apply mixed motion limits to velocity commands
-  smoothed_vel = applyMixedMotionLimits(smoothed_vel);
+  // WAQ applies these limits once the policy command has been scaled and compensated.
+  if (!limit_mixed_motion_at_policy_)
+  {
+    smoothed_vel = applyMixedMotionLimits(smoothed_vel);
+  }
   
   // Update previous command and time
   previous_cmd_vel_ = smoothed_vel;
@@ -1273,6 +1289,7 @@ void RlGaitReceiver::loadInPlaceStepConfig(const std::string& config_file, bool 
   }
   
   // Load mixed motion limits parameters
+  limit_mixed_motion_at_policy_ = enable_extended_tuning;
   enable_mixed_mode_ = false;
   smooth_transition_ = false;
   if (pt.find("mixedMotionLimits") != pt.not_found()) {

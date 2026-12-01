@@ -209,7 +209,7 @@ public:
      * @param ratio          比例系数 k（>0；例如 0.5 = pitch 动 10° 肘跟 5°）
      * @param max_offset_deg 随动角度上限（度，相对参考位；<=0 不限制）
      */
-    void configureElbowFollow(bool enabled, double ratio, double max_offset_deg);
+    void configureElbowFollow(bool enabled, double ratio, double max_offset_deg, bool hold_position = false);
 
     /**
      * @brief 阻抗模式切出门禁：手臂是否已回到阻抗目标位附近
@@ -749,6 +749,7 @@ private:
     // 阻抗模式切出时的“手臂回位门禁”：关节偏差超过阈值（度）时不允许切换控制器
     double impedance_switch_guard_deg_{10.0};   // <=0 关闭
     bool elbow_follow_enabled_{false};          // 肘随肩pitch负向随动（仅模式3）
+    bool hold_elbow_position_{false};           // 模式3下以 CSP 保持肘参考位
     double elbow_follow_ratio_{0.5};            // 随动比例系数 k
     double elbow_follow_max_offset_{30.0 * M_PI / 180.0};  // 随动角度上限 (rad)，<=0 不限制
     Eigen::VectorXd cartesian_hold_joint_pos_;  // 模式4进入时的关节位姿（用于回位判定）

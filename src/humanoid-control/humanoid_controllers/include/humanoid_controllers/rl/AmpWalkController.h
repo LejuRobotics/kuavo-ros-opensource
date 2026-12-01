@@ -236,6 +236,8 @@ namespace humanoid_controller
 
     // 真实/机型配置
     bool is_real_{false};
+    bool use_arm_angle_policy_{false};
+    Eigen::VectorXd previous_raw_policy_action_;  // SOFT observation history, owned by the inference thread.
     bool is_roban_{false};
     kuavo_solver::AnkleSolver ankleSolver_;
 
@@ -277,11 +279,14 @@ namespace humanoid_controller
     bool arm_impedance_use_cst_{true};                     ///< 使用 CST 力矩模式（避免 PDO 覆盖）
     bool arm_obs_input_enabled_{true};                     ///< 阻抗模式下手臂观测是否喂给模型（armImpedance.obsInputEnabled；true=真实值，false=清零隔离）
     double arm_obs_pitch_clip_deg_{0.0};                   ///< 喂给模型的手臂 pitch（肩/腕 pitch）角度限幅（armImpedance.obsPitchClipDeg，度；<=0 关闭）
+    double arm_obs_roll_clip_deg_{0.0};                    ///< 左右肩 roll 的角度观测限幅（度；<=0 关闭）
+    double arm_obs_yaw_clip_deg_{0.0};                     ///< 左右肩 yaw 的角度观测限幅（度；<=0 关闭）
     double arm_obs_elbow_clip_deg_{0.0};                    ///< 喂给模型的肘关节角度限幅（armImpedance.obsElbowClipDeg，度；<=0 时沿用 obsPitchClipDeg）
     bool arm_impedance_lock_wrist_{true};                  ///< 阻抗模式（模式3）锁死手腕关节（armImpedance.lockWristJoints；true=手腕目标固定默认位，CSP+高增益锁定，不参与柔顺）
     double arm_impedance_handover_duration_{0.0};           ///< 退出阻抗时手臂（joint_q + kp/kd）过渡时长（armImpedance.handoverDuration；<=0 关闭）
     double arm_impedance_switch_guard_deg_{10.0};           ///< 阻抗模式下允许切出控制器的手臂关节最大偏差（armImpedance.switchGuardDeg，度；<=0 关闭门禁）
     bool arm_elbow_follow_enabled_{false};                  ///< 肘随肩pitch负向随动（armImpedance.elbowFollowEnabled；仅模式3，CSP位置控制）
+    bool arm_hold_elbow_position_{false};                  ///< 模式3下以 CSP 保持肘关节参考位
     double arm_elbow_follow_ratio_{0.5};                    ///< 随动比例系数 k（armImpedance.elbowFollowRatio）
     double arm_elbow_follow_max_offset_deg_{30.0};          ///< 随动角度上限（度，armImpedance.elbowFollowMaxOffsetDeg；<=0 不限制）
     bool arm_cartesian_impedance_enabled_{false};          ///< 笛卡尔空间阻抗是否启用（模式4）

@@ -16,6 +16,8 @@
 //   4=腕 yaw  5=腕 pitch（绕Y）6=腕 roll
 // 与 armController.cpp 里的 isWristJoint / isElbowJoint 保持同一约定。
 static inline bool isArmShoulderPitchJoint(int arm_idx) { return (arm_idx % 7) == 0; }
+static inline bool isArmShoulderRollJoint(int arm_idx) { return (arm_idx % 7) == 1; }
+static inline bool isArmShoulderYawJoint(int arm_idx) { return (arm_idx % 7) == 2; }
 static inline bool isArmElbowJoint(int arm_idx) { return (arm_idx % 7) == 3; }
 static inline bool isArmWristPitchJoint(int arm_idx) { return (arm_idx % 7) == 5; }
 
@@ -248,6 +250,13 @@ namespace humanoid_controller
 
     loadEigenMatrix("defaultJointState", defalutJointPosRL_);
 
+    // The v55 SOFT policy infers locomotion from measured joint angles and velocities.
+    int robot_version = 0;
+    nh_.param("/robot_version", robot_version, 0);
+    use_arm_angle_policy_ = robot_version == 55 &&
+        getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER &&
+        jointNum_ == 12 && waistNum_ == 1 && jointArmNum_ == 14;
+
     standDefaultJointPosRL_.resize(defalutJointPosRL_.size());
     standDefaultJointPosRL_ = defalutJointPosRL_;
     use_stand_default_joint_state_ = false;
@@ -261,12 +270,14 @@ namespace humanoid_controller
     // 站立切换时源控制器腿保持静止，避免与目标起步命令冲突导致乱动。
     ignore_twist_cmd_ = false;
     loadData::loadPtreeValue(pt, ignore_twist_cmd_, "ignoreTwistCmd", false);
+    ignore_twist_cmd_ = ignore_twist_cmd_ || use_arm_angle_policy_;
     if (ignore_twist_cmd_)
     {
       ROS_INFO("[%s] ignoreTwistCmd = true: controller will ignore all twist & scalar commands", name_.c_str());
     }
 
-    if (use_stand_default_joint_state_ && pt.get_child_optional("standdefaultJointState"))
+    if (!use_arm_angle_policy_ && use_stand_default_joint_state_ &&
+        pt.get_child_optional("standdefaultJointState"))
     {
       loadEigenMatrix("standdefaultJointState", standDefaultJointPosRL_);
       if (standDefaultJointPosRL_.size() == defalutJointPosRL_.size())
@@ -557,6 +568,8 @@ namespace humanoid_controller
         // 喂给 onnx 的手臂 pitch 关节（肩 pitch / 腕 pitch）角度限幅（度，默认 0=关闭）：
         // 人推动手臂时把 pitch 角度截断在 ±该值，避免超出训练分布；只截断角度，速度不动。
         loadData::loadPtreeValue(pt, arm_obs_pitch_clip_deg_, "armImpedance.obsPitchClipDeg", false);
+        loadData::loadPtreeValue(pt, arm_obs_roll_clip_deg_, "armImpedance.obsRollClipDeg", false);
+        loadData::loadPtreeValue(pt, arm_obs_yaw_clip_deg_, "armImpedance.obsYawClipDeg", false);
         // 喂给 onnx 的肘关节角度限幅（度）：单独可调（<=0 时沿用 obsPitchClipDeg）。
         loadData::loadPtreeValue(pt, arm_obs_elbow_clip_deg_, "armImpedance.obsElbowClipDeg", false);
         // 锁死手腕开关（默认 true）：true=模式3阻抗不控制手腕，手腕三关节目标固定默认位并以 CSP+高增益锁定
@@ -573,6 +586,7 @@ namespace humanoid_controller
         // 肘关节随肩部 pitch 负向随动（仅模式3，CSP 位置控制）：
         //   肘目标 = 肘参考位 + k·min(0, 肩pitch位移)，肩 pitch 正向偏移不动。
         loadData::loadPtreeValue(pt, arm_elbow_follow_enabled_, "armImpedance.elbowFollowEnabled", false);
+        loadData::loadPtreeValue(pt, arm_hold_elbow_position_, "armImpedance.holdElbowPosition", false);
         loadData::loadPtreeValue(pt, arm_elbow_follow_ratio_, "armImpedance.elbowFollowRatio", false);
         loadData::loadPtreeValue(pt, arm_elbow_follow_max_offset_deg_, "armImpedance.elbowFollowMaxOffsetDeg", false);
 
@@ -589,6 +603,7 @@ namespace humanoid_controller
           arm_impedance_kd_.resize(jointArmNum_);
           loadEigenMatrix("armImpedance.kd", arm_impedance_kd_);
         }
+
         // 校验维度：arm-sized（14），如果缺失则置空（由 ArmController 使用默认值）
         if (arm_impedance_kp_.size() != jointArmNum_ || arm_impedance_kd_.size() != jointArmNum_)
         {
@@ -698,8 +713,12 @@ namespace humanoid_controller
       ROS_INFO("[%s] YAW compensation not found in config, using defaults (disabled)", name_.c_str());
     }
 
-    std::string networkModelFile;
-    loadData::loadCppDataType(rlParamFile, "networkModelFile", networkModelFile);
+    const auto networkModelFile = pt.get<std::string>("networkModelFile");
+    if (use_arm_angle_policy_)
+    {
+      actionScaleTestRL_.tail(jointArmNum_).setZero();
+      ROS_INFO("[%s] Angle-guided SOFT policy: %s", name_.c_str(), networkModelFile.c_str());
+    }
     // RLControllerBase 的 actions_ 是在 inferenceThreadFunc 里用的，这里只配置 compiled_model_
     nh_.getParam("/network_model_file", networkModelPath_); // 或者直接在 rlParamFile 里拼路径
     networkModelPath_ = networkModelPath_ + networkModelFile;
@@ -754,6 +773,8 @@ namespace humanoid_controller
 
     // 动作维度
     num_actions_ = jointNum_ + jointArmNum_ + waistNum_;
+    if (use_arm_angle_policy_)
+      previous_raw_policy_action_.setZero(num_actions_);
     setCurrentAction(Eigen::VectorXd::Zero(num_actions_));
 
     // 初始化髋关节pitch角度索引
@@ -817,6 +838,8 @@ namespace humanoid_controller
     episodeLength_ = 0;
     currentCycleTime_ = cycleTime_;
     actions_.setZero();
+    if (use_arm_angle_policy_)
+      clear_history_requested_.store(true, std::memory_order_release);
     has_valid_phase_ = false;
     external_phase_override_enabled_ = false;
     // networkInputDataRL_ / singleInputData_ / inputDeque_ 清零，避免 VMP->AMP 切换时带入过期历史帧
@@ -1389,6 +1412,7 @@ namespace humanoid_controller
   {
     if (clear_history_requested_.exchange(false, std::memory_order_acq_rel))
     {
+      previous_raw_policy_action_.setZero();
       networkInputDataRL_.setZero();
       singleInputData_.setZero();
       for (auto& frame : inputDeque_)
@@ -1556,13 +1580,15 @@ namespace humanoid_controller
       jointVel.segment(arm_start_idx, jointArmNum_).setZero();
     }
 
-    // 喂给 onnx 的手臂 pitch / 肘关节角度限幅（armImpedance.obsPitchClipDeg / obsElbowClipDeg，度）：
+    // 喂给 onnx 的手臂 pitch、肩 roll/yaw 和肘关节角度限幅（度）。
     // 人 / 外部控制器可以把手臂带到训练分布之外的大角度（阻抗柔顺、VR 接管等），
     // 这里把【观测】截断在 ±clip 内；只截断角度（jointPos），jointVel 保持真实值。
     // 肘单独可调（obsElbowClipDeg<=0 时沿用 obsPitchClipDeg）；<=0 关闭，配置了的控制器全模式生效。
     const double elbow_clip_deg =
         (arm_obs_elbow_clip_deg_ > 0.0) ? arm_obs_elbow_clip_deg_ : arm_obs_pitch_clip_deg_;
-    if ((arm_obs_pitch_clip_deg_ > 0.0 || elbow_clip_deg > 0.0) && jointArmNum_ > 0)
+    if ((arm_obs_pitch_clip_deg_ > 0.0 || arm_obs_roll_clip_deg_ > 0.0 ||
+         arm_obs_yaw_clip_deg_ > 0.0 || elbow_clip_deg > 0.0) &&
+        jointArmNum_ > 0)
     {
       const int arm_start_idx = jointNum_ + waistNum_;
       for (int i = 0; i < jointArmNum_; ++i)
@@ -1571,6 +1597,14 @@ namespace humanoid_controller
         if (isArmElbowJoint(i))
         {
           clip_deg = elbow_clip_deg;
+        }
+        else if (isArmShoulderRollJoint(i))
+        {
+          clip_deg = arm_obs_roll_clip_deg_;
+        }
+        else if (isArmShoulderYawJoint(i))
+        {
+          clip_deg = arm_obs_yaw_clip_deg_;
         }
         else if (isArmShoulderPitchJoint(i) || isArmWristPitchJoint(i))
         {
@@ -1787,24 +1821,14 @@ namespace humanoid_controller
       }
     }
 
-    Eigen::VectorXd local_action = getCurrentAction();
+    const Eigen::VectorXd local_action = use_arm_angle_policy_
+        ? previous_raw_policy_action_ : getCurrentAction();
 
     if(cmd.cmdStance_) commanState_ << 1.0;
     else commanState_ << 0.0;
 
-    // scalar_commands（1 维标量命令 = 1 - cmdStance）：
-    // 训练端（H6）把命令拆成 velocity_commands(3) + scalar_commands(1) 两个独立 term，
-    // 相应配置（如 amp_wild_imp_rl_param.info）需按相同划分喂观测，否则
-    // singleInputDataMap 中查不到 key 会抛 std::out_of_range（map::at）。
     Eigen::VectorXd scalar_commands(1);
-    scalar_commands[0] = 1.0 - static_cast<double>(cmd.cmdStance_);
-    // 纯站立控制器（ignore_twist_cmd_）：scalar command 恒为 0，与训练语义一致
-    if (ignore_twist_cmd_)
-    {
-      scalar_commands[0] = 0.0;
-    }
-
-    // std::cout << "欧拉角：" << baseEuler << std::endl;
+    scalar_commands[0] = ignore_twist_cmd_ ? 0.0 : 1.0 - static_cast<double>(cmd.cmdStance_);
 
     // === 3. 填充 singleInputData / networkInputDataRL_ ===
     std::map<std::string, Eigen::VectorXd> singleInputDataMap = {
@@ -1977,6 +2001,9 @@ namespace humanoid_controller
       for (int i = 0; i < static_cast<int>(output_buf_length); ++i)
         action[i] = output_buf[i];
 
+      // The v55 SOFT actor reads its raw actions back in the next observation.
+      if (use_arm_angle_policy_)
+        previous_raw_policy_action_ = action;
       clip(action, clipActions_);
 
       if (is_amp_hand_controller_ && lateral_elbow_fix_ && action.size() == 21)
@@ -2754,10 +2781,11 @@ namespace humanoid_controller
               arm_impedance_use_cst_,
               arm_impedance_lock_wrist_);
 
-          // 肘随肩 pitch 负向随动（仅模式3，CSP 位置控制）
+          // 模式3下的肘位置保持和肩 pitch 随动。
           arm_controller_->configureElbowFollow(arm_elbow_follow_enabled_,
                                                 arm_elbow_follow_ratio_,
-                                                arm_elbow_follow_max_offset_deg_);
+                                                arm_elbow_follow_max_offset_deg_,
+                                                arm_hold_elbow_position_);
         }
         else
         {

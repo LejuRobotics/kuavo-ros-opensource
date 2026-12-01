@@ -376,13 +376,18 @@ void ArmController::configureImpedanceSwitchGuard(double guard_deg)
   }
 }
 
-void ArmController::configureElbowFollow(bool enabled, double ratio, double max_offset_deg)
+void ArmController::configureElbowFollow(bool enabled, double ratio, double max_offset_deg, bool hold_position)
 {
-  elbow_follow_enabled_ = enabled && (ratio > 0.0);
+  hold_elbow_position_ = hold_position;
+  elbow_follow_enabled_ = !hold_position && enabled && (ratio > 0.0);
   elbow_follow_ratio_ = (ratio > 0.0) ? ratio : 0.0;
   elbow_follow_max_offset_ = (max_offset_deg > 0.0) ? max_offset_deg * M_PI / 180.0 : 0.0;
 
-  if (elbow_follow_enabled_)
+  if (hold_elbow_position_)
+  {
+    ROS_INFO("[ArmController] Elbow position hold enabled in impedance mode (CSP)");
+  }
+  else if (elbow_follow_enabled_)
   {
     ROS_INFO("[ArmController] Elbow follow enabled: k=%.3f, max_offset=%.1f deg "
              "(elbow tracks shoulder-pitch negative deviation only, CSP position mode)",
@@ -535,10 +540,10 @@ void ArmController::applyImpedanceHandover(const ros::Time& time, kuavo_msgs::jo
       joint_cmd_msg.joint_v[g] = from_v + (to_v - from_v) * alpha;
     }
 
-    // ---------- 2) 增益过渡 + 模式保持（非手腕关节；手腕在阻抗模式下未接管，故不碰） ----------
+    // 保留已使用位置控制的关节模式与增益。
     const bool position_controlled = !impedance_handover_from_cartesian_ &&
         ((impedance_lock_wrist_ && isWristJoint(i)) ||
-         (elbow_follow_enabled_ && isElbowJoint(i)));
+         ((hold_elbow_position_ || elbow_follow_enabled_) && isElbowJoint(i)));
     if (position_controlled)
     {
       continue;
@@ -933,16 +938,16 @@ void ArmController::fillJointCmdMessage(kuavo_msgs::jointCmd& joint_cmd_msg,
       // 注意：只有模式3受 lock_wrist 控制；模式4（笛卡尔阻抗）末端整体柔顺，不锁手腕。
       const bool skip_wrist = (arm_control_mode_ == ControlMode::kImpedance &&
                                impedance_lock_wrist_ && isWristJoint(static_cast<int>(arm_idx)));
-      // 肘随动（仅模式3）：肘关节用 CSP(2) 位置控制跟随肩 pitch，不写 CST 阻抗块
-      const bool elbow_follow_joint = (arm_control_mode_ == ControlMode::kImpedance &&
-                                       elbow_follow_enabled_ && isElbowJoint(static_cast<int>(arm_idx)));
-      if (elbow_follow_joint && i < joint_cmd_msg.control_modes.size())
+      // 肘关节在保持参考位或开启随动时使用 CSP(2)。
+      const bool elbow_position_joint = arm_control_mode_ == ControlMode::kImpedance &&
+          (hold_elbow_position_ || elbow_follow_enabled_) && isElbowJoint(static_cast<int>(arm_idx));
+      if (elbow_position_joint && i < joint_cmd_msg.control_modes.size())
       {
         // 2=CSP 位置模式：目标为 updateImpedanceControl 算出的 joint_q，
         // kp/kd 与 motorPdo 增益保留 RL 路径写入的值（与普通位置控制一致）
         joint_cmd_msg.control_modes[i] = 2;
       }
-      if (!skip_wrist && !elbow_follow_joint)
+      if (!skip_wrist && !elbow_position_joint)
       {
         if (i < joint_cmd_msg.control_modes.size())
         {

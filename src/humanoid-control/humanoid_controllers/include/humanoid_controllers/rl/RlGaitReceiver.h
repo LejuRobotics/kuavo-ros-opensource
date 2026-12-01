@@ -176,6 +176,8 @@ public:
   /// 释放姿态目标覆盖；不改变当前平滑姿态值。
   void clearPostureTargetOverride();
   CommandDataRL getPolicyCommand() const;
+  /// Apply the mixed-motion caps to the scaled and compensated policy command.
+  void limitPolicyMixedMotion(CommandDataRL& command) const;
   bool shouldBlockCommandExecution() const;
   /// 返回 Receiver 是否已处理到动作活跃状态（含心跳超时）。
   bool isRobotActionActive() const;
@@ -292,6 +294,7 @@ private:
   
   // Mixed motion limits parameters
   bool enable_mixed_mode_;                    // 是否启用混合运动模式
+  bool limit_mixed_motion_at_policy_{false};
   double angular_vel_threshold_;              // 角速度阈值 (rad/s)
   double max_linear_vel_with_angular_;        // 有角速度时最大线速度 (m/s)
   double linear_vel_threshold_;               // 线速度阈值 (m/s)
