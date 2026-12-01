@@ -38,6 +38,7 @@
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <std_srvs/Trigger.h>
 #include <algorithm> 
+#include <chrono>
 #include <angles/angles.h>
 #ifdef HUMANOID_CONTROLLERS_HAS_EKF
 #include <robot_localization/ToggleFilterProcessing.h>
@@ -953,7 +954,7 @@ namespace humanoid_controller
     // Only subscribe to sensor data via ROS when DDS is not enabled
     sensorsDataSub_ = controllerNh_.subscribe<kuavo_msgs::sensorsData>("/sensors_data_raw", 10, &humanoidController::sensorsDataCallback, this);
 #endif
-    robotLocalizationSub_ = controllerNh_.subscribe<nav_msgs::Odometry>("/odometry/filtered", 10, &humanoidController::robotlocalizationCallback, this);
+    robotLocalizationSub_ = controllerNh_.subscribe<nav_msgs::Odometry>("/odometry/filtered", 1, &humanoidController::robotlocalizationCallback, this);
     mpcStartSub_ = controllerNh_.subscribe<std_msgs::Bool>("/start_mpc", 10, &humanoidController::startMpccallback, this);
     arm_joint_trajectory_.initialize(armNumReal_);
     mm_arm_joint_trajectory_.initialize(armNumReal_);
@@ -2063,9 +2064,7 @@ namespace humanoid_controller
   }
   void humanoidController::robotlocalizationCallback(const nav_msgs::Odometry::ConstPtr &msg)
   {
-    nav_msgs::Odometry robot_localization_ = *msg;
-    std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
-    robotlocalizationDataQueue.push(robot_localization_);
+    localization_buffer_.push(msg);
   }
 
 #ifdef USE_DDS
@@ -2400,6 +2399,19 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     SensorData sensor_data_new = sensor_data;
     ros::Time current_sensor_data_time = ros::Time::now();
 
+    // Keep diagnostics observable in RL too, where localization is not consumed.
+    if (current_sensor_data_time < last_localization_diagnostics_ ||
+        (current_sensor_data_time - last_localization_diagnostics_).toSec() >= 0.1)
+    {
+      const auto stats = localization_buffer_.statistics();
+      const std::string prefix = "/humanoid_controller/localization_buffer/";
+      ros_logger_->publishValue(prefix + "pending", stats.pending);
+      ros_logger_->publishValue(prefix + "received", stats.received);
+      ros_logger_->publishValue(prefix + "replaced", stats.replaced);
+      ros_logger_->publishValue(prefix + "rejected", stats.rejected);
+      last_localization_diagnostics_ = current_sensor_data_time;
+    }
+
     // 使用现有的last_is_rl_controller_变量来判断上一次是否是MPC模式
     bool last_was_mpc = !last_is_rl_controller_;
     bool current_is_mpc = !is_rl_controller_;
@@ -2448,8 +2460,8 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     seq_++;
     imuPub_.publish(imu_msg);
     kinematicPub_.publish(kinematics_odom);
-    { // robotlocalization_data_mutex_
-      std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
+    {
+      const auto localization = localization_buffer_.take();
       // 重置后先用 IMU yaw。定位 yaw 与 IMU 差得大时丢掉该样本并继续等待，
       // 避免 AMP 期间空转积出的 yaw 在切回 MPC 的第一拍被腿部 IK 锁死。
       if (align_fused_yaw_to_imu_)
@@ -2461,14 +2473,12 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
                                        sensor_data_new.quat_.coeffs().z());
         const Eigen::Vector3d sensor_euler = quatToZyx(sensor_quat);
         bool accepted = false;
-        while (!robotlocalizationDataQueue.empty())
+        if (localization)
         {
-          const nav_msgs::Odometry localization = robotlocalizationDataQueue.front();
-          robotlocalizationDataQueue.pop();
-          const Eigen::Quaterniond localization_quat(localization.pose.pose.orientation.w,
-                                                     localization.pose.pose.orientation.x,
-                                                     localization.pose.pose.orientation.y,
-                                                     localization.pose.pose.orientation.z);
+          const Eigen::Quaterniond localization_quat(localization->pose.pose.orientation.w,
+                                                     localization->pose.pose.orientation.x,
+                                                     localization->pose.pose.orientation.y,
+                                                     localization->pose.pose.orientation.z);
           const Eigen::Vector3d localization_euler = quatToZyx(localization_quat);
           const double yaw_diff = std::abs(angles::shortest_angular_distance(
               localization_euler(0), sensor_euler(0)));
@@ -2477,17 +2487,18 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
             ROS_WARN_THROTTLE(1.0,
                               "[ResetKinematics] drop localization yaw %.3f rad, IMU yaw %.3f rad, diff %.3f rad",
                               localization_euler(0), sensor_euler(0), yaw_diff);
-            continue;
           }
-          Eigen::Vector3d fused_euler;
-          fused_euler << localization_euler(0), sensor_euler(1), sensor_euler(2);
-          robot_quat_state_update_ = Eigen::AngleAxisd(fused_euler[0], Eigen::Vector3d::UnitZ()) *
-                                     Eigen::AngleAxisd(fused_euler[1], Eigen::Vector3d::UnitY()) *
-                                     Eigen::AngleAxisd(fused_euler[2], Eigen::Vector3d::UnitX());
-          accepted = true;
-          ROS_INFO("[ResetKinematics] localization yaw aligned with IMU (diff %.4f rad), resume fusion",
-                   yaw_diff);
-          break;
+          else
+          {
+            Eigen::Vector3d fused_euler;
+            fused_euler << localization_euler(0), sensor_euler(1), sensor_euler(2);
+            robot_quat_state_update_ = Eigen::AngleAxisd(fused_euler[0], Eigen::Vector3d::UnitZ()) *
+                                       Eigen::AngleAxisd(fused_euler[1], Eigen::Vector3d::UnitY()) *
+                                       Eigen::AngleAxisd(fused_euler[2], Eigen::Vector3d::UnitX());
+            accepted = true;
+            ROS_INFO("[ResetKinematics] localization yaw aligned with IMU (diff %.4f rad), resume fusion",
+                     yaw_diff);
+          }
         }
         if (!accepted)
         {
@@ -2498,9 +2509,9 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
           align_fused_yaw_to_imu_ = false;
         }
       }
-      else if(!robotlocalizationDataQueue.empty())
+      else if (localization)
       {
-        nav_msgs::Odometry robot_localization_ = robotlocalizationDataQueue.front();
+        const nav_msgs::Odometry& robot_localization_ = *localization;
         Eigen::Quaterniond robot_quat(robot_localization_.pose.pose.orientation.w, 
                                       robot_localization_.pose.pose.orientation.x, 
                                       robot_localization_.pose.pose.orientation.y, 
@@ -2516,7 +2527,6 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
         robot_quat_state_update_ = Eigen::AngleAxisd(updata_eulerAngles[0], Eigen::Vector3d::UnitZ())*
                                    Eigen::AngleAxisd(updata_eulerAngles[1], Eigen::Vector3d::UnitY())*
                                    Eigen::AngleAxisd(updata_eulerAngles[2], Eigen::Vector3d::UnitX());
-        robotlocalizationDataQueue.pop();
       }
       else
       {
@@ -2541,7 +2551,7 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
           robot_quat_state_update_ = sensor_data_new.quat_;
         }
       }
-    }  // robotlocalization_data_mutex_
+    }
     sensor_data_new.quat_.w() = robot_quat_state_update_.w();
     sensor_data_new.quat_.x() = robot_quat_state_update_.x();
     sensor_data_new.quat_.y() = robot_quat_state_update_.y();
@@ -2558,26 +2568,23 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
 
   void humanoidController::resetKinematicsEstimation()
   {
+    const auto reset_start = std::chrono::steady_clock::now();
     // 获取当前传感器数据
     SensorData sensors_data = sensors_data_buffer_ptr_->getLastData();
     
-    // 清空robotlocalization队列中的旧数据
-    {
-      std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
-      size_t queue_size_before = robotlocalizationDataQueue.size();
-      while(!robotlocalizationDataQueue.empty())
-      {
-        robotlocalizationDataQueue.pop();
-      }
-      // 之后持续用 IMU yaw，直到定位 yaw 与 IMU 接近再恢复融合
-      align_fused_yaw_to_imu_ = true;
-    }
+    // Discard at most one sample and reject pre-reset samples still in flight.
+    const auto localization_clear_start = std::chrono::steady_clock::now();
+    const size_t localization_discarded = localization_buffer_.reset();
+    const auto localization_cleared = std::chrono::steady_clock::now();
+    // 之后持续用 IMU yaw，直到定位 yaw 与 IMU 接近再恢复融合
+    align_fused_yaw_to_imu_ = true;
     
     // 重置状态估计器
     stateEstimate_->reset();
     
-    // 重置时间戳，确保第一次更新的period很小
-    last_sensor_data_time_ = sensors_data.timeStamp_ - ros::Duration(0.002);
+    // updatakinematics() computes its period with ROS time. Hardware sensor time
+    // can have a different epoch and must not become the period's starting point.
+    last_sensor_data_time_ = ros::Time::now() - ros::Duration(0.002);
     
     // 更新关节状态
     stateEstimate_->updateJointStates(joint_pos_, joint_vel_);
@@ -2654,7 +2661,13 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     // 更新stanceState_mrt_为重置后的状态，确保后续使用正确的yaw值
     stanceState_mrt_ = initial_centroidal_state;
     ROS_INFO("[ResetKinematics] stanceState_mrt_.yaw=%.6f", stanceState_mrt_(9));
-    
+    const double clear_ms = std::chrono::duration<double, std::milli>(localization_cleared - localization_clear_start).count();
+    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reset_start).count();
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/localization_discarded", localization_discarded);
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/localization_clear_ms", clear_ms);
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/total_ms", total_ms);
+    ROS_INFO("[ResetKinematics] discarded %zu localization sample(s), clear %.3f ms, total %.3f ms",
+             localization_discarded, clear_ms, total_ms);
   }
   
   bool humanoidController::tryApplyPendingExternalArmControllerMode()
@@ -7381,7 +7394,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     joint_interpolation_delta_ = std::move(joint_delta);
     torso_interpolation_start_pose_ = current_torso_pose;
     torso_interpolation_target_pose_ = target_torso_pose;
-    torso_interpolation_start_time_ = current_time;
+    torso_transition_clock_.reset(current_time);
     torso_interpolation_duration_ = duration;
     torso_interpolation_result_ = current_torso_pose;
     torso_interpolation_result_(3) = current_torso_pose(5);  // WBC: yaw,pitch,roll
@@ -7391,8 +7404,6 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       leg_interpolation_result_.tail(waistNum_).setZero();
     arm_interpolation_result_ = current_arm_pos;
     joint_interpolation_velocity_ = vector_t::Zero(body_dof);
-    last_interpolated_pose_ = current_torso_pose;
-    last_interpolation_time_ = current_time - 0.01;
     is_torso_interpolation_active_ = true;
     mpc_handoff_realign_pending_ = false;
     ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs (t=%.2fm a=%.2frad)",
@@ -7406,9 +7417,9 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     if (!is_torso_interpolation_active_)
       return;
     
-    double dt = current_time - last_interpolation_time_;
-    if (dt <= (synchronize_mpc_rl_posture_ ? 0.0 : 0.001))
-      return;
+    const double elapsed_time = torso_transition_clock_.advance(current_time);
+    if (torso_transition_clock_.discontinuity())
+      ROS_WARN_THROTTLE(1.0, "[Switch/Posture] control time discontinuity; hold posture phase");
     
     // 计算目标方向向量（xyz）
     // auto mpc_target_pose = mpc_current_target_trajectories_.getDesiredState(current_time).segment<6>(6);
@@ -7418,8 +7429,8 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     vector3_t pos_direction = direction.segment<3>(0);
     double distance_to_target = std::abs(pos_direction[2]);
     // 计算基于时间的插值进度
-    double elapsed_time = current_time - torso_interpolation_start_time_;
     double alpha = std::clamp(elapsed_time / torso_interpolation_duration_, 0.0, 1.0);
+    ros_logger_->publishValue("/humanoid_controller/posture_interpolation/alpha", alpha);
     vector6_t interpolated_pose;
     const double progress = synchronize_mpc_rl_posture_ ? quinticBlend(alpha) : alpha;
     interpolated_pose = torso_interpolation_start_pose_ +
@@ -7435,13 +7446,11 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       leg_interpolation_result_.tail(waistNum_) =
           joint_interpolation_start_pose_.segment(jointNumReal_, waistNum_) +
           progress * joint_interpolation_delta_.segment(jointNumReal_, waistNum_);
-      const double rate = 30.0 * alpha * alpha * (1.0 - alpha) * (1.0 - alpha) /
-                          torso_interpolation_duration_;
+      const double rate = torso_transition_clock_.discontinuity() ? 0.0 :
+          30.0 * alpha * alpha * (1.0 - alpha) * (1.0 - alpha) / torso_interpolation_duration_;
       joint_interpolation_velocity_ = rate * joint_interpolation_delta_;
     }
-    // 更新位姿和时间
-    last_interpolated_pose_ = interpolated_pose;
-    last_interpolation_time_ = current_time;
+    // 更新位姿
     torso_interpolation_result_ = interpolated_pose;
     torso_interpolation_result_(3) = stanceState_mrt_(9);  // yaw 保持 stance yaw
     torso_interpolation_result_(5) = 0.0;                  // roll 置 0

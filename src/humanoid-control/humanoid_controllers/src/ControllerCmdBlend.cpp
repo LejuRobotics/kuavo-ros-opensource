@@ -59,7 +59,8 @@ void ControllerCmdBlend::start(double time, const kuavo_msgs::jointCmd& source, 
     return;
   }
   source_ = source;
-  start_time_ = time;
+  last_output_ = source;
+  clock_.reset(time);
   tag_ = tag;
   active_ = true;
   ROS_INFO("[Switch/%s] blend %.2fs", tag, std::max(duration_, 1e-3));
@@ -73,12 +74,23 @@ void ControllerCmdBlend::apply(double time, kuavo_msgs::jointCmd& joint_cmd, siz
 
   const size_t n = std::min({body_joint_count, joint_cmd.joint_q.size(), joint_cmd.joint_v.size(),
                              joint_cmd.tau.size(), joint_cmd.joint_kp.size(), joint_cmd.joint_kd.size(),
-                             joint_cmd.control_modes.size()});
+                             joint_cmd.control_modes.size(), source_.joint_q.size(), source_.joint_v.size(),
+                             source_.tau.size(), source_.joint_kp.size(), source_.joint_kd.size(),
+                             source_.control_modes.size()});
   if (n == 0)
     return;
 
   const double duration = std::max(duration_, 1e-3);
-  const double alpha = std::clamp((time - start_time_) / duration, 0.0, 1.0);
+  double alpha = std::clamp(clock_.advance(time) / duration, 0.0, 1.0);
+  if (clock_.discontinuity())
+  {
+    // A new WBC endpoint may arrive during a stall. Restart from the command
+    // actually sent, so both this frame and subsequent frames remain blended.
+    source_ = last_output_;
+    clock_.reset(time);
+    alpha = clock_.advance(time) / duration;
+    ROS_WARN_THROTTLE(1.0, "[Switch/%s] control time discontinuity; restart blend from last output", tag_);
+  }
   const double blend = quinticBlend(alpha);
   double max_d_raw = 0.0, max_d_out = 0.0;
 
@@ -98,6 +110,7 @@ void ControllerCmdBlend::apply(double time, kuavo_msgs::jointCmd& joint_cmd, siz
       joint_cmd.control_modes[i] = source_.control_modes[i];
     }
   }
+  last_output_ = joint_cmd;
 
   if (logger)
   {
