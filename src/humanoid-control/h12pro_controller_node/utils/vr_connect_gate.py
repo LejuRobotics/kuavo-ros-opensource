@@ -17,8 +17,9 @@ DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD = (
     "roslaunch noitom_hi5_hand_udp_python launch_quest3_ik.launch"
 )
 
-# Quest 握手门禁超时（秒）。略大于 tmux 拉起 + monitor 冷启动，短于用户可忍受的「假死」窗口。
-VR_QUEST_CONNECT_TIMEOUT_SEC = 12.0
+# H12/G12 启动 Quest 的连通门禁超时（秒），给广播发现和握手预留 60s。
+# 保留有界等待：未连通时仍取消切态并清理 VR session，不无限监听。
+VR_QUEST_CONNECT_TIMEOUT_SEC = 60.0
 VR_QUEST_CONNECT_POLL_INTERVAL_SEC = 0.2
 QUEST3_CONNECTED_PARAM = "/quest3/connected"
 VR_REMOTE_CONTROL_SESSION_NAME = "vr_remote_control"
