@@ -21,6 +21,17 @@ class IncrementalLaunchTest(unittest.TestCase):
      self.assertEqual(cfg.params['/ik_ros_uni/teleop_mode'].value,'incremental')
      self.assertEqual(cfg.params['/ik_ros_uni/velocity_tcp_forearm_length'].value,.45)
      self.assertIn('UNCALIBRATED',cfg.params['/ik_ros_uni/velocity_tcp_geometry_id'].value)
+ def test_knee_leg_lock_reaches_each_mapper(self):
+  for source in ('quest', 'pico'):
+   for mode, key in (('absolute', '/ik_ros_uni/lock_knee_leg'),
+                     ('incremental', '/ik_ros_uni_cpp_node/quest3/lock_knee_leg')):
+    for enabled in (False, True):
+     with self.subTest(source=source, mode=mode, enabled=enabled):
+      args = ['teleop_mode:=' + mode] + (['lock_knee_leg:=true'] if enabled else [])
+      cfg = self.load(source + '_velocity_ik.launch', args)
+      locks = {k: v.value for k, v in cfg.params.items() if k.endswith('/lock_knee_leg')}
+      self.assertEqual(locks, {key: enabled})
+
  def test_single_quest_incremental_enables_chest_sample_hold(self):
   for extra, expected in (([], .05), (['vr_kalman_sample_hold_seconds:=0.0'], 0.)):
    cfg=self.load('quest_velocity_ik.launch',['teleop_mode:=incremental','ee_type:=heiman']+extra)

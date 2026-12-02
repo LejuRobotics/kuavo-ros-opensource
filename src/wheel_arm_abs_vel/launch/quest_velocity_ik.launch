@@ -373,10 +373,12 @@
     <param name="temporal_cost/enabled" value="$(arg temporal_cost_enabled)" type="bool" />
     <param name="operating_diagnostics/enabled" value="$(arg operating_diagnostics_enabled)" type="bool" />
   </node>
+  <param name="/ik_ros_uni_cpp_node/quest3/lock_knee_leg" value="$(arg lock_knee_leg)" type="bool"
+         if="$(eval arg('teleop_mode') == 'incremental' and not arg('use_cpp_incremental_ik') and not arg('dagger_candidate_only'))" />
   <node pkg="wheel_arm_abs_vel" type="$(eval 'run_incremental_velocity.py' if arg('teleop_mode') == 'incremental' else 'ik_ros_velocity.py')" name="ik_ros_uni" args=" --version $(arg version) --ctrl_arm_idx $(arg ctrl_arm_idx) --ik_type_idx $(arg ik_type_idx) --control_torso=$(arg control_torso) --control_finger_type=$(arg control_finger_type) --predict_gesture=$(arg predict_gesture) --ee_type=$(arg ee_type) --hand_reference_mode=$(arg hand_reference_mode) --use_two_stage_ik=$(arg use_two_stage_ik)" output="screen" unless="$(eval arg('use_cpp_incremental_ik') or arg('dagger_candidate_only'))" respawn="false" launch-prefix="$(eval find('wheel_arm_abs_vel') + '/scripts/whole_body_ik_runtime.sh mapper')" required="true">
     <param name="arm_move_threshold" value="$(arg arm_move_threshold)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="init_control_waist_enable" value="$(arg init_control_waist_enable)" if="$(eval arg('teleop_mode') == 'incremental')" />
-    <param name="/ik_ros_uni_cpp_node/quest3/lock_knee_leg" value="$(arg lock_knee_leg)" if="$(eval arg('teleop_mode') == 'incremental')" />
+    <param name="lock_knee_leg" value="$(arg lock_knee_leg)" type="bool" if="$(eval arg('teleop_mode') == 'absolute')" />
     <rosparam param="box_min_bound" subst_value="true" if="$(eval arg('teleop_mode') == 'incremental')">$(arg box_min_bound)</rosparam>
     <rosparam param="box_max_bound" subst_value="true" if="$(eval arg('teleop_mode') == 'incremental')">$(arg box_max_bound)</rosparam>
     <rosparam param="exit_left" subst_value="true" if="$(eval arg('teleop_mode') == 'incremental')">$(arg default_left_hand_pos_on_exit)</rosparam>

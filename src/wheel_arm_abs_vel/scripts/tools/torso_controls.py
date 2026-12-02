@@ -14,8 +14,9 @@ class TorsoControls:
         self.source = source
         self.enabled = False
         self.position_enabled = True
+        self.knee_leg_hold = False
         self.operation_seq = 0
-        self._last_permissions = (False, False)
+        self._last_permissions = (False, False, False)
         self.stick_consumed = False
         self._stick_neutral_required = True
         self._stick_key = None
@@ -130,8 +131,12 @@ class TorsoControls:
             self.enabled = True
         self.startup_enable_pending = False
 
+    def set_knee_leg_hold(self, enabled):
+        self.knee_leg_hold = bool(enabled)
+        self._record_permissions()
+
     def _record_permissions(self):
-        permissions = (self.enabled, not self.position_enabled)
+        permissions = (self.enabled, not self.position_enabled, self.knee_leg_hold)
         if permissions != self._last_permissions:
             self.operation_seq += 1
             self._last_permissions = permissions

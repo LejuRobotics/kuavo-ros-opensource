@@ -84,7 +84,7 @@ install(TARGETS wheel_absolute_dynamics wheel_absolute_controllers nodelet_wheel
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(FILES README.md DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 install(DIRECTORY include/ DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
-install(DIRECTORY config launch plugins docs scripts DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+install(DIRECTORY config launch plugins docs scripts migration_rules DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
   USE_SOURCE_PERMISSIONS PATTERN "__pycache__" EXCLUDE)
 file(GLOB runtime_scripts scripts/*.py scripts/*.sh)
 install(PROGRAMS ${runtime_scripts} DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})

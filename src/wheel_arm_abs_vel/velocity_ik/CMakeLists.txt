@@ -149,20 +149,20 @@ if(CATKIN_ENABLE_TESTING OR VELOCITY_IK_BUILD_OPERATING_REPLAY)
   if(VELOCITY_IK_CATKIN_BUILD)
     add_dependencies(velocity_ik_torso_permission_test ${VELOCITY_IK_MESSAGE_TARGETS})
   endif()
+  set(torso_runner ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../test/run_torso_permission_regression.py
+    $<TARGET_FILE:velocity_ik_torso_permission_test>)
   foreach(model 62 63)
-    add_test(NAME velocity_ik_torso_orientation_${model} COMMAND ${PYTHON_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/../test/run_torso_permission_regression.py
-      $<TARGET_FILE:velocity_ik_torso_permission_test> ${model} torso_orientation)
+    add_test(NAME velocity_ik_knee_leg_lock_${model} COMMAND ${torso_runner} ${model} knee_leg_lock)
+    add_test(NAME velocity_ik_torso_orientation_${model} COMMAND ${torso_runner} ${model} torso_orientation)
   endforeach()
-  add_test(NAME velocity_ik_arm_follow_entry COMMAND ${PYTHON_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../test/run_torso_permission_regression.py
-    $<TARGET_FILE:velocity_ik_torso_permission_test> 62 follow_entry)
-  add_test(NAME velocity_ik_xa_torso_handoff COMMAND ${PYTHON_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../test/run_torso_permission_regression.py
-    $<TARGET_FILE:velocity_ik_torso_permission_test> 62 xa_torso_handoff)
-  add_test(NAME velocity_ik_xa_close_return COMMAND ${PYTHON_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../test/run_torso_permission_regression.py
-    $<TARGET_FILE:velocity_ik_torso_permission_test> 62 xa_close_return)
+  foreach(scenario follow_entry xa_torso_handoff xa_close_return)
+    set(test_name velocity_ik_${scenario})
+    if(scenario STREQUAL "follow_entry")
+      set(test_name velocity_ik_arm_follow_entry)
+    endif()
+    add_test(NAME ${test_name} COMMAND ${torso_runner} 62 ${scenario})
+    add_test(NAME ${test_name}_63 COMMAND ${torso_runner} 63 ${scenario})
+  endforeach()
 endif()
 if(VELOCITY_IK_BUILD_OPERATING_REPLAY)
   foreach(model 62 63 210062 310062 400062)

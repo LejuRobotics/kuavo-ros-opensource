@@ -534,6 +534,7 @@ class PinocchioVelocityIk {
     bool valid{false};
     bool torso_control_enabled{false};  // explicit operator permission, default locked
     bool torso_position_hold{false};
+    bool knee_leg_hold{false};
     uint64_t torso_operation_seq{0};
     bool arm_hold{false};
     uint64_t arm_operation_seq{0};
@@ -544,6 +545,8 @@ class PinocchioVelocityIk {
     uint64_t unique_sequence{0};
     double receive_monotonic_ns=0;
     uint32_t source_frame_seq=0;
+
+    bool torsoHeightHeld() const { return torso_position_hold || knee_leg_hold; }
   };
 
   struct SessionBodyAnchor {
@@ -557,6 +560,7 @@ class PinocchioVelocityIk {
     Eigen::Vector4d accumulated_torso_delta{Eigen::Vector4d::Zero()};
     // Independent height/pitch clutch; yaw and hand alignment keep their anchors.
     Eigen::Vector2d position_resume_offset{Eigen::Vector2d::Zero()};
+    std::array<bool, 2> position_held{};  // Height and pitch at the last valid torso update.
     uint64_t session_id{0};
     uint64_t generation{0};
     uint64_t coordinate_epoch{0};
@@ -2515,6 +2519,7 @@ class PinocchioVelocityIk {
     next.control_state = message->control_state;
     next.torso_control_enabled = message->torso_control_enabled;
     next.torso_position_hold = message->torso_position_hold;
+    next.knee_leg_hold = message->knee_leg_hold;
     next.torso_operation_seq = message->torso_operation_seq;
     next.arm_hold = message->arm_hold;
     next.arm_operation_seq = message->arm_operation_seq;
@@ -2667,7 +2672,8 @@ class PinocchioVelocityIk {
     if (same_arm_contract && (next.torso_operation_seq < target_.torso_operation_seq ||
         (next.torso_operation_seq != 0 && next.torso_operation_seq == target_.torso_operation_seq &&
          (next.torso_control_enabled != target_.torso_control_enabled ||
-          next.torso_position_hold != target_.torso_position_hold)))) {
+          next.torso_position_hold != target_.torso_position_hold ||
+          next.knee_leg_hold != target_.knee_leg_hold)))) {
       ++rejected_invalid_count_;
       return;  // A delayed permission packet cannot unlock a newer torso hold.
     }
@@ -3287,11 +3293,12 @@ class PinocchioVelocityIk {
   }
 
   static std::array<double, kLowerBodyDof> torsoJointPermissions(
-      bool enabled, bool position_hold, bool preparing = false) {
+      bool enabled, bool position_hold, bool preparing, bool knee_leg_hold) {
     // PREPARE is an explicit full-body operation, independent of follow clutches.
     const double pitch = preparing || (enabled && !position_hold) ? 1.0 : 0.0;
     const double yaw = preparing || enabled ? 1.0 : 0.0;
-    return {{pitch, pitch, pitch, yaw}};
+    const double knee_leg = knee_leg_hold && !preparing ? 0.0 : pitch;
+    return {{knee_leg, knee_leg, pitch, yaw}};
   }
 
   bool calculateBodyTaskTerms(
@@ -3326,7 +3333,7 @@ class PinocchioVelocityIk {
       (*task_jacobian)(1, lowerBodyDecisionIndex(j)) = 1.0;
     }
     (*task_jacobian)(2, lowerBodyDecisionIndex(3)) = 1.0;
-    const Eigen::Vector3d error =
+    Eigen::Vector3d error =
         (request.target.body_intent.desired_torso_feature - current).tail<3>();
     const double ff_scale = 1.0;
     Eigen::Vector3d correction=torso_tracking_gain_.cwiseProduct(error);
@@ -3336,11 +3343,17 @@ class PinocchioVelocityIk {
         correction(axis)=std::clamp(correction(axis),-acquisition_angular_speed_,acquisition_angular_speed_);
     }
     *task_velocity = ff_scale * request.target.body_intent.desired_torso_velocity.tail<3>() + correction;
+    // Omit held tasks from both the QP and the published error. Joint braking
+    // remains the responsibility of calculatePositionVelocityBounds.
+    if (request.target.torsoHeightHeld()) {
+      task_jacobian->row(0).setZero();
+      (*task_velocity)(0) = 0.0;
+      error(0) = 0.0;
+    }
     if (request.target.torso_position_hold) {
-      // The locked pitch chain must not compete with yaw or arm objectives.
-      // Its exact brake/hold equalities live in calculatePositionVelocityBounds.
-      task_jacobian->topRows(2).setZero();
-      task_velocity->head(2).setZero();
+      task_jacobian->row(1).setZero();
+      (*task_velocity)(1) = 0.0;
+      error(1) = 0.0;
     }
     for (int axis=0;axis<3;++axis) {
       const double normal=std::abs((*task_velocity)(axis));
@@ -3608,6 +3621,7 @@ class PinocchioVelocityIk {
                   measured_q, capture_context_.get(), &capture_q_full_);
     if (preserve_resolved_intent && previous.valid &&
         last_body_intent_.torso_valid) {
+      next.position_held = previous.position_held;
       next.accumulated_root_translation =
           last_body_intent_.root_translation;
       next.accumulated_torso_delta =
@@ -3619,6 +3633,7 @@ class PinocchioVelocityIk {
           previous.robot_torso_pose_session;
       next.neutral_hand_position = previous.neutral_hand_position;
     } else {
+      next.position_held = {target.torsoHeightHeld(), target.torso_position_hold};
       next.accumulated_root_translation.setZero();
       next.accumulated_torso_delta.setZero();
       setPlantDecisionPositionsInContext(
@@ -6397,10 +6412,14 @@ class PinocchioVelocityIk {
           // Deliberately low-bandwidth execution, NOT the chest measurement
           // used for hand geometry. Raw body FF must not bypass this shaper.
           torso_reference_.step(p,Eigen::Vector3d::Zero(),cycle_dt,torso_reference_frequency_);
-          if (world_target.torso_position_hold) {
-            torso_reference_.p.head<2>() =
-                torsoFeatureInContext(reference_q_,plant_context_.get(),&q_full_).segment<2>(1);
-            torso_reference_.v.head<2>().setZero();
+          if (world_target.torsoHeightHeld()) {
+            const auto current = torsoFeatureInContext(reference_q_, plant_context_.get(), &q_full_);
+            torso_reference_.p(0) = current(1);
+            torso_reference_.v(0) = 0.0;
+            if (world_target.torso_position_hold) {
+              torso_reference_.p(1) = current(2);
+              torso_reference_.v(1) = 0.0;
+            }
           }
           body.desired_torso_feature.tail<3>()=torso_reference_.p;
           body.desired_torso_velocity.tail<3>()=torso_reference_.v;
@@ -7153,26 +7172,29 @@ class PinocchioVelocityIk {
     }
     const bool torso_control_allowed = target.torso_control_enabled && torso_control_requested_;
     BodyIntent body_intent = torso_control_allowed ? calculateBodyIntent(target) : BodyIntent{};
-    if (torso_control_allowed && body_intent.torso_valid && source_target_fresh && contract_active) {
+    if (!torso_control_allowed) {
+      session_body_anchor_.position_held = {};
+    } else if (body_intent.torso_valid && source_target_fresh && contract_active) {
       const Eigen::Vector4d current_torso =
           torsoFeatureInContext(reference_q_, capture_context_.get(), &capture_q_full_);
-      if (torso_was_requested && torso_position_hold_requested_ && !target.torso_position_hold) {
-        // Discard only height/pitch motion accumulated while locked. Reusing
-        // captureSessionBodyAnchor here would also clutch the live yaw channel.
-        session_body_anchor_.position_resume_offset +=
-            current_torso.segment<2>(1) - body_intent.desired_torso_feature.segment<2>(1);
-        body_intent.desired_torso_feature.segment<2>(1) = current_torso.segment<2>(1);
-        body_intent.desired_torso_velocity.segment<2>(1).setZero();
-        if (torso_reference_.valid) {
-          torso_reference_.p.head<2>() = current_torso.segment<2>(1);
-          torso_reference_.v.head<2>().setZero();
+      const std::array<bool, 2> held{target.torsoHeightHeld(), target.torso_position_hold};
+      for (int axis = 0; axis < 2; ++axis) {
+        const int feature = axis + 1;  // z, pitch in [x, z, pitch, yaw]
+        const bool released = torso_was_requested && session_body_anchor_.position_held[axis] && !held[axis];
+        if (released) {
+          session_body_anchor_.position_resume_offset(axis) +=
+              current_torso(feature) - body_intent.desired_torso_feature(feature);
+          if (torso_reference_.valid) {
+            torso_reference_.p(axis) = current_torso(feature);
+            torso_reference_.v(axis) = 0.0;
+          }
+        }
+        if (held[axis] || released) {
+          body_intent.desired_torso_feature(feature) = current_torso(feature);
+          body_intent.desired_torso_velocity(feature) = 0.0;
         }
       }
-      if (target.torso_position_hold) {
-        body_intent.desired_torso_feature.segment<2>(1) = current_torso.segment<2>(1);
-        body_intent.desired_torso_velocity.segment<2>(1).setZero();
-      }
-      torso_position_hold_requested_ = target.torso_position_hold;
+      session_body_anchor_.position_held = held;
     }
     if (body_intent.torso_valid && source_target_fresh && contract_active &&
         !dynamic_fault_latched_ && !reference_tracking_fault_latched_) {
@@ -7232,7 +7254,7 @@ class PinocchioVelocityIk {
           std::max(0.0, body_feedforward_age);
       request.lower_body_recruitment = allow_join_torso ? 1.0 : 0.0;
       request.lower_joint_recruitment = torsoJointPermissions(
-          allow_join_torso, target.torso_position_hold);
+          allow_join_torso, target.torso_position_hold, false, target.knee_leg_hold);
       request.base_recruitment = 0.0;
       populateBaseSessionBounds(&request);
       request.tracking = true;
@@ -7310,7 +7332,7 @@ class PinocchioVelocityIk {
     active_reach_assist_demand_ = 0.0;
     active_lower_body_recruitment_ = manual_moving || (tracking && torso_control_allowed) ? 1.0 : 0.0;
     active_lower_joint_recruitment_ = torsoJointPermissions(
-        tracking && torso_control_allowed, target.torso_position_hold, manual_moving);
+        tracking && torso_control_allowed, target.torso_position_hold, manual_moving, target.knee_leg_hold);
     active_base_recruitment_ = 0.0;
     // An admitted ready-pose operation owns all lower joints independently
     // of human torso-follow permission. The preparing predicate retains the
@@ -7333,7 +7355,7 @@ class PinocchioVelocityIk {
     safety_request.lower_body_recruitment =
         supervisor_lower_body_recruitment;
     safety_request.lower_joint_recruitment = torsoJointPermissions(
-        torso_control_allowed, target.torso_position_hold, preparing);
+        torso_control_allowed, target.torso_position_hold, preparing, target.knee_leg_hold);
     safety_request.base_recruitment =
         supervisor_base_recruitment;
     populateBaseSessionBounds(&safety_request);
@@ -9201,7 +9223,6 @@ class PinocchioVelocityIk {
   double ff_hold_time_{0.025};
   bool enable_body_mirroring_{true};
   bool torso_control_requested_{false};
-  bool torso_position_hold_requested_{false};
   bool enable_base_motion_{false};
   bool enable_root_translation_intent_{true};
   bool enable_root_yaw_intent_{false};

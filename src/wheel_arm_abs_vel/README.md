@@ -46,6 +46,18 @@ bash src/wheel_arm_abs_vel/scripts/platform_roslaunch.sh wheel_arm_abs_vel quest
 
 新版输入操作说明见 [Quest / Pico 按键、头控与终端 o](docs/pico_quest_controls.md)。
 
+### 绝对式折叠臂锁定
+
+在绝对式全身 IK 的 Quest 或 Pico 启动命令后加 `lock_knee_leg:=true`（默认 `false`）。躯干跟随时，1 号底部铰链（`knee_joint`）和 2 号折叠铰链（`leg_joint`）固定，3 号腰部俯仰和 4 号腰部偏航继续跟随。运动中开启时，前两轴按原有加速度限制减速停住。运行中可用以下命令切换。
+
+```bash
+rosservice call /quest3/set_lock_knee_leg "data: true"
+```
+
+将 `true` 改为 `false` 即可恢复。这项设置仅约束遥操跟随，`X+A` 仍按全身准备姿态复位。
+
+`TeleopTcpTarget` 增加了一个字段。Mapper 和 IK 分机运行时，两端都需重新编译 `wheel_arm_abs_vel`。回放旧版 `/mm/teleop_tcp_target` 消息时，可在工作区根目录用 `rosbag fix old.bag updated.bag src/wheel_arm_abs_vel/migration_rules/TeleopTcpTarget.bmr` 转换，旧帧采用默认的解锁状态。
+
 ## TEST 增量速度 IK
 
 在 ROS Noetic 工作区安装仓库要求的 Drake、Pinocchio 和 catkin_tools 后，于仓库根目录编译。已编译过的工作区可以复用现有构建产物。
