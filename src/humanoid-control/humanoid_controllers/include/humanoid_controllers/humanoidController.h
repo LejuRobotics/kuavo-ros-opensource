@@ -950,6 +950,7 @@ namespace humanoid_controller
     vector_t joint_interpolation_velocity_;
     double torso_interpolation_max_velocity_ = 0.1; // 最大插值速度 (m/s)
     double arm_interpolation_max_velocity_ = 1.0; // 最大插值速度 (rad/s)
+    double mpc_to_rl_posture_speed_scale_ = 1.875; // MPC->RL 同步姿态速度倍率；不放宽硬件关节限速
     vector3_t default_torso_position_; // 默认躯干位置
     vector_t default_state_; // 基准状态
     TargetTrajectories mpc_current_target_trajectories_;

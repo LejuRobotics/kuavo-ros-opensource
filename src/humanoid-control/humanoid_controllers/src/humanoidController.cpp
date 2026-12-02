@@ -446,6 +446,16 @@ namespace humanoid_controller
       std::cout << "arm_interpolation_max_velocity: " << arm_interpolation_max_velocity_ << " rad/s" << std::endl;
     }
 
+    controllerNh_.param("/mpc_to_rl_posture_speed_scale", mpc_to_rl_posture_speed_scale_, 1.875);
+    if (!std::isfinite(mpc_to_rl_posture_speed_scale_) ||
+        mpc_to_rl_posture_speed_scale_ <= 0.0 || mpc_to_rl_posture_speed_scale_ > 1.875)
+    {
+      ROS_WARN("Invalid mpc_to_rl_posture_speed_scale; expected (0, 1.875], using 1.875");
+      mpc_to_rl_posture_speed_scale_ = 1.875;
+    }
+    ROS_INFO("MPC->RL posture speed scale: %.3f (hardware joint limits unchanged)",
+             mpc_to_rl_posture_speed_scale_);
+
     auto &motor_info = kuavo_settings_.hardware_settings;
     headNum_ = motor_info.num_head_joints;
     waistNum_ = motor_info.num_waist_joints;
@@ -7370,7 +7380,15 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     const double arm_speed = std::isfinite(arm_interpolation_max_velocity_) && arm_interpolation_max_velocity_ > 0.0
         ? arm_interpolation_max_velocity_ : 1.0;
     constexpr double peak_velocity_factor = 1.875;
-    double duration = std::max(torso_distance / torso_speed, arm_distance / arm_speed);
+    // Only accelerate the synchronized MPC->RL posture reference. Keep the
+    // quintic peak factor and the hardware joint-velocity bound below intact.
+    const bool entering_amp = is_rl_controller_ && current_controller_ptr_ &&
+        (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
+    const double speed_scale = synchronize_posture && entering_amp
+        ? mpc_to_rl_posture_speed_scale_ : 1.0;
+    double duration = std::max(torso_distance / torso_speed, arm_distance / arm_speed) / speed_scale;
     if (synchronize_posture)
       duration *= peak_velocity_factor;
     duration = std::max(duration, std::max(dt_, 1e-3));
