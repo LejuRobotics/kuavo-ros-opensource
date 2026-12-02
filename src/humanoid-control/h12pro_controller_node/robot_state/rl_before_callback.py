@@ -1,3 +1,4 @@
+from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -636,10 +637,20 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
         raise Exception("Failed to start humanoid_robot")
         
 
+_vr_hand_handover = VrHandHandover()
+
+
+def _cleanup_vr_hand_process():
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+                   stderr=subprocess.DEVNULL)
+
+
+@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    print(f"`launch_cmd`: {LAUNCH_VR_REMOTE_CONTROL_CMD}")
+    launch_cmd = _vr_hand_handover.prepare(LAUNCH_VR_REMOTE_CONTROL_CMD)
+    print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [
         "tmux", "new-session",
         "-s", VR_REMOTE_CONTROL_SESSION_NAME, 
@@ -650,7 +661,7 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
-          {LAUNCH_VR_REMOTE_CONTROL_CMD}; exec bash'"
+          {launch_cmd}; exec bash'"
     ]
     subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
                   stderr=subprocess.DEVNULL) 
@@ -665,12 +676,14 @@ def start_vr_remote_control_callback(event):
                               capture_output=True)
     if result.returncode == 0:
         print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
+        _vr_hand_handover.activate()
         print_state_transition(trigger, source, "vr_remote_control")
     else:
         print("Failed to start vr_remote_control")
         raise Exception("Failed to create tmux session")
     
 
+@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")

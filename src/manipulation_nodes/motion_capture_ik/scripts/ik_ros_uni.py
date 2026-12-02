@@ -15,9 +15,14 @@ from std_msgs.msg import (
     MultiArrayDimension,
 )
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from handcontrollerdemorosnode.msg import armPoseWithTimeStamp
-from kuavo_msgs.msg import robotHandPosition
-from kuavo_msgs.srv import controlLejuClaw, controlLejuClawRequest
+from kuavo_msgs.msg import robotHandPosition, VrHandCommand
+from kuavo_msgs.vr_hand_session import HandInputLease
+from kuavo_msgs.srv import (
+    controlLejuClaw, controlLejuClawRequest,
+    CloseVrHandSession, CloseVrHandSessionResponse,
+)
 from kuavo_msgs.msg import lejuClawCommand
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point, Quaternion, Vector3
@@ -297,6 +302,9 @@ class IkRos:
         self.__time_cost_mc_glove = 0.0
         self.joySticks_data = None
         self.hand_finger_data = None
+        self._vr_hand_session = str(rospy.get_param("~vr_hand_session_id", ""))
+        self._hand_input_lease = HandInputLease(
+            float(rospy.get_param("~hand_input_timeout_s", 0.2)), clock=time.perf_counter)
         self.__as_mc_ik = True  # 默认作为遥操作的IK，精度较低，速度要求较高
         self.__send_srv = send_srv
         self.__freeze_finger = False
@@ -578,9 +586,14 @@ class IkRos:
         self.pub_ik_solve_error = rospy.Publisher(
             "/drake_ik/ik_solve_error", ikSolveError, queue_size=10
         )
-        self.control_robot_hand_position_pub = rospy.Publisher(
-            "control_robot_hand_position", robotHandPosition, queue_size=10
-        )
+        self.control_robot_hand_position_pub = (rospy.Publisher(
+            "control_robot_hand_position", robotHandPosition, queue_size=10)
+            if self.dual_vr else None)
+        if not self._vr_hand_session and not self.dual_vr:
+            rospy.logwarn("Six-finger VR requires ~vr_hand_session_id and driver session activation")
+        self.vr_hand_pub = rospy.Publisher("/quest3/hand_command", VrHandCommand, queue_size=10)
+        self._vr_hand_close_sub = rospy.Subscriber(
+            "/quest3/close_hand_session", String, self._close_hand_session, queue_size=10)
         self.pub_ik_solved_eef_pose = rospy.Publisher(
             "/drake_ik/eef_pose", twoArmHandPose, queue_size=10
         )
@@ -813,6 +826,10 @@ class IkRos:
         self.ik_thread.start()
         set_thread_priority(self.ik_thread, int(SCHED_FIFO), 50)
 
+        if self._vr_hand_session:
+            mode = "six_finger" if (not self.dual_vr and self.end_effector_type in
+                    (QIANGNAO, QIANGNAO_TOUCH, REVO2, LINKER_HAND)) else "other"
+            rospy.set_param("/quest3/hand_sessions/" + self._vr_hand_session, mode)
         self.run()
         self.ik_thread.join()
         self.ik_publish_thread.join()
@@ -822,6 +839,11 @@ class IkRos:
 
     def _initialize_ros_interfaces(self):
         """Register callbacks only after every callback dependency exists."""
+        self._close_vr_hand_service = None
+        if self._vr_hand_session:
+            self._close_vr_hand_service = rospy.Service(
+                "/quest3/ik_ros_uni/close_hand_session", CloseVrHandSession,
+                self._close_vr_hand_session_service)
         self.joint_sub = rospy.Subscriber(
             "/robot_arm_q_v_tau", robotArmQVVD, self.kuavo_joint_states_callback, queue_size=10
         )
@@ -931,7 +953,21 @@ class IkRos:
         while rospy.is_shutdown() is False:
             rospy.spin()
 
+    def _close_hand_session(self, msg):
+        if msg.data == self._vr_hand_session:
+            self._hand_input_lease.close()
+
+    def _close_vr_hand_session_service(self, req):
+        if not self._vr_hand_session or req.session_id != self._vr_hand_session:
+            return CloseVrHandSessionResponse(
+                success=False, message="VR hand session mismatch")
+        # close() shares the lease lock with publish_if_fresh(); on return, any
+        # prior publish has completed and no subsequent publish can begin.
+        self._hand_input_lease.close()
+        return CloseVrHandSessionResponse(success=True, message="IK hand publisher stopped")
+
     def _stop_threads(self):
+        self._hand_input_lease.close()
         self.stop_event.set()
         with self._bone_condition:
             self._bone_condition.notify_all()
@@ -944,8 +980,8 @@ class IkRos:
             self._merged_joystick_watch_timer.shutdown()
 
     def shutdown(self, signal, frame):
-        rospy.loginfo("Shutting down...")
         self._stop_threads()
+        rospy.loginfo("Shutting down...")
         rospy.signal_shutdown("Shutdown")
         rospy.loginfo("Shutdown complete.")
 
@@ -2238,6 +2274,8 @@ class IkRos:
                 if result is None:
                     continue
                 with self._target_lock:
+                    if frame.message.is_hand_tracking:
+                        self._hand_input_lease.update("finger", frame.receive_monotonic)
                     self.hand_finger_data = [
                         result["left_finger_joints"],
                         result["right_finger_joints"],
@@ -2717,6 +2755,7 @@ class IkRos:
             self._ik_condition.notify()
 
     def joySticks_data_callback(self, msg):
+        self._hand_input_lease.update("joystick")
         # Dual-VR: this subscriber is bound to the left Quest's topic, so only
         # the left fields of the message are trustworthy. The full joystick
         # state is rebuilt from both per-side caches instead. single_vr keeps
@@ -3130,7 +3169,17 @@ class IkRos:
             
             robot_hand_position.left_hand_position = left_hand_position
             robot_hand_position.right_hand_position = right_hand_position
-            self.control_robot_hand_position_pub.publish(robot_hand_position)
+            if self.dual_vr:
+                self.control_robot_hand_position_pub.publish(robot_hand_position)
+                return
+            source = "joystick" if joyStick_data is not None else "finger"
+            if (not self._vr_hand_session
+                    or (joyStick_data is None and hand_finger_data is None)):
+                return
+            command = VrHandCommand(
+                session_id=self._vr_hand_session, command=robot_hand_position)
+            self._hand_input_lease.publish_if_fresh(
+                source, self.vr_hand_pub.publish, command)
         elif self.end_effector_type == LEJUCLAW:
             if joyStick_data is not None:
                 if joyStick_data.left_second_button_pressed and self.__button_y_last is False:

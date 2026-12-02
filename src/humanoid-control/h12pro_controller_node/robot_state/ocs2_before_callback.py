@@ -1,3 +1,4 @@
+from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -722,6 +723,15 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
         
 
 
+_vr_hand_handover = VrHandHandover()
+
+
+def _cleanup_vr_hand_process():
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+                   stderr=subprocess.DEVNULL)
+
+
+@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
@@ -744,6 +754,7 @@ def start_vr_remote_control_callback(event):
     if vr_launch_args:
         launch_cmd = f"{launch_cmd} {vr_launch_args}"
     print(f"launch_cmd: {launch_cmd}")
+    launch_cmd = _vr_hand_handover.prepare(launch_cmd)
     tmux_cmd = [
         "tmux", "new-session",
         "-s", VR_REMOTE_CONTROL_SESSION_NAME,
@@ -793,6 +804,7 @@ def start_vr_remote_control_callback(event):
         require_false_before_true=False,
     )
     if connected:
+        _vr_hand_handover.activate()
         print(f"[vr_connect_gate] {QUEST3_CONNECTED_PARAM}=True，进入 vr_remote_control")
         print_state_transition(trigger, source, "vr_remote_control")
         return
@@ -827,6 +839,7 @@ def start_vr_remote_control_callback(event):
     )
     
 
+@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")

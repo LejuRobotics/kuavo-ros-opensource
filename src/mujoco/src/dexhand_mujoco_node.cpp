@@ -57,7 +57,7 @@ bool DexHandMujocoRosNode::init(ros::NodeHandle& nh,
     } else if (hand_type_ == HandType::LINKER_O6) {
         // Linker O6手：仅订阅旧接口control_robot_hand_position，发布旧状态话题dexhand/state
         status_pub_ = nh_.advertise<sensor_msgs::JointState>("dexhand/state", 10);
-        hand_sub_ = nh_.subscribe("control_robot_hand_position", 10, &DexHandMujocoRosNode::linkerO6ControlHandCallback, this);
+        hand_sub_ = nh_.subscribe("control_robot_hand_position", 10, &DexHandMujocoRosNode::controlHandCallback, this);
         ROS_INFO("[DexHandMujoco] ✅ LinkerO6 hand compatible topics subscribed! Listening to control_robot_hand_position");
         ROS_INFO("[DexHandMujoco] ✅ LinkerO6 hand compatible state topic advertised! Publishing to dexhand/state");
     } else if (hand_type_ == HandType::HEIMAN) {
@@ -104,6 +104,11 @@ bool DexHandMujocoRosNode::init(ros::NodeHandle& nh,
     /* create publish thread */
     running_ = true;
     publish_thread_ = std::thread(&DexHandMujocoRosNode::publish_loop, this);
+
+    if (hand_type_ == HandType::QIANGNAO || hand_type_ == HandType::LINKER_O6) {
+    vr_hand_sub_ = nh_.subscribe("/quest3/hand_command", 10, &DexHandMujocoRosNode::vrHandCallback, this);
+    vr_hand_session_srv_ = nh_.advertiseService("/dexhand/set_vr_hand_session", &DexHandMujocoRosNode::setVrHandSession, this);
+    }
 
     /* subscribe to enable control state (latched topic) */
     enable_control_state_sub_ = nh_.subscribe<std_msgs::Bool>("/enable_control_state", 1, &DexHandMujocoRosNode::enableControlCallback, this);
@@ -376,7 +381,33 @@ void DexHandMujocoRosNode::controlSingleHand(HandSide side, const kuavo_msgs::de
 }
 
 
+
 void DexHandMujocoRosNode::controlHandCallback(const kuavo_msgs::robotHandPosition::ConstPtr& msg) {
+    if (!vr_hand_gate_.submit("", [this, &msg] { applyHandCommand(msg); }))
+        ROS_DEBUG_THROTTLE(1.0, "Rejected ordinary hand command during VR session");
+}
+
+void DexHandMujocoRosNode::vrHandCallback(const kuavo_msgs::VrHandCommand::ConstPtr& msg) {
+    if (msg->session_id.empty()) return;
+    auto command = boost::make_shared<kuavo_msgs::robotHandPosition>(msg->command);
+    if (!vr_hand_gate_.submit(msg->session_id, [this, &command] { applyHandCommand(command); }))
+        ROS_DEBUG_THROTTLE(1.0, "Rejected inactive VR hand session");
+}
+
+bool DexHandMujocoRosNode::setVrHandSession(kuavo_msgs::SetVrHandSession::Request& req,
+                             kuavo_msgs::SetVrHandSession::Response& res) {
+    if (req.enabled && (!running_ || !controller_)) {
+        res.success = false;
+        res.message = "hand controller not ready";
+    } else {
+        res.success = vr_hand_gate_.set(req.session_id, req.enabled, res.message);
+    }
+    ROS_INFO_STREAM("VR hand session " << req.session_id << " enabled=" << req.enabled
+                    << " success=" << res.success);
+    return true;
+}
+
+void DexHandMujocoRosNode::applyHandCommand(const kuavo_msgs::robotHandPosition::ConstPtr& msg) {
     if (!enable_control_.load(std::memory_order_acquire)) return;
     if(!running_) {
         return ;
@@ -399,6 +430,8 @@ void DexHandMujocoRosNode::controlHandCallback(const kuavo_msgs::robotHandPositi
     }
     
     controller_->send_position(positions);
+    ROS_DEBUG_STREAM("Accepted hand target left0=" << positions[0][0]
+                     << " right0=" << positions[1][0]);
 }
 
 /* gesture execute service. */
@@ -534,29 +567,5 @@ void DexHandMujocoRosNode::linkerRightHandCommandCallback(const sensor_msgs::Joi
     controller_->send_right_position(positions);
 }
 
-// LinkerO6灵巧手control_robot_hand_position接口回调
-void DexHandMujocoRosNode::linkerO6ControlHandCallback(const kuavo_msgs::robotHandPosition::ConstPtr& msg) {
-    if (!enable_control_.load(std::memory_order_acquire)) return;
-    if (!running_ || hand_type_ != HandType::LINKER_O6) {
-        return;
-    }
-
-    constexpr int finger_count = std::tuple_size<UnsignedFingerArray>::value;
-
-    if (msg->left_hand_position.size() != finger_count || msg->right_hand_position.size() != finger_count)
-    {
-        ROS_WARN("Received desired positions vector of incorrect size for LinkerO6 hand");
-        return;
-    }
-
-    UnsignedDualHandsArray positions;
-    // O6手使用0-100范围
-    for(int i = 0; i < finger_count; i++) {
-        positions[0][i] = std::min<uint16_t>(100, std::max<uint16_t>(0, msg->left_hand_position[i]));
-        positions[1][i] = std::min<uint16_t>(100, std::max<uint16_t>(0, msg->right_hand_position[i]));
-    }
-
-    controller_->send_position(positions);
-}
 
 } // namespace
