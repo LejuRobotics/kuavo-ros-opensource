@@ -312,7 +312,8 @@ public:
      * The request stays latched so the default-pose PD/gravity command is still emitted while
      * VMP is used as the live source of the subsequent RL->RL blend.
      */
-    bool requestDefaultPoseReturnForSwitch();
+    // target 非空且维度匹配时，这次归位终点用 target，不改 AMP 自己的 default_arm_pos_。
+    bool requestDefaultPoseReturnForSwitch(const Eigen::VectorXd& target = Eigen::VectorXd());
     bool isDefaultPoseReturnForSwitchComplete() const
     {
       return default_pose_return_for_switch_state_.load(std::memory_order_acquire) ==
@@ -615,7 +616,9 @@ private:
     bool locked_pos_set_;               // 锁定目标位置是否已设置
     
     // 自动摆臂相关
+    Eigen::VectorXd switchReturnOrDefaultArmPos() const;
     Eigen::VectorXd default_arm_pos_;  // 默认手臂位置（自动摆臂时站立回家的目标）
+    Eigen::VectorXd switch_return_arm_pos_;  // 仅控制器切换归位期间覆盖 default_arm_pos_
     AutoSwingState auto_swing_state_{AutoSwingState::kSwing}; // 自动摆臂内部子状态（门禁：!= kSwing 时本控制器填充手臂指令）
     bool is_returning_from_external_{false}; // 外部控制→自动摆臂 归位中：外壳保持外部控制，回家完成后翻回
     std::atomic<DefaultPoseReturnState> default_pose_return_for_switch_state_{

@@ -30,7 +30,8 @@ class VrHandHandover:
             return launch_cmd
         self.session = uuid.uuid4().hex
         self.gated = False
-        return launch_cmd + ' vr_hand_session_id:=' + self.session
+        return (launch_cmd + ' vr_hand_session_id:=' + self.session
+                + ' vr_hand_session_managed:=true')
 
     def activate(self):
         if not self.session:

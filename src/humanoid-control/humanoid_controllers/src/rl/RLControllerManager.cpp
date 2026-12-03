@@ -573,16 +573,33 @@ namespace humanoid_controller
         }
 
         if (current_controller){
-          // RL→MPC 手臂保护：外部控制时先切回 AUTO_SWING，保持 RL 运行直到归位
+          // RL→MPC 手臂保护：外部控制时先收到 MPC 站立手臂，保持 RL 运行直到实测到位。
+          // 归位一旦挂起，重复的切 MPC 请求不能因为模式已经变成 1 就取消归位并暂停 AMP。
           auto* arm_ctrl = current_controller->getArmController();
-          if (arm_ctrl && arm_ctrl->getMode() != 1)
+          if (pending_mpc_switch_)
           {
+            const bool arm_ready = !arm_ctrl ||
+                (arm_ctrl->isDefaultPoseReturnForSwitchComplete() &&
+                 arm_ctrl->getMode() == 1 &&
+                 !arm_ctrl->isHomingToDefault() &&
+                 !arm_ctrl->isImpedanceHandoverActive());
+            if (!arm_ready || !isTorsoVelocityStable())
+            {
+              ROS_INFO_THROTTLE(1.0, "[RLControllerManager] RL→MPC: switch already pending, waiting for measured arms and a stable torso");
+              return true;
+            }
+          }
+          else if (arm_ctrl && arm_ctrl->getMode() != 1)
+          {
+            arm_ctrl->requestDefaultPoseReturnForSwitch(mpc_stand_arm_pos_);
             changeArmCtrlModeAsync(1);
             current_controller->requestArmControlMode(1);
             pending_mpc_switch_ = true;
-            ROS_INFO("[RLControllerManager] RL→MPC: arm in external mode, deferring switch until interpolation completes");
+            ROS_INFO("[RLControllerManager] RL→MPC: arm in external mode, deferring switch until measured arms reach the MPC stand pose");
             return true;  // RL 保持运行，不切
           }
+          if (arm_ctrl)
+            arm_ctrl->cancelDefaultPoseReturnForSwitch();
           current_controller->pause();
 
           if (nh_ptr_){
@@ -1445,6 +1462,12 @@ namespace humanoid_controller
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     mpc_is_stance_mode_ = is_stance;
     mpc_current_gait_name_ = gait_name;
+  }
+
+  void RLControllerManager::setMpcStandArmPos(const Eigen::VectorXd& arm_pos)
+  {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    mpc_stand_arm_pos_ = arm_pos;
   }
 
   bool RLControllerManager::loadControllersFromConfig(const std::string& config_file, 
@@ -2760,7 +2783,9 @@ namespace humanoid_controller
     auto it = controllers_.find(current_controller_name_);
     if (it == controllers_.end() || !it->second) return false;
     auto* arm = it->second->getArmController();
+    if (arm && !arm->isDefaultPoseReturnForSwitchComplete()) return false;
     if (arm && (arm->getMode() != 1 || arm->isHomingToDefault() || arm->isImpedanceHandoverActive())) return false;
+    if (!isTorsoVelocityStable()) return false;
     if (currentAmpFamilyLocked() && !ampMpcSwitchReadyLocked()) return false;
     // Family commit belongs to the control loop; a request receipt is not completion.
     const bool completing_before = completing_amp_family_exit_;
@@ -3107,6 +3132,11 @@ namespace humanoid_controller
         res.message = "Controller switch accepted; waiting for arms and torso to settle before activating " +
                       res.next_controller + " (index: " + std::to_string(res.next_index) + ")";
       }
+      else if (pending_mpc_switch_)
+      {
+        res.message = "AMP->MPC switch accepted; waiting for measured arms to reach the MPC stand pose and for the torso to settle before activating " +
+                      res.next_controller + " (index: " + std::to_string(res.next_index) + ")";
+      }
       else if (isVmpToAmpSwitchPending())
       {
         res.message = "VMP->AMP switch accepted; arm return to zero is in progress before activating " +
@@ -3282,6 +3312,11 @@ namespace humanoid_controller
       else if (pending_arm_prepared_switch_)
       {
         res.message = "Controller switch accepted; waiting for arms and torso to settle before activating " +
+                      res.next_controller + " (index: " + std::to_string(res.next_index) + ")";
+      }
+      else if (pending_mpc_switch_)
+      {
+        res.message = "AMP->MPC switch accepted; waiting for measured arms to reach the MPC stand pose and for the torso to settle before activating " +
                       res.next_controller + " (index: " + std::to_string(res.next_index) + ")";
       }
       else if (isVmpToAmpSwitchPending())

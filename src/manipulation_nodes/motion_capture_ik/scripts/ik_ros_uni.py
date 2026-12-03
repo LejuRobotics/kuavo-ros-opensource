@@ -18,7 +18,9 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from handcontrollerdemorosnode.msg import armPoseWithTimeStamp
 from kuavo_msgs.msg import robotHandPosition, VrHandCommand
-from kuavo_msgs.vr_hand_session import HandInputLease
+from kuavo_msgs.vr_hand_session import (
+    HandInputLease, HandSessionLifecycle, SessionClient,
+)
 from kuavo_msgs.srv import (
     controlLejuClaw, controlLejuClawRequest,
     CloseVrHandSession, CloseVrHandSessionResponse,
@@ -303,6 +305,9 @@ class IkRos:
         self.joySticks_data = None
         self.hand_finger_data = None
         self._vr_hand_session = str(rospy.get_param("~vr_hand_session_id", ""))
+        self._vr_hand_session_managed = bool(
+            rospy.get_param("~vr_hand_session_managed", False))
+        self._vr_hand_session_client = SessionClient()
         self._hand_input_lease = HandInputLease(
             float(rospy.get_param("~hand_input_timeout_s", 0.2)), clock=time.perf_counter)
         self.__as_mc_ik = True  # 默认作为遥操作的IK，精度较低，速度要求较高
@@ -589,8 +594,6 @@ class IkRos:
         self.control_robot_hand_position_pub = (rospy.Publisher(
             "control_robot_hand_position", robotHandPosition, queue_size=10)
             if self.dual_vr else None)
-        if not self._vr_hand_session and not self.dual_vr:
-            rospy.logwarn("Six-finger VR requires ~vr_hand_session_id and driver session activation")
         self.vr_hand_pub = rospy.Publisher("/quest3/hand_command", VrHandCommand, queue_size=10)
         self._vr_hand_close_sub = rospy.Subscriber(
             "/quest3/close_hand_session", String, self._close_hand_session, queue_size=10)
@@ -743,6 +746,16 @@ class IkRos:
         except Exception as e:
             print(f"get end effector type error: {e}, use default qiangnao")
             self.end_effector_type = QIANGNAO
+        supports_six_finger_vr = (
+            not self.dual_vr and self.end_effector_type in
+            (QIANGNAO, QIANGNAO_TOUCH, REVO2, LINKER_HAND))
+        self._hand_session_lifecycle = HandSessionLifecycle(
+            self._vr_hand_session,
+            supports_six_finger=supports_six_finger_vr,
+            externally_managed=self._vr_hand_session_managed,
+            client=self._vr_hand_session_client,
+        )
+        self._vr_hand_session = self._hand_session_lifecycle.session_id
         print(f"\033[93m--------------------------------------------------\033[0m")        
         print(f"\033[93m- End effector type: {self.end_effector_type} \033[0m")
         print(f"\033[93m--------------------------------------------------\033[0m")
@@ -827,9 +840,24 @@ class IkRos:
         set_thread_priority(self.ik_thread, int(SCHED_FIFO), 50)
 
         if self._vr_hand_session:
-            mode = "six_finger" if (not self.dual_vr and self.end_effector_type in
-                    (QIANGNAO, QIANGNAO_TOUCH, REVO2, LINKER_HAND)) else "other"
-            rospy.set_param("/quest3/hand_sessions/" + self._vr_hand_session, mode)
+            mode = "six_finger" if supports_six_finger_vr else "other"
+            session_ready = True
+            if self._hand_session_lifecycle.owned:
+                try:
+                    self._hand_session_lifecycle.activate(
+                        max(0.01, float(rospy.get_param("~vr_hand_service_timeout_s", 1.0))))
+                except Exception as error:
+                    # Keep arms/VR alive, but fail closed for hands when a
+                    # standalone launch cannot acquire the driver's hand gate.
+                    session_ready = False
+                    self._hand_input_lease.close()
+                    rospy.logerr("Standalone VR hand session %s activation failed: %s",
+                                 self._vr_hand_session, error)
+                else:
+                    rospy.loginfo("Standalone VR hand session %s activated",
+                                  self._vr_hand_session)
+            if session_ready:
+                rospy.set_param("/quest3/hand_sessions/" + self._vr_hand_session, mode)
         self.run()
         self.ik_thread.join()
         self.ik_publish_thread.join()
@@ -969,6 +997,17 @@ class IkRos:
     def _stop_threads(self):
         self._hand_input_lease.close()
         self.stop_event.set()
+        if self._hand_session_lifecycle.owned:
+            try:
+                self._hand_session_lifecycle.revoke(
+                    max(0.01, float(rospy.get_param("~vr_hand_service_timeout_s", 1.0))))
+                try:
+                    rospy.delete_param("/quest3/hand_sessions/" + self._vr_hand_session)
+                except KeyError:
+                    pass
+            except Exception as error:
+                rospy.logerr("Standalone VR hand session %s revoke failed: %s",
+                             self._vr_hand_session, error)
         with self._bone_condition:
             self._bone_condition.notify_all()
         with self._finger_condition:

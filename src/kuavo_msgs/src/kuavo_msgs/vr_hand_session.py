@@ -1,6 +1,7 @@
 """Session-qualified VR hand handover. Calls and discovery share a wall-clock budget."""
 import threading
 import time
+import uuid
 
 SERVICE = '/dexhand/set_vr_hand_session'
 IK_CLOSE_SERVICE = '/quest3/ik_ros_uni/close_hand_session'
@@ -150,3 +151,51 @@ class HandInputLease:
     def close(self):
         with self._lock:
             self._closed = True
+
+
+class HandSessionLifecycle:
+    """Session ownership shared by direct IK launches and G12-managed launches.
+
+    A direct launch owns its generated/provided session and activates it after
+    its IK interfaces are ready. G12 marks its launch as externally managed and
+    performs activation/revocation during state transitions.
+    """
+    def __init__(self, session_id='', supports_six_finger=False,
+                 externally_managed=False, client=None, session_factory=None):
+        requested = str(session_id or '')
+        self.session_id = requested or (
+            (session_factory or (lambda: uuid.uuid4().hex))()
+            if supports_six_finger else '')
+        self.owned = bool(supports_six_finger and not externally_managed
+                          and self.session_id)
+        self.client = client or SessionClient()
+        self._lock = threading.Lock()
+        self._activation_attempted = False
+        self._closed = False
+
+    @property
+    def activation_attempted(self):
+        with self._lock:
+            return self._activation_attempted
+
+    def activate(self, timeout=1.0):
+        if not self.owned:
+            return False
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('VR hand session is already closed')
+            self._activation_attempted = True
+            self.client.set(self.session_id, True, timeout)
+            return True
+
+    def revoke(self, timeout=1.0):
+        if not self.owned:
+            return False
+        with self._lock:
+            self._closed = True
+            if not self._activation_attempted:
+                return False
+            # Preserve state on failure so shutdown can retry the same ID.
+            self.client.set(self.session_id, False, timeout)
+            self._activation_attempted = False
+            return True

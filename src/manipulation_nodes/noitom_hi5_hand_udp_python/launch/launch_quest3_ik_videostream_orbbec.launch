@@ -1,5 +1,6 @@
 <launch>
-    <arg name="vr_hand_session_id" default=""/>
+    <arg name="vr_hand_session_id" default="$(anon vr_hand_session)"/>
+    <arg name="vr_hand_session_managed" default="false"/>
     <arg name="hand_input_timeout_s" default="0.2"/>
     <!-- 定义命令行参数 -->
     <arg name="head_control_mode" default="vr_follow"/>

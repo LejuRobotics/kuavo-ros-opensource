@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <boost/filesystem.hpp>
 #include <sstream>
+#include <limits>
 
 #include "humanoid_controllers/humanoidController.h"
 #include "humanoid_controllers/rl/armController.h"
@@ -1156,6 +1157,7 @@ namespace humanoid_controller
         &humanoidController::transportModeCommandCallback, this);
       // 初始化 RL 控制器管理系统
       controller_manager_ = std::make_unique<RLControllerManager>();
+      controller_manager_->setMpcStandArmPos(defalutArmPosMPC_);
       controller_manager_->registerWalkingCommandBlockCallback([this]() -> bool {
         return shouldBlockWalkingCommandForExternalArmTarget();
       });
@@ -4537,7 +4539,10 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                     finish_posture_interpolation_after_frame = true;
                     // Align the filters with the endpoint while retaining
                     // RESET_BASE until this complete WBC frame is published.
-                    arm_joint_pos_filter_.reset(arm_interpolation_result_);
+                    const vector_t& handoff_arm = mpc_handoff_measured_arm_.size() == armNumReal_
+                                                      ? mpc_handoff_measured_arm_
+                                                      : arm_interpolation_result_;
+                    arm_joint_pos_filter_.reset(handoff_arm);
                     arm_joint_vel_filter_.reset(Eigen::VectorXd::Zero(armNumReal_));
                   }
                 }
@@ -7270,6 +7275,35 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
 
     if (!mpc_handoff_realign_pending_)
     {
+      // 插值计时结束不等于身体已经站稳。速度还在时继续保持终点姿态。
+      constexpr double kBaseLinearVelocityLimit = 0.05;   // m/s，与站立切换阈值一致
+      constexpr double kBaseAngularVelocityLimit = 0.05;  // rad/s
+      constexpr double kArmVelocityLimit = 0.20;          // rad/s
+      const int arm_start = jointNumReal_ + waistNum_;
+      const bool arm_measured = armNumReal_ > 0 &&
+                                jointVelWBC_.size() >= arm_start + armNumReal_ &&
+                                jointPosWBC_.size() >= arm_start + armNumReal_;
+      const double arm_velocity = arm_measured
+                                      ? jointVelWBC_.segment(arm_start, armNumReal_).lpNorm<Eigen::Infinity>()
+                                      : std::numeric_limits<double>::infinity();
+      vector_t torso_state;
+      if (stateEstimate_)
+        torso_state = stateEstimate_->getTorsoState();
+      const bool torso_ready = torso_state.size() >= 12 && torso_state.allFinite() &&
+                               torso_state.segment<3>(6).norm() <= kBaseLinearVelocityLimit &&
+                               torso_state.segment<3>(9).norm() <= kBaseAngularVelocityLimit &&
+                               stateEstimate_->isTorsoVelocityStable();
+      const bool arm_ready = armNumReal_ <= 0 ||
+                             (arm_measured &&
+                              jointVelWBC_.segment(arm_start, armNumReal_).allFinite() &&
+                              arm_velocity <= kArmVelocityLimit);
+      if (stateEstimate_ && (!torso_ready || !arm_ready))
+      {
+        ROS_INFO_THROTTLE(1.0, "[Switch/RL->MPC] measured motion still above stance threshold, keep RESET_BASE (arm_vel=%.3f)",
+                          arm_velocity);
+        return false;
+      }
+
       vector_t target_input = vector_t::Zero(currentObservation_.input.size());
       const auto& info = centroidalModelInfo_;
       const int force_dim = static_cast<int>(3 * info.numThreeDofContacts);
@@ -7283,7 +7317,14 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
           target_input(3 * i + 2) = fz_right / 4.0;
       }
       currentObservation_.input = target_input;
-      const TargetTrajectories target({current_time}, {currentObservation_.state}, {target_input});
+      vector_t reset_state = currentObservation_.state;
+      if (reset_state.size() >= 6)
+        reset_state.head(6).setZero();
+      if (arm_measured)
+        mpc_handoff_measured_arm_ = jointPosWBC_.segment(arm_start, armNumReal_);
+      else
+        mpc_handoff_measured_arm_.resize(0);
+      const TargetTrajectories target({current_time}, {reset_state}, {target_input});
       mrtRosInterface_->resetMpcNode(target);
       mpc_handoff_realign_pending_ = true;
       ROS_INFO("[Switch/RL->MPC] interpolation done, realign MPC to measured state");
