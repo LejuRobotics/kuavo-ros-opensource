@@ -447,16 +447,6 @@ namespace humanoid_controller
       std::cout << "arm_interpolation_max_velocity: " << arm_interpolation_max_velocity_ << " rad/s" << std::endl;
     }
 
-    controllerNh_.param("/mpc_to_rl_posture_speed_scale", mpc_to_rl_posture_speed_scale_, 1.875);
-    if (!std::isfinite(mpc_to_rl_posture_speed_scale_) ||
-        mpc_to_rl_posture_speed_scale_ <= 0.0 || mpc_to_rl_posture_speed_scale_ > 1.875)
-    {
-      ROS_WARN("Invalid mpc_to_rl_posture_speed_scale; expected (0, 1.875], using 1.875");
-      mpc_to_rl_posture_speed_scale_ = 1.875;
-    }
-    ROS_INFO("MPC->RL posture speed scale: %.3f (hardware joint limits unchanged)",
-             mpc_to_rl_posture_speed_scale_);
-
     auto &motor_info = kuavo_settings_.hardware_settings;
     headNum_ = motor_info.num_head_joints;
     waistNum_ = motor_info.num_waist_joints;
@@ -7421,18 +7411,21 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     const double arm_speed = std::isfinite(arm_interpolation_max_velocity_) && arm_interpolation_max_velocity_ > 0.0
         ? arm_interpolation_max_velocity_ : 1.0;
     constexpr double peak_velocity_factor = 1.875;
-    // Only accelerate the synchronized MPC->RL posture reference. Keep the
-    // quintic peak factor and the hardware joint-velocity bound below intact.
-    const bool entering_amp = is_rl_controller_ && current_controller_ptr_ &&
-        (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
-         current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
-         current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
-    const double speed_scale = synchronize_posture && entering_amp
-        ? mpc_to_rl_posture_speed_scale_ : 1.0;
-    double duration = std::max(torso_distance / torso_speed, arm_distance / arm_speed) / speed_scale;
+    double duration = std::max(torso_distance / torso_speed, arm_distance / arm_speed);
     if (synchronize_posture)
       duration *= peak_velocity_factor;
     duration = std::max(duration, std::max(dt_, 1e-3));
+
+    // 只截断 MPC→AMP。近姿态的原时长低于上限，速度不变；抬手的长插值被压到上限。
+    // 关节硬件限速在截断之后计算，仍可以把时长再拉长。
+    const bool entering_amp = synchronize_posture && is_rl_controller_ && current_controller_ptr_ &&
+        (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
+    const double planned_duration = duration;
+    constexpr double mpc_to_amp_posture_max_duration = 3.0;
+    if (entering_amp)
+      duration = std::min(duration, mpc_to_amp_posture_max_duration);
 
     if (synchronize_posture)
     {
@@ -7465,9 +7458,14 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     joint_interpolation_velocity_ = vector_t::Zero(body_dof);
     is_torso_interpolation_active_ = true;
     mpc_handoff_realign_pending_ = false;
-    ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs (t=%.2fm a=%.2frad)",
-             is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
-             duration, torso_distance, arm_distance);
+    if (planned_duration > duration + 1e-3)
+      ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs capped from %.2fs (t=%.2fm a=%.2frad)",
+               is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
+               duration, planned_duration, torso_distance, arm_distance);
+    else
+      ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs (t=%.2fm a=%.2frad)",
+               is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
+               duration, torso_distance, arm_distance);
     return true;
   }
 
