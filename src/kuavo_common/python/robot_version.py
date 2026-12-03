@@ -308,6 +308,7 @@ VERSION_REGISTRY = {
     "53.5": {"internal": 500053, "series": "kuavo5",  "desc": "53 O6灵巧手双足版"},
     "55":   {"internal": 55,     "series": "kuavo5",  "desc": "手臂部分电机改ruiwoPA4310"},
     "57":   {"internal": 57,     "series": "kuavo5",  "desc": "55基础上2/8/13关节使用单圈编码器"},
+    "58":   {"internal": 58,     "series": "kuavo5",  "desc": "55基础上2/8/13关节使用弓望编码器，采用Youda驱动器"},
     "55.2": {"internal": 200055, "series": "kuavo5",  "desc": "55 二指夹爪双足版"},
     "55.3": {"internal": 300055, "series": "kuavo5",  "desc": "55 强脑手双足版"},
     "55.5": {"internal": 500055, "series": "kuavo5",  "desc": "55 O6灵巧手双足版"},

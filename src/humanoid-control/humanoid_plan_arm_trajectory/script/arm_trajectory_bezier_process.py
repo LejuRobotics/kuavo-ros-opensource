@@ -353,7 +353,7 @@ class ArmTrajectoryBezierDemo:
 
         robot_version_str = str(self.robot_version.version_number())
 
-        rl_config_subdir = "amp" if robot_version_str in ("55", "57") else "rl"
+        rl_config_subdir = "amp" if robot_version_str in ("55", "57", "58") else "rl"
         rl_path = os.path.join(
             humanoid_controllers_path, "config",
             f"kuavo_v{robot_version_str}", rl_config_subdir, "skw_rl_param.info"

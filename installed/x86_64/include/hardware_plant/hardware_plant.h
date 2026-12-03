@@ -238,7 +238,7 @@ class HardwarePlant
 public:
     uint32_t getCountECMasters() const { return countECMasters; }
     bool returnZeroCheckFailed() const { return return_zero_check_failed_.load(); }
-    bool lejuHardwareZeroRequested() const { return rb_version_.version_number() == 57 && ecmaster_type_ == "leju" && hardware_param_.cali_leg; }
+    bool hardwareZeroRequested() const { return ((rb_version_.version_number() == 57 && ecmaster_type_ == "leju") || (rb_version_.version_number() == 58 && ecmaster_type_ == "youda")) && hardware_param_.cali_leg; }
     
     // 访问静态ruiwo_actuator指针的方法
     static RuiwoActuatorBase* getRuiwoActuator();

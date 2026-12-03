@@ -16,10 +16,17 @@ typedef struct {
   std::string ec_type;
   std::string robot_module;
   int robot_version_int = 0;  
-  std::vector<uint16_t> leju_startup_check_ids;
-  bool leju_hardware_zero = false;
+  std::vector<uint16_t> startup_check_ids;
+  bool hardware_zero = false;
 
 } EcActuatorParams;
+
+inline bool isGowinStartupAngleCheckRequired(int robot_version, const std::string& ec_type)
+{
+  return (robot_version == 57 && ec_type == "leju") ||
+         (robot_version == 58 && ec_type == "youda");
+}
+
 typedef struct
 {
   int (*init)(EcActuatorParams params);

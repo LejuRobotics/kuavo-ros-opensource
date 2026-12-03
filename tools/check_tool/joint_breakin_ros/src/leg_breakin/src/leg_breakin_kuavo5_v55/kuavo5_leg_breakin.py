@@ -275,6 +275,9 @@ def main():
     if g_EcMasterConfig.robot_version == 57 and g_EcMasterConfig.driver_type != "leju":
         print(f"[Leju57] Only Leju drivers are supported, actual={g_EcMasterConfig.driver_type!r}")
         return 1
+    if g_EcMasterConfig.robot_version == 58 and g_EcMasterConfig.driver_type != "youda":
+        print(f"[Youda58] Only Youda drivers are supported, actual={g_EcMasterConfig.driver_type!r}")
+        return 1
 
     # 获取当前脚本所在目录
     script_dir = Path(__file__).parent.absolute()

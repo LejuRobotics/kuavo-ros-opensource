@@ -182,17 +182,17 @@ class BreakinMainController:
         except (ValueError, TypeError):
             return False
 
-    def _is_robot_version_57(self):
+    def _is_robot_version_57_or_58(self):
         robot_version = self._get_robot_version()
         if not robot_version:
             return False
 
         rv_raw = str(robot_version).strip()
         rv = rv_raw.lower()
-        if "v57" in rv or "kuavo5_v57" in rv:
+        if "v57" in rv or "v58" in rv or "kuavo5_v57" in rv or "kuavo5_v58" in rv:
             return True
         try:
-            return int(rv_raw) == 57
+            return int(rv_raw) in (57, 58)
         except (ValueError, TypeError):
             return False
     
@@ -252,7 +252,7 @@ class BreakinMainController:
 
         if self._is_robot_version_53():
             return "leg_breakin_kuavo5_v53"
-        if self._is_robot_version_57():
+        if self._is_robot_version_57_or_58():
             return "leg_breakin_kuavo5_v55"
         if self._is_robot_version_55():
             return "leg_breakin_kuavo5_v55"
