@@ -1,4 +1,5 @@
 #include <pinocchio/fwd.hpp> // forward declarations must be included first.
+#include <kuavo_msgs/whole_body_ik_record.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include "std_srvs/SetBool.h"
@@ -10,9 +11,11 @@
 #include <filesystem>
 #include <boost/filesystem.hpp>
 #include <sstream>
+#include <limits>
 
 #include "humanoid_controllers/humanoidController.h"
 #include "humanoid_controllers/rl/armController.h"
+#include "humanoid_controllers/rl/AmpAssembleController.h"
 #if defined(USE_DDS) || defined(USE_LEJU_DDS)
 #include "humanoid_controllers/CommonDDS.h"
 #endif
@@ -36,7 +39,12 @@
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <std_srvs/Trigger.h>
 #include <algorithm> 
+#include <chrono>
 #include <angles/angles.h>
+#ifdef HUMANOID_CONTROLLERS_HAS_EKF
+#include <robot_localization/ToggleFilterProcessing.h>
+#endif
+#include <time.h>
 #include <humanoid_estimation/FromTopiceEstimate.h>
 #include <humanoid_estimation/LinearKalmanFilter.h>
 #ifdef KUAVO_CONTROL_LIB_FOUND
@@ -107,6 +115,59 @@ namespace humanoid_controller
         out[i] = (i < field.size()) ? static_cast<double>(field[i]) : 0.0;
       }
       return out;
+    }
+
+    bool jointCommandBodyFinite(const kuavo_msgs::jointCmd& cmd, size_t body_count)
+    {
+      if (body_count == 0 || cmd.joint_q.size() < body_count || cmd.joint_v.size() < body_count || cmd.tau.size() < body_count)
+        return false;
+      for (size_t i = 0; i < body_count; ++i)
+      {
+        if (!std::isfinite(cmd.joint_q[i]) || !std::isfinite(cmd.joint_v[i]) || !std::isfinite(cmd.tau[i]))
+          return false;
+      }
+      return true;
+    }
+
+    bool jointCommandFinite(const kuavo_msgs::jointCmd& cmd)
+    {
+      const size_t count = cmd.joint_q.size();
+      if (count == 0 || cmd.joint_v.size() < count || cmd.tau.size() < count)
+        return false;
+      for (size_t i = 0; i < count; ++i)
+      {
+        if (!std::isfinite(cmd.joint_q[i]) || !std::isfinite(cmd.joint_v[i]) || !std::isfinite(cmd.tau[i]))
+          return false;
+      }
+      return true;
+    }
+
+    void copyBodyCommandToOutput(const kuavo_msgs::jointCmd& cmd, int joint_num_real, int waist_num, int joint_num, int arm_num,
+                                 vector_t& output_pos, vector_t& output_vel, vector_t& output_tau)
+    {
+      const int leg_waist = joint_num_real + waist_num;
+      for (int i = 0; i < leg_waist; ++i)
+      {
+        if (i < output_pos.size())
+          output_pos(i) = cmd.joint_q[static_cast<size_t>(i)];
+        if (i < output_vel.size())
+          output_vel(i) = cmd.joint_v[static_cast<size_t>(i)];
+        if (i < output_tau.size())
+          output_tau(i) = cmd.tau[static_cast<size_t>(i)];
+      }
+      for (int i = 0; i < arm_num; ++i)
+      {
+        const int out_index = waist_num + joint_num + i;
+        const size_t cmd_index = static_cast<size_t>(leg_waist + i);
+        if (cmd_index >= cmd.joint_q.size())
+          break;
+        if (out_index >= 0 && out_index < output_pos.size())
+          output_pos(out_index) = cmd.joint_q[cmd_index];
+        if (out_index >= 0 && out_index < output_vel.size())
+          output_vel(out_index) = cmd.joint_v[cmd_index];
+        if (out_index >= 0 && out_index < output_tau.size())
+          output_tau(out_index) = cmd.tau[cmd_index];
+      }
     }
 
     template <typename T>
@@ -894,7 +955,7 @@ namespace humanoid_controller
     // Only subscribe to sensor data via ROS when DDS is not enabled
     sensorsDataSub_ = controllerNh_.subscribe<kuavo_msgs::sensorsData>("/sensors_data_raw", 10, &humanoidController::sensorsDataCallback, this);
 #endif
-    robotLocalizationSub_ = controllerNh_.subscribe<nav_msgs::Odometry>("/odometry/filtered", 10, &humanoidController::robotlocalizationCallback, this);
+    robotLocalizationSub_ = controllerNh_.subscribe<nav_msgs::Odometry>("/odometry/filtered", 1, &humanoidController::robotlocalizationCallback, this);
     mpcStartSub_ = controllerNh_.subscribe<std_msgs::Bool>("/start_mpc", 10, &humanoidController::startMpccallback, this);
     arm_joint_trajectory_.initialize(armNumReal_);
     mm_arm_joint_trajectory_.initialize(armNumReal_);
@@ -918,10 +979,15 @@ namespace humanoid_controller
           }
           if (is_rl_controller_ == false)
           {
-            for (int i = 0; i < count; ++i) {
-              arm_joint_trajectory_.pos[i] = pos[i];
-              arm_joint_trajectory_.vel[i] = (vel != nullptr) ? vel[i] : 0.0;
-              arm_joint_trajectory_.tau[i] = (tau != nullptr) ? tau[i] : 0.0;
+            std::lock_guard<std::mutex> lock(arm_joint_trajectory_mutex_);
+            // 退出 VR 后保持站立姿态，避免节点退出前队列里的遥操帧把缓存写回去。
+            if (!arm_traj_hold_stand_)
+            {
+              for (int i = 0; i < count; ++i) {
+                arm_joint_trajectory_.pos[i] = pos[i];
+                arm_joint_trajectory_.vel[i] = (vel != nullptr) ? vel[i] : 0.0;
+                arm_joint_trajectory_.tau[i] = (tau != nullptr) ? tau[i] : 0.0;
+              }
             }
           }
           // 轨迹数据不代表新的 mode2 意图。自动切换由显式手臂模式请求触发，
@@ -1053,10 +1119,12 @@ namespace humanoid_controller
       );
       armJointSynchronizationSrv_ = controllerNh_.advertiseService("/arm_joint_synchronization", &humanoidController::armJointSynchronizationCallback, this); 
       enableArmCtrlSrv_ = controllerNh_.advertiseService("/enable_wbc_arm_trajectory_control", &humanoidController::enableArmTrajectoryControlCallback, this);
+      resetArmTrajToStandSrv_ = controllerNh_.advertiseService("/humanoid_controller/reset_arm_traj_to_stand", &humanoidController::resetArmTrajToStandCallback, this);
       enableArmTrajInterpSrv_ = controllerNh_.advertiseService("/enable_arm_traj_interpolator", &humanoidController::enableArmTrajInterpCallback, this);
       enableMmArmCtrlSrv_ = controllerNh_.advertiseService("/enable_mm_wbc_arm_trajectory_control", &humanoidController::enableMmArmTrajectoryControlCallback, this);
       getMmArmCtrlSrv_ = controllerNh_.advertiseService("/get_mm_wbc_arm_trajectory_control", &humanoidController::getMmArmCtrlCallback, this);
       jointCmdPub_ = controllerNh_.advertise<kuavo_msgs::jointCmd>("/joint_cmd", 10);
+      startArmCmdStream();
       // 延迟测量: 发布SHM收到的原始手臂轨迹 + 滤波后手臂轨迹
       armTrajReceivedPub_ = controllerNh_.advertise<sensor_msgs::JointState>("/vr_incremental/kuavo_arm_traj_shm", 10);
       armTrajFilteredPub_ = controllerNh_.advertise<sensor_msgs::JointState>("/vr_incremental/kuavo_arm_traj_filtered", 10);
@@ -1079,6 +1147,7 @@ namespace humanoid_controller
         &humanoidController::transportModeCommandCallback, this);
       // 初始化 RL 控制器管理系统
       controller_manager_ = std::make_unique<RLControllerManager>();
+      controller_manager_->setMpcStandArmPos(defalutArmPosMPC_);
       controller_manager_->registerWalkingCommandBlockCallback([this]() -> bool {
         return shouldBlockWalkingCommandForExternalArmTarget();
       });
@@ -1116,7 +1185,7 @@ namespace humanoid_controller
         }
         else
         {
-          // 如果状态估计器未初始化，返回true（允许切换）
+          // 保留其它控制器的既有切换行为；AMP 的严格静止检查使用独立快照。
           return true;
         }
       });
@@ -1212,10 +1281,20 @@ namespace humanoid_controller
       
       // 只有在 RL 可用时才初始化控制器（需要配置文件）
       {
-        // 从 rlParamFile 路径推断版本配置目录
-        boost::filesystem::path rl_param_path(rlParamFile);
-        boost::filesystem::path version_config_dir = rl_param_path.parent_path().parent_path();
-        std::string controller_list_config = version_config_dir.string() + "/rl_controllers.yaml";
+        // 显式注册表优先；旧启动文件未提供时，兼容原 /rl_param 目录推导。
+        std::string controller_list_config;
+        controllerNh_.getParam("/rl_controllers_config", controller_list_config);
+        boost::filesystem::path version_config_dir;
+        if (!controller_list_config.empty())
+        {
+          version_config_dir = boost::filesystem::path(controller_list_config).parent_path();
+        }
+        else
+        {
+          const boost::filesystem::path rl_param_path(rlParamFile);
+          version_config_dir = rl_param_path.parent_path().parent_path();
+          controller_list_config = version_config_dir.string() + "/rl_controllers.yaml";
+        }
         
         // 尝试从配置文件加载控制器列表
         if (boost::filesystem::exists(controller_list_config))
@@ -1453,6 +1532,22 @@ namespace humanoid_controller
                 constexpr int kExternalArmControlMode = 2;
                 if (arm_controller_mode == kExternalArmControlMode)
                 {
+                  if (!current_controller->supportsExternalControlRequests())
+                  {
+                    pending_external_arm_controller_mode_ = false;
+                    ROS_WARN_THROTTLE(2.0, "[controller] Current family has no enabled manipulation member; mode 2 rejected");
+                    return;
+                  }
+                  // Queue the explicit AMP request before waiting on its execution
+                  // gate. Otherwise SOFT remains latched and the gate never opens.
+                  if (auto* family = dynamic_cast<humanoid_controller::AmpAssembleController*>(current_controller))
+                  {
+                    if (!family->requestArmControlMode(kExternalArmControlMode))
+                    {
+                      pending_external_arm_controller_mode_ = false;
+                      return;
+                    }
+                  }
                   controller_manager_->notifyExternalArmControlActivity();
                   if (!controller_manager_->isExternalControlCommandExecutionAllowed() ||
                       controller_manager_->shouldBufferExternalControlCommand())
@@ -1521,7 +1616,10 @@ namespace humanoid_controller
       sitDownWbc_->setWaistNums(waistNum_);
       sitDownWbc_->loadTasksSetting(taskFile, verbose, is_real_);
 
-      sitControlManager_->setupRos(controllerNh_);
+      if (humanoid_controller::SitControlManager::robotSupportsSeatControl(
+              drake_interface_->getRobotVersion())) {
+        sitControlManager_->setupRos(controllerNh_);
+      }
       // 坐起身控制器：段0 执行；ROS 入口（seat_return / real_initial_start / done）留主类
       sitUp_ = std::make_unique<humanoid_controller::SitUpController>(controllerNh_, *sitControlManager_);
       sitUp_->setMrt(mrtRosInterface_.get());
@@ -1616,6 +1714,7 @@ namespace humanoid_controller
 
     auto jointStateCallback = [this](const sensor_msgs::JointState::ConstPtr& msg)
     {
+      if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
       if( is_rl_controller_ == true)
       {
         // std::cout << "jointStateCallback" << std::endl;
@@ -1967,9 +2066,7 @@ namespace humanoid_controller
   }
   void humanoidController::robotlocalizationCallback(const nav_msgs::Odometry::ConstPtr &msg)
   {
-    nav_msgs::Odometry robot_localization_ = *msg;
-    std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
-    robotlocalizationDataQueue.push(robot_localization_);
+    localization_buffer_.push(msg);
   }
 
 #ifdef USE_DDS
@@ -2252,11 +2349,70 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     if (!is_initialized_)
       is_initialized_ = true;
   }
+  void humanoidController::syncEkfFilterProcessing()
+  {
+#ifndef HUMANOID_CONTROLLERS_HAS_EKF
+    return;
+#else
+    if (ekf_filter_processing_on_.load(std::memory_order_acquire) == ekf_filter_processing_desired_)
+    {
+      return;
+    }
+    if (ekf_toggle_inflight_.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    const ros::Time now = ros::Time::now();
+    if (!ekf_toggle_last_attempt_.isZero() && (now - ekf_toggle_last_attempt_).toSec() < 0.5)
+    {
+      return;
+    }
+    bool expected = false;
+    if (!ekf_toggle_inflight_.compare_exchange_strong(expected, true))
+    {
+      return;
+    }
+    ekf_toggle_last_attempt_ = now;
+    const bool enable = ekf_filter_processing_desired_;
+    ros::NodeHandle nh = controllerNh_;
+    std::thread([this, nh, enable]() mutable {
+      ros::ServiceClient client =
+          nh.serviceClient<robot_localization::ToggleFilterProcessing>("/ekf_se/toggle");
+      robot_localization::ToggleFilterProcessing srv;
+      srv.request.on = enable;
+      if (client.call(srv))
+      {
+        ekf_filter_processing_on_.store(enable, std::memory_order_release);
+        ROS_INFO("[HumanoidController] EKF filter processing %s", enable ? "resumed" : "paused");
+      }
+      else
+      {
+        ROS_WARN_THROTTLE(5.0, "[HumanoidController] call /ekf_se/toggle failed (enable=%s)",
+                          enable ? "true" : "false");
+      }
+      ekf_toggle_inflight_.store(false, std::memory_order_release);
+    }).detach();
+#endif
+  }
+
   void humanoidController::updatakinematics(const SensorData &sensor_data, bool is_initialized_)
   {
    
     SensorData sensor_data_new = sensor_data;
     ros::Time current_sensor_data_time = ros::Time::now();
+
+    // Keep diagnostics observable in RL too, where localization is not consumed.
+    if (current_sensor_data_time < last_localization_diagnostics_ ||
+        (current_sensor_data_time - last_localization_diagnostics_).toSec() >= 0.1)
+    {
+      const auto stats = localization_buffer_.statistics();
+      const std::string prefix = "/humanoid_controller/localization_buffer/";
+      ros_logger_->publishValue(prefix + "pending", stats.pending);
+      ros_logger_->publishValue(prefix + "received", stats.received);
+      ros_logger_->publishValue(prefix + "replaced", stats.replaced);
+      ros_logger_->publishValue(prefix + "rejected", stats.rejected);
+      last_localization_diagnostics_ = current_sensor_data_time;
+    }
 
     // 使用现有的last_is_rl_controller_变量来判断上一次是否是MPC模式
     bool last_was_mpc = !last_is_rl_controller_;
@@ -2306,21 +2462,58 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     seq_++;
     imuPub_.publish(imu_msg);
     kinematicPub_.publish(kinematics_odom);
-    { // robotlocalization_data_mutex_
-      std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
-      // 重置后优先对齐 IMU，并丢掉回调线程可能刚塞回来的 localization，避免标志被推迟消费
+    {
+      const auto localization = localization_buffer_.take();
+      // 重置后先用 IMU yaw。定位 yaw 与 IMU 差得大时丢掉该样本并继续等待，
+      // 避免 AMP 期间空转积出的 yaw 在切回 MPC 的第一拍被腿部 IK 锁死。
       if (align_fused_yaw_to_imu_)
       {
-        while (!robotlocalizationDataQueue.empty())
+        constexpr double kLocalizationYawAgreeMax = 0.1;  // rad
+        Eigen::Quaterniond sensor_quat(sensor_data_new.quat_.coeffs().w(),
+                                       sensor_data_new.quat_.coeffs().x(),
+                                       sensor_data_new.quat_.coeffs().y(),
+                                       sensor_data_new.quat_.coeffs().z());
+        const Eigen::Vector3d sensor_euler = quatToZyx(sensor_quat);
+        bool accepted = false;
+        if (localization)
         {
-          robotlocalizationDataQueue.pop();
+          const Eigen::Quaterniond localization_quat(localization->pose.pose.orientation.w,
+                                                     localization->pose.pose.orientation.x,
+                                                     localization->pose.pose.orientation.y,
+                                                     localization->pose.pose.orientation.z);
+          const Eigen::Vector3d localization_euler = quatToZyx(localization_quat);
+          const double yaw_diff = std::abs(angles::shortest_angular_distance(
+              localization_euler(0), sensor_euler(0)));
+          if (yaw_diff > kLocalizationYawAgreeMax)
+          {
+            ROS_WARN_THROTTLE(1.0,
+                              "[ResetKinematics] drop localization yaw %.3f rad, IMU yaw %.3f rad, diff %.3f rad",
+                              localization_euler(0), sensor_euler(0), yaw_diff);
+          }
+          else
+          {
+            Eigen::Vector3d fused_euler;
+            fused_euler << localization_euler(0), sensor_euler(1), sensor_euler(2);
+            robot_quat_state_update_ = Eigen::AngleAxisd(fused_euler[0], Eigen::Vector3d::UnitZ()) *
+                                       Eigen::AngleAxisd(fused_euler[1], Eigen::Vector3d::UnitY()) *
+                                       Eigen::AngleAxisd(fused_euler[2], Eigen::Vector3d::UnitX());
+            accepted = true;
+            ROS_INFO("[ResetKinematics] localization yaw aligned with IMU (diff %.4f rad), resume fusion",
+                     yaw_diff);
+          }
         }
-        robot_quat_state_update_ = sensor_data_new.quat_;
-        align_fused_yaw_to_imu_ = false;
+        if (!accepted)
+        {
+          robot_quat_state_update_ = sensor_data_new.quat_;
+        }
+        else
+        {
+          align_fused_yaw_to_imu_ = false;
+        }
       }
-      else if(!robotlocalizationDataQueue.empty())
+      else if (localization)
       {
-        nav_msgs::Odometry robot_localization_ = robotlocalizationDataQueue.front();
+        const nav_msgs::Odometry& robot_localization_ = *localization;
         Eigen::Quaterniond robot_quat(robot_localization_.pose.pose.orientation.w, 
                                       robot_localization_.pose.pose.orientation.x, 
                                       robot_localization_.pose.pose.orientation.y, 
@@ -2336,7 +2529,6 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
         robot_quat_state_update_ = Eigen::AngleAxisd(updata_eulerAngles[0], Eigen::Vector3d::UnitZ())*
                                    Eigen::AngleAxisd(updata_eulerAngles[1], Eigen::Vector3d::UnitY())*
                                    Eigen::AngleAxisd(updata_eulerAngles[2], Eigen::Vector3d::UnitX());
-        robotlocalizationDataQueue.pop();
       }
       else
       {
@@ -2361,7 +2553,7 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
           robot_quat_state_update_ = sensor_data_new.quat_;
         }
       }
-    }  // robotlocalization_data_mutex_
+    }
     sensor_data_new.quat_.w() = robot_quat_state_update_.w();
     sensor_data_new.quat_.x() = robot_quat_state_update_.x();
     sensor_data_new.quat_.y() = robot_quat_state_update_.y();
@@ -2378,26 +2570,23 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
 
   void humanoidController::resetKinematicsEstimation()
   {
+    const auto reset_start = std::chrono::steady_clock::now();
     // 获取当前传感器数据
     SensorData sensors_data = sensors_data_buffer_ptr_->getLastData();
     
-    // 清空robotlocalization队列中的旧数据
-    {
-      std::lock_guard<std::mutex> lock(robotlocalization_data_mutex_);
-      size_t queue_size_before = robotlocalizationDataQueue.size();
-      while(!robotlocalizationDataQueue.empty())
-      {
-        robotlocalizationDataQueue.pop();
-      }
-      // 下一帧丢弃 localization 并对齐当前 IMU yaw
-      align_fused_yaw_to_imu_ = true;
-    }
+    // Discard at most one sample and reject pre-reset samples still in flight.
+    const auto localization_clear_start = std::chrono::steady_clock::now();
+    const size_t localization_discarded = localization_buffer_.reset();
+    const auto localization_cleared = std::chrono::steady_clock::now();
+    // 之后持续用 IMU yaw，直到定位 yaw 与 IMU 接近再恢复融合
+    align_fused_yaw_to_imu_ = true;
     
     // 重置状态估计器
     stateEstimate_->reset();
     
-    // 重置时间戳，确保第一次更新的period很小
-    last_sensor_data_time_ = sensors_data.timeStamp_ - ros::Duration(0.002);
+    // updatakinematics() computes its period with ROS time. Hardware sensor time
+    // can have a different epoch and must not become the period's starting point.
+    last_sensor_data_time_ = ros::Time::now() - ros::Duration(0.002);
     
     // 更新关节状态
     stateEstimate_->updateJointStates(joint_pos_, joint_vel_);
@@ -2474,7 +2663,13 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     // 更新stanceState_mrt_为重置后的状态，确保后续使用正确的yaw值
     stanceState_mrt_ = initial_centroidal_state;
     ROS_INFO("[ResetKinematics] stanceState_mrt_.yaw=%.6f", stanceState_mrt_(9));
-    
+    const double clear_ms = std::chrono::duration<double, std::milli>(localization_cleared - localization_clear_start).count();
+    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reset_start).count();
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/localization_discarded", localization_discarded);
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/localization_clear_ms", clear_ms);
+    ros_logger_->publishValue("/humanoid_controller/reset_kinematics/total_ms", total_ms);
+    ROS_INFO("[ResetKinematics] discarded %zu localization sample(s), clear %.3f ms, total %.3f ms",
+             localization_discarded, clear_ms, total_ms);
   }
   
   bool humanoidController::tryApplyPendingExternalArmControllerMode()
@@ -2498,6 +2693,12 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
       return false;
     }
 
+    auto* current_controller = controller_manager_->getCurrentController();
+    if (current_controller && !current_controller->supportsExternalControlRequests())
+    {
+      pending_external_arm_controller_mode_ = false;
+      return false;
+    }
     controller_manager_->notifyExternalArmControlActivity();
     if (!controller_manager_->isExternalControlCommandExecutionAllowed() ||
         controller_manager_->shouldBufferExternalControlCommand())
@@ -2507,7 +2708,6 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
       return false;
     }
 
-    auto* current_controller = controller_manager_->getCurrentController();
     if (current_controller == nullptr)
     {
       return false;
@@ -2527,6 +2727,18 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
 
   bool humanoidController::shouldBlockWalkingCommandForExternalArmTarget() const
   {
+    if (controller_manager_)
+    {
+      auto* current = controller_manager_->getCurrentController();
+      if (current && !current->supportsExternalControlRequests())
+      {
+        // Ignore targets that this family cannot execute, but preserve protection
+        // for a real arm action, external mode, or unfinished return/handover.
+        const auto* arm = current->getArmController();
+        return current->hasActiveArmActionSession() ||
+               (arm && (arm->getMode() != 1 || arm->isHomingToDefault() || arm->isImpedanceHandoverActive()));
+      }
+    }
     if (controller_manager_ && controller_manager_->currentControllerAllowsWalkingDuringArmAction())
     {
       return false;
@@ -2603,8 +2815,41 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
     return true;
   }
 
+  bool humanoidController::resetArmTrajToStandCallback(std_srvs::Trigger::Request &req, std_srvs::Trigger::Response &res)
+  {
+      (void)req;
+      std::lock_guard<std::mutex> lock(arm_joint_trajectory_mutex_);
+      if (defalutArmPosMPC_.size() != static_cast<int>(armNumReal_) ||
+          arm_joint_trajectory_.pos.size() != defalutArmPosMPC_.size())
+      {
+        res.success = false;
+        res.message = "stand pose size does not match arm_joint_trajectory_";
+        ROS_WARN("[ArmControl] reset_arm_traj_to_stand failed: stand=%ld traj=%ld arm=%zu",
+                 static_cast<long>(defalutArmPosMPC_.size()),
+                 static_cast<long>(arm_joint_trajectory_.pos.size()),
+                 armNumReal_);
+        return true;
+      }
+
+      arm_traj_hold_stand_ = true;
+      arm_joint_trajectory_.pos = defalutArmPosMPC_;
+      arm_joint_trajectory_.vel.setZero();
+      arm_joint_trajectory_.tau.setZero();
+      res.success = true;
+      res.message = "arm_joint_trajectory_.pos replaced with stand pose";
+      ROS_INFO("[ArmControl] Replaced arm_joint_trajectory_.pos with stand pose");
+      return true;
+  }
+
   bool humanoidController::enableArmTrajectoryControlCallback(kuavo_msgs::changeArmCtrlMode::Request &req, kuavo_msgs::changeArmCtrlMode::Response &res)
   {
+      // 再次打开轨迹控制时恢复接收。退出 VR 到下一次打开之间，缓存保持站立姿态。
+      if (req.control_mode != 0)
+      {
+        std::lock_guard<std::mutex> lock(arm_joint_trajectory_mutex_);
+        arm_traj_hold_stand_ = false;
+      }
+
       constexpr int kExternalArmControlMode = 2;
       if (controller_manager_ &&
           req.control_mode == kExternalArmControlMode)
@@ -2636,6 +2881,7 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
       // 在 WBC 插补路径下降沿完成（MPC desired 往往比这个服务更早离开 EXTERN）。
       if (!want_ultra_fast && last_ultra_fast_mode_)
       {
+        disarmArmCmdStream();
         seedArmCommandFiltersFromCurrentCmd();
       }
 
@@ -2645,6 +2891,11 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
       ultra_fast_mode_ = req.control_mode;
       if(want_ultra_fast)
       {
+        {
+          std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+          arm_cmd_stream_halted_ = false;
+          joint_cmd_hold_last_ = false;
+        }
         last_ultra_fast_mode_ = true;
         last_wbc_arm_cmd_q_.resize(0);
         last_wbc_arm_cmd_v_.resize(0);
@@ -2724,6 +2975,11 @@ void humanoidController::sensorsDataCallback(const kuavo_msgs::sensorsData::Cons
   }
   void humanoidController::starting(const ros::Time &time)
   {
+    {
+      std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+      arm_cmd_stream_halted_ = false;
+      joint_cmd_hold_last_ = false;
+    }
     // Initial state
     // set the initial state = {0, 0, 0, 0, 0, 0, 0, 0, 0.976, 0, 0, 0, 0, 0, 0.35, -0.90, -0.55, 0, 0, 0, 0.35, -0.90, -0.55, 0}
     // currentObservation_.state = vector_t::Zero(HumanoidInterface_->getCentroidalModelInfo().stateDim);
@@ -3518,8 +3774,14 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       {
         current_arm_q = arm_joint_trajectory_.pos;
       }
-      armTrajectoryInterpolator_.reset(current_arm_q, ros::Time::now());
-      arm_traj_interp_prev_q_ = current_arm_q;
+      {
+        std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+        armTrajectoryInterpolator_.reset(current_arm_q, ros::Time::now());
+        arm_traj_interp_prev_q_ = current_arm_q;
+        arm_cmd_stream_output_valid_ = false;
+        arm_cmd_stream_active_ = false;
+        arm_cmd_stream_base_valid_ = false;
+      }
     }
     else
     {
@@ -3533,6 +3795,10 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
 
   void humanoidController::resetArmTrajInterpolator()
   {
+    std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+    arm_cmd_stream_active_ = false;
+    arm_cmd_stream_base_valid_ = false;
+    arm_cmd_stream_output_valid_ = false;
     if (arm_traj_interp_prev_q_.size() > 0)
     {
       armTrajectoryInterpolator_.reset(arm_traj_interp_prev_q_, ros::Time::now());
@@ -3652,6 +3918,155 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     return true;
   }
 
+  void humanoidController::startArmCmdStream()
+  {
+    if (arm_cmd_stream_thread_.joinable())
+    {
+      return;
+    }
+    arm_cmd_stream_running_.store(true);
+    arm_cmd_stream_thread_ = std::thread(&humanoidController::armCmdStreamLoop, this);
+  }
+
+  void humanoidController::stopArmCmdStream()
+  {
+    arm_cmd_stream_running_.store(false);
+    if (arm_cmd_stream_thread_.joinable())
+    {
+      arm_cmd_stream_thread_.join();
+    }
+  }
+
+  void humanoidController::armCmdStreamSetActive(bool active)
+  {
+    std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+    arm_cmd_stream_active_ = active;
+    if (!active)
+    {
+      arm_cmd_stream_base_valid_ = false;
+    }
+  }
+
+  void humanoidController::revokeArmCmdStreamLocked()
+  {
+    arm_cmd_stream_active_ = false;
+    arm_cmd_stream_base_valid_ = false;
+    const int n = static_cast<int>(armNumReal_);
+    if (n > 0 && arm_cmd_stream_output_valid_ &&
+        arm_cmd_stream_q_.size() == n && arm_cmd_stream_v_.size() == n)
+    {
+      last_wbc_arm_cmd_q_ = arm_cmd_stream_q_;
+      last_wbc_arm_cmd_v_ = arm_cmd_stream_v_;
+    }
+  }
+
+  void humanoidController::disarmArmCmdStream()
+  {
+    std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+    revokeArmCmdStreamLocked();
+  }
+
+  void humanoidController::haltArmCmdStream()
+  {
+    std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+    revokeArmCmdStreamLocked();
+    arm_cmd_stream_halted_ = true;
+    joint_cmd_hold_last_ = false;
+    ++arm_cmd_stream_epoch_;
+  }
+
+  bool humanoidController::loadArmCmdStreamForWbc(const ros::Time& time, vector_t& qOut, vector_t& vOut)
+  {
+    std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+    if (arm_cmd_stream_output_valid_ && arm_cmd_stream_q_.size() == armNumReal_ &&
+        arm_cmd_stream_v_.size() == armNumReal_)
+    {
+      qOut = arm_cmd_stream_q_;
+      vOut = arm_cmd_stream_v_;
+      return true;
+    }
+    if (!applyArmTrajInterpolator(time, dt_, qOut, vOut))
+    {
+      return false;
+    }
+    arm_cmd_stream_q_ = qOut;
+    arm_cmd_stream_v_ = vOut;
+    arm_cmd_stream_output_valid_ = true;
+    return true;
+  }
+
+  void humanoidController::armCmdStreamLoop()
+  {
+    const double period = (dt_ > 1e-4 && dt_ < 0.05) ? dt_ : 0.002;
+    const long period_nsec = static_cast<long>(period * 1e9);
+    struct timespec next {};
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    while (arm_cmd_stream_running_.load())
+    {
+      next.tv_nsec += period_nsec;
+      while (next.tv_nsec >= 1000000000L)
+      {
+        next.tv_sec += 1;
+        next.tv_nsec -= 1000000000L;
+      }
+      struct timespec now {};
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      const double lag = static_cast<double>(now.tv_sec - next.tv_sec) +
+                          static_cast<double>(now.tv_nsec - next.tv_nsec) * 1e-9;
+      if (lag > 2.0 * period)
+      {
+        next = now;
+      }
+      else if (lag < 0.0)
+      {
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+      }
+
+      std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+      if (!arm_cmd_stream_running_.load() || arm_cmd_stream_halted_ ||
+          !arm_cmd_stream_active_ || !arm_cmd_stream_base_valid_)
+      {
+        continue;
+      }
+      if (joint_cmd_hold_last_)
+      {
+        // 失败期间直接重发最后一条有效全身指令，插补器停在原地。
+        if (!jointCommandFinite(joint_cmd_hold_cmd_))
+          continue;
+        kuavo_msgs::jointCmd held = joint_cmd_hold_cmd_;
+        held.header.stamp = ros::Time::now();
+        publishControlCommands(held);
+        last_published_joint_cmd_ = held;
+        continue;
+      }
+      vector_t q;
+      vector_t v;
+      if (!applyArmTrajInterpolator(ros::Time::now(), period, q, v))
+      {
+        continue;
+      }
+      const int arm_begin = jointNumReal_ + static_cast<int>(waistNum_);
+      if (armNumReal_ <= 0 || q.size() != armNumReal_ || v.size() != armNumReal_ || arm_begin < 0 ||
+          arm_cmd_stream_base_.joint_q.size() < static_cast<size_t>(arm_begin + armNumReal_) ||
+          arm_cmd_stream_base_.joint_v.size() < static_cast<size_t>(arm_begin + armNumReal_))
+      {
+        continue;
+      }
+      kuavo_msgs::jointCmd cmd = arm_cmd_stream_base_;
+      for (int i = 0; i < armNumReal_; ++i)
+      {
+        cmd.joint_q[arm_begin + i] = q(i);
+        cmd.joint_v[arm_begin + i] = v(i);
+      }
+      cmd.header.stamp = ros::Time::now();
+      arm_cmd_stream_q_ = q;
+      arm_cmd_stream_v_ = v;
+      arm_cmd_stream_output_valid_ = true;
+      publishControlCommands(cmd);
+      last_published_joint_cmd_ = cmd;
+    }
+  }
+
   void humanoidController::update(const ros::Time &time, const ros::Duration &dfd)
   {
     // 正常：仅看 isPreUpdateComplete。座椅段0：SitUp 专属 ownsPreUpdate，与开机蹲起路径隔离。
@@ -3663,6 +4078,14 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       return;
     }
     wbc_ran_this_frame_ = false;  // 本帧复位，endTimer 时置位
+    bool finish_posture_interpolation_after_frame = false;
+    bool hold_last_published_joint_cmd = false;
+    bool publish_joint_cmd = true;
+    uint64_t arm_cmd_frame_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+      arm_cmd_frame_epoch = arm_cmd_stream_epoch_;
+    }
     // 使用共享内存更新传感器数据
     if (use_shm_communication_) {
       updateSensorDataFromShm();
@@ -3674,6 +4097,22 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     ros_logger_->publishValue("/humanoid_controller/is_stance_mode_", static_cast<double>(is_stance_mode_));
     ros_logger_->publishValue("/humanoid_controller/fall_down_state_", fall_down_state_);
 
+    // Publish a finite, physically stopped snapshot before any AMP->MPC commit.
+    // A commanded stance alone never proves the body has stopped.
+    bool amp_mpc_stationary = false;
+    if (stateEstimate_ && contactForce_.size() > 8)
+    {
+      const auto torso = stateEstimate_->getTorsoState();
+      const double min_force = centroidalModelInfo_.robotMass * 9.8 *
+          RL_SWITCH_STATIONARY_FOOT_FORCE_WEIGHT_RATIO_DEFAULT;
+      amp_mpc_stationary = torso.size() >= 12 && torso.allFinite() &&
+          torso.segment<3>(6).norm() <= 0.05 && torso.segment<3>(9).norm() <= 0.05 &&
+          stateEstimate_->isTorsoVelocityStable() &&
+          std::isfinite(contactForce_(2)) && std::isfinite(contactForce_(8)) &&
+          contactForce_(2) >= min_force && contactForce_(8) >= min_force;
+    }
+    controller_manager_->updateAmpMpcSafety(amp_mpc_stationary, current_time_);
+
     // 检查待触发的 MPC 切换（手臂归位后自动补触发）
     controller_manager_->tryPendingMpcSwitch();
     // VMP->AMP：保持VMP运行并用PD+重力补偿将手臂归零，完成后再切换
@@ -3683,7 +4122,9 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     controller_manager_->setMpcStanceState(is_stance_mode_, current_gait_.name);
     controller_manager_->updateSwitchMotionState();
     controller_manager_->processPendingWalkingSwitchRequest();
-    controller_manager_->processAutoControllerSwitch();
+    controller_manager_->processAutoControllerSwitch(is_torso_interpolation_active_ ||
+                                                     is_rl_to_rl_interpolation_active_ || cmd_blend_.active() ||
+                                                     mpc_to_amp_blend_pending_);
 
     // is_rl_controller_buffer_.updateFromBuffer();// 使用buffer中的值更新is_rl_controller_,避免多线程更新
     is_rl_controller_ = !controller_manager_->isBaseControllerActive();  //waao：判断当前是否为rl
@@ -3692,6 +4133,14 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
 
     RLControllerType current_controller_type = controller_manager_->getCurrentControllerType();
     bool is_fall_stand_controller_active = current_controller_type == RLControllerType::FALL_STAND_CONTROLLER;
+    // Both selected and outgoing policies can supply commands during a blend.
+    if ((current_controller_ptr_ && current_controller_ptr_->requiresEmergencyStop()) ||
+        (rl_to_rl_live_source_controller_ptr_ && rl_to_rl_live_source_controller_ptr_->requiresEmergencyStop()))
+    {
+      ROS_ERROR_THROTTLE(1.0, "[HumanoidController] RL policy fault, stopping robot");
+      std_msgs::Bool stop_msg; stop_msg.data = true; stop_pub_.publish(stop_msg);
+      return;
+    }
     if (is_rl_controller_)// 针对倒地起身控制器这种可以主动退出的控制器
     {
       if (current_controller_ptr_->requestToExit())
@@ -3731,6 +4180,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         }
         else if (current_controller_type == RLControllerType::AMP_CONTROLLER)
         {
+          fall_down_state_ = FallStandState::FALL_DOWN;
           // AMP 倒地：有 FallStand 直切（跳过 MPC 中转，避免倒地瞬间撞 isTorsoVelocityStable 阻塞）。
           if (controller_manager_->hasController(RLControllerType::FALL_STAND_CONTROLLER))
           {
@@ -3740,18 +4190,24 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
               current_controller_ptr_ = controller_manager_->getCurrentController();
               current_controller_ptr_->reset();
               mrtRosInterface_->pauseResumeMpcNode(true);
-              fall_down_state_ = FallStandState::FALL_DOWN;
             }
             else
             {
               ROS_ERROR("[HumanoidController] Failed to switch to FallStand after AMP fall detection");
+              std_msgs::Bool stop_msg;
+              stop_msg.data = true;
+              stop_pub_.publish(stop_msg);
+              return;
             }
           }
           else
           {
-            ROS_WARN("[HumanoidController] AMP requests exit (fall), no FallStand available, switching to BASE controller");
-            controller_manager_->switchToBaseController();
-            fall_down_state_ = FallStandState::FALL_DOWN;
+            // 普通 MPC 切换门禁可能拒绝倒地状态，不能依赖 MPC 安全检查兜底。
+            ROS_ERROR("[HumanoidController] AMP detected fall without FallStand, stopping robot");
+            std_msgs::Bool stop_msg;
+            stop_msg.data = true;
+            stop_pub_.publish(stop_msg);
+            return;
           }
         }
         else  // 其余 RL 控制器请求退出 → 切回 MPC，由 MPC safety check 分流
@@ -3795,6 +4251,16 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       current_arm_vel = jointVelWBC_.segment(jointNumReal_+ waistNum_, armNumReal_);
 
       currentDefalutJointPosRL_ = current_controller_ptr_->getDefaultJointPos();  //waao：读取RL的defaultpos
+      if (currentDefalutJointPosRL_.size() != jointNumReal_ + waistNum_ + armNumReal_ ||
+          !currentDefalutJointPosRL_.allFinite())
+      {
+        ROS_ERROR("[Switch/MPC->RL] invalid default joint posture");
+        haltArmCmdStream();
+        std_msgs::Bool stop_msg;
+        stop_msg.data = true;
+        stop_pub_.publish(stop_msg);
+        return;
+      }
       defaultBaseHeightControl_ = current_controller_ptr_->getDefaultBaseHeightControl();
       std::cout << "last_controller_ptr->getName(): " << current_controller_ptr_->getName() << std::endl;
       std::cout << "New currentDefalutJointPosRL_: " << currentDefalutJointPosRL_.transpose() << std::endl;
@@ -3831,10 +4297,11 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       targetPose(3) = 0.0;                                     // roll
       targetPose(4) = 0.0;                      // pitch 维持与原逻辑一致
       targetPose(5) = currentObservation_.state(9);                     // yaw 维持与原逻辑一致
-      // 获取当前手臂位置作为目标（保持当前位置）
+      // 躯干和手臂都从当前实测姿态开始过渡。
       stanceState_mrt_ = currentObservation_.state;
       stanceInput_mrt_ = initialInput2WBC_mrt_;
-      startMPCRLInterpolation(currentObservation_.time, targetPose, target_arm_pos);
+      if (!startMPCRLInterpolation(currentObservation_.time, targetPose, target_arm_pos))
+        return;
       resetting_mpc_state_ = ResettingMpcState::RESET_BASE;
 
     }
@@ -3886,18 +4353,32 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       else
         ROS_WARN("[Switch/RL->MPC] skip: no cached last_rl_joint_cmd");
     }
+    // AMP/RL 不发布 /imu_data 和 /kinematic_data，EKF 会按上次角速度空转。
+    ekf_filter_processing_desired_ = !is_rl_controller_;
+    syncEkfFilterProcessing();
     // last_is_rl_controller_ = is_rl_controller_;
 
     //waao
     const std::string active_rl_controller_name = controller_manager_->getCurrentControllerName();
-    const bool is_rl_to_rl_switch = last_is_rl_controller_ && is_rl_controller_ &&
+    const auto member_blend = is_rl_controller_ && current_controller_ptr_
+        ? current_controller_ptr_->takeSwitchBlendPair() : RLControllerBase::SwitchBlendPair{};
+    bool is_rl_to_rl_switch = member_blend.valid || (last_is_rl_controller_ && is_rl_controller_ &&
                                     !last_rl_controller_name_.empty() &&
                                     !active_rl_controller_name.empty() &&
-                                    last_rl_controller_name_ != active_rl_controller_name;  //waao：rl切换策略标志
-    RLControllerBase* last_rl_controller = controller_manager_->getLastController();
+                                    last_rl_controller_name_ != active_rl_controller_name);
+    RLControllerBase* last_rl_controller = member_blend.valid ? member_blend.source
+                                                           : controller_manager_->getLastController();
+    const std::string blend_source_name = member_blend.valid ? member_blend.source_name : last_rl_controller_name_;
+    const std::string blend_target_name = member_blend.valid ? member_blend.target_name : active_rl_controller_name;
+    if (member_blend.valid)
+    {
+      rl_to_rl_blend_owner_ = current_controller_ptr_;
+      rl_to_rl_skip_velocity_dip_for_pair_ = member_blend.skip_velocity_dip;
+    }
 
     kuavo_msgs::jointCmd jointCmdMsg;
     jointCmdMsg.header.stamp = time;
+    bool publish_arm_from_stream = false;
     
     mrtRosInterface_->setCurrentObservation(currentObservation_);
 
@@ -3936,6 +4417,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         if (!safetyChecker_->check(currentObservation_, vector_t::Zero(currentObservation_.state.size()), vector_t::Zero(currentObservation_.input.size())))
         {
           ROS_ERROR_STREAM("[humanoid Controller] Safety check failed!");
+          haltArmCmdStream();
           fall_down_state_ = FallStandState::FALL_DOWN;
           
           // 检查控制器列表是否存在倒地起身控制器，自动切换过去
@@ -3985,34 +4467,17 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         targetTorsoPose(4) = default_state_(10);
         targetTorsoPose(5) = stanceState_mrt_(9);
         
-        // 修复：切换到RL使用实际手臂位置作为插值目标，而不是默认位置，避免跳变
+        // 手臂目标与当前选定的整机控制器一致。
         vector_t target_arm_pos = defalutArmPosMPC_;
         if (is_rl_controller_)
         {
           target_arm_pos = currentDefalutJointPosRL_.segment(jointNumReal_+ waistNum_, armNumReal_);
         }
 
-        // cmd_blend 仍在跑时先 hold 当前姿态，等 blend 结束后再开躯干插值
-        if (cmd_blend_.active())
-        {
-          torso_interpolation_result_.setZero();
-          torso_interpolation_result_.segment<3>(0) = currentObservation_.state.segment<3>(6);
-          torso_interpolation_result_(3) = currentObservation_.state(9);   // yaw
-          torso_interpolation_result_(4) = currentObservation_.state(10);  // pitch
-          torso_interpolation_result_(5) = 0.0;
-          arm_interpolation_result_ = jointPosWBC_.segment(jointNumReal_ + waistNum_, armNumReal_);
-          leg_interpolation_result_.setZero(waistNum_ + jointNumReal_);
-          leg_interpolation_result_.head(jointNumReal_) = currentObservation_.state.segment(12, jointNumReal_);
-          torso_interpolation_target_pose_ = targetTorsoPose;
-          arm_interpolation_target_pos_ = target_arm_pos;
-          pending_rl_to_mpc_torso_interp_ = true;
-          is_torso_interpolation_active_ = false;
-        }
-        else
-        {
-          pending_rl_to_mpc_torso_interp_ = false;
-          startMPCRLInterpolation(currentObservation_.time, targetTorsoPose, target_arm_pos);
-        }
+        // Pose references start on the same tick as the full-body command
+        // handover. Waiting for cmd_blend_ first made the arms start later.
+        if (!startMPCRLInterpolation(currentObservation_.time, targetTorsoPose, target_arm_pos))
+          return;
       }
       // kuavo_msgs::sensorsData msg = sensors_data_buffer_ptr_->getNextData();
       // // kuavo_msgs::sensorsData msg = sensors_data_buffer_ptr_->getData(ros::Time::now().toSec());
@@ -4042,55 +4507,34 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             plannedMode_ = ModeNumber::SS;
             if (resetting_mpc_state_ == ResettingMpcState::RESET_BASE)
             {// 插值阶段
-              if (pending_rl_to_mpc_torso_interp_)
+              updateMPCRLInterpolation(currentObservation_.time);
+              if (!is_torso_interpolation_active_)
               {
-                if (!cmd_blend_.active())
+                // 搬运插值完成 → READY（保持 RESET_BASE，继续喂搬运姿态给 MPC）
+                if (transport_mode_state_ == TRANSPORT_INTERPOLATING)
                 {
-                  startMPCRLInterpolation(currentObservation_.time, torso_interpolation_target_pose_,
-                                          arm_interpolation_target_pos_);
-                  pending_rl_to_mpc_torso_interp_ = false;
+                  transport_mode_state_ = TRANSPORT_READY;
+                  ROS_INFO("[HumanoidController] Transport mode READY (posture reached, joints unlocked)");
                 }
-              }
-              else
-              {
-                // 更新躯干插值
-                updateMPCRLInterpolation(currentObservation_.time);
-                // 检查插值是否完成
-                if (!is_torso_interpolation_active_)
+                else if (transport_mode_state_ != TRANSPORT_READY)
                 {
-                  // 搬运插值完成 → READY（保持 RESET_BASE，继续喂搬运姿态给 MPC）
-                  if (transport_mode_state_ == TRANSPORT_INTERPOLATING)
+                  // MPC→RL 插值结束即交接。RL→MPC 先用当前测量状态重置 MPC，
+                  // 新策略到达前继续留在 RESET_BASE，避免用切换起点的旧策略进常规 WBC。
+                  const bool handoff_ready = is_rl_controller_ ||
+                                             finishRlToMpcInterpolation(currentObservation_.time);
+                  if (handoff_ready)
                   {
-                    transport_mode_state_ = TRANSPORT_READY;
-                    ROS_INFO("[HumanoidController] Transport mode READY (posture reached, joints unlocked)");
-                  }
-                  else if (transport_mode_state_ != TRANSPORT_READY)
-                  {
-                  bool mpc_ready = mrtRosInterface_->initialPolicyReceived() &&
-                                            mrtRosInterface_->updatePolicy() &&
-                                            mrtRosInterface_->isPolicyUpdated() &&
-                                            mrtRosInterface_->getPolicyReceiveCount() > 1;
-                  if (is_rl_controller_)// 切换到RL
-                  {
-                    resetting_mpc_state_ = ResettingMpcState::NORMAL;
-                    // 插值阶段直接输出 arm_interpolation_result_，滤波器未随之更新
-                    // 在切到 AMP 前同步滤波器，避免本帧剩余 WBC 流程使用旧 MPC 状态回跳
-                    arm_joint_pos_filter_.reset(arm_interpolation_result_);
-                    arm_joint_vel_filter_.reset(Eigen::VectorXd::Zero(armNumReal_));
-                    // 通知 RL 控制器插值完成（VMP 用此回调启动在线采样）
-                    if (current_controller_ptr_) {
-                      current_controller_ptr_->onInterpolationComplete();
-                    }
-                  }else if (mpc_ready)
-                  {
-                    standupTime_ = currentObservation_.time;
-                    resetting_mpc_state_ = ResettingMpcState::NORMAL;
-                    // 重置手臂滤波器，避免下一帧 MPC 策略输出与滤波器状态不匹配导致 joint_cmd 突变
-                    arm_joint_pos_filter_.reset(arm_interpolation_result_);
+                    if (!is_rl_controller_)
+                      standupTime_ = currentObservation_.time;
+                    finish_posture_interpolation_after_frame = true;
+                    // Align the filters with the endpoint while retaining
+                    // RESET_BASE until this complete WBC frame is published.
+                    const vector_t& handoff_arm = mpc_handoff_measured_arm_.size() == armNumReal_
+                                                      ? mpc_handoff_measured_arm_
+                                                      : arm_interpolation_result_;
+                    arm_joint_pos_filter_.reset(handoff_arm);
                     arm_joint_vel_filter_.reset(Eigen::VectorXd::Zero(armNumReal_));
                   }
-                  }
-
                 }
               }
             }
@@ -4125,6 +4569,9 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             {
               optimizedState_mrt.segment<6>(6) = torso_interpolation_result_;
               optimizedState_mrt.segment(12, jointNumReal_+ waistNum_) = leg_interpolation_result_.head(jointNumReal_+ waistNum_);
+              if (synchronize_mpc_rl_posture_)
+                centroidal_model::getJointVelocities(optimizedInput_mrt, info).head(jointNumReal_ + waistNum_) =
+                    joint_interpolation_velocity_.head(jointNumReal_ + waistNum_);
               plannedMode_ = ModeNumber::SS;
 
             }else if (seat_use_frozen)
@@ -4260,6 +4707,11 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
           ultra_fast_mode_ == kuavo_msgs::changeArmCtrlMode::Request::ik_ultra_fast_mode;
       // 只在插补路径下降沿交接：1→2 等待 EXTERN 时 interpolator_path 也是 false，
       // 若在那里 seed/hold 会把上一轮 mode2 的指令灌进 joint_cmd。
+      if (!interpolator_path)
+      {
+        // 停掉独立指令流，并把最后实际下发的 q/v 记下来再交接，避免用 WBC 旧快照把手臂拉回去。
+        disarmArmCmdStream();
+      }
       const bool hold_last_interp_cmd =
           was_interpolator_path_ && !interpolator_path &&
           last_wbc_arm_cmd_q_.size() == armNumReal_;
@@ -4288,14 +4740,15 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         {
           if(ultra_fast_mode_ == kuavo_msgs::changeArmCtrlMode::Request::ik_ultra_fast_mode)
           {
-            // 增量 ultra-fast：q/v 都走插补器（与轮臂 applyArmTrajectoryInterpolation 一致）。
+            // 增量 ultra-fast：q/v 都走插补器。积分在 2ms 指令线程里进行，这里只取最近一次输出。
             vector_t interp_q;
             vector_t interp_v;
             if (enable_arm_traj_interpolator_ &&
-                applyArmTrajInterpolator(time, dfd.toSec(), interp_q, interp_v))
+                loadArmCmdStreamForWbc(time, interp_q, interp_v))
             {
               optimizedState2WBC_mrt_.tail(armNumReal_) = interp_q;
               optimizedInput2WBC_mrt_.tail(armNumReal_) = interp_v;
+              publish_arm_from_stream = true;
             }
             else
             {
@@ -4368,7 +4821,10 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         if (resetting_mpc_state_ != ResettingMpcState::NORMAL)
         {
           optimizedState2WBC_mrt_.tail(armNumReal_) = arm_interpolation_result_;
-          optimizedInput2WBC_mrt_.tail(armNumReal_).setZero();
+          if (synchronize_mpc_rl_posture_)
+            optimizedInput2WBC_mrt_.tail(armNumReal_) = joint_interpolation_velocity_.tail(armNumReal_);
+          else
+            optimizedInput2WBC_mrt_.tail(armNumReal_).setZero();
         }
         else
         {
@@ -4517,16 +4973,19 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         else
         {
           static vector_t x;
+          WbcBase* solved_wbc = wbc_.get();
 
           if (resetting_mpc_state_ != ResettingMpcState::NORMAL || is_torso_interpolation_active_)
           {
             x = standUpWbc_->update(optimizedState2WBC_mrt_, optimizedInput2WBC_mrt_, measuredRbdStateReal_,
                                     ModeNumber::SS, period.toSec(), false);
+            solved_wbc = standUpWbc_.get();
           }
           else if (seat_offset_running)
           {
             x = sitDownWbc_->update(optimizedState2WBC_mrt_, optimizedInput2WBC_mrt_, measuredRbdStateReal_,
                                      ModeNumber::SS, period.toSec(), false);
+            solved_wbc = sitDownWbc_.get();
           }
           else
           {
@@ -4534,35 +4993,58 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                               period.toSec(), is_mpc_updated);
           }
 
-          vector_t torque = x.tail(infoWBC.actuatedDofNum);
-          const vector_t& wbc_planned_joint_acc = x.segment(6, infoWBC.actuatedDofNum);
-          const vector_t& wbc_planned_body_acc = x.head(6);
-          const vector_t& wbc_planned_contact_force =
-              x.segment(6 + infoWBC.actuatedDofNum, wbc_->getContactForceSize());
-          ros_logger_->publishVector("/humanoid_controller/torque", torque);
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_joint_acc", wbc_planned_joint_acc);
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/linear", wbc_planned_body_acc.head<3>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/angular", wbc_planned_body_acc.tail<3>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/left_foot",
-                                      wbc_planned_contact_force.head<12>());
-          ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/right_foot",
-                                      wbc_planned_contact_force.tail<12>());
+          const int actuated_dof = infoWBC.actuatedDofNum;
+          const int contact_force_dim = static_cast<int>(wbc_->getContactForceSize());
+          const bool wbc_shape_ok = actuated_dof > 0 && contact_force_dim > 0 &&
+                                    x.size() == 6 + actuated_dof + contact_force_dim + actuated_dof;
+          const bool qp_failed = solved_wbc == nullptr || !solved_wbc->lastSolveOk();
+          vector_t torque;
+          vector_t wbc_planned_joint_acc;
+          vector_t wbc_planned_body_acc = vector_t::Zero(6);
+          vector_t wbc_planned_contact_force;
+          if (wbc_shape_ok)
+          {
+            torque = x.tail(actuated_dof);
+            wbc_planned_joint_acc = x.segment(6, actuated_dof);
+            wbc_planned_body_acc = x.head(6);
+            wbc_planned_contact_force = x.segment(6 + actuated_dof, contact_force_dim);
+          }
+          if (wbc_shape_ok)
+          {
+            ros_logger_->publishVector("/humanoid_controller/torque", torque);
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_joint_acc", wbc_planned_joint_acc);
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/linear", wbc_planned_body_acc.head<3>());
+            ros_logger_->publishVector("/humanoid_controller/wbc_planned_body_acc/angular", wbc_planned_body_acc.tail<3>());
+            if (contact_force_dim >= 24)
+            {
+              ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/left_foot",
+                                          wbc_planned_contact_force.head<12>());
+              ros_logger_->publishVector("/humanoid_controller/wbc_planned_contact_force/right_foot",
+                                          wbc_planned_contact_force.tail<12>());
+            }
+          }
 
           vector_t posDes = centroidal_model::getJointAngles(optimizedState2WBC_mrt_, infoWBC);
           vector_t velDes = centroidal_model::getJointVelocities(optimizedInput2WBC_mrt_, infoWBC);
 
           scalar_t dt = period.toSec();
-          // P3 座椅偏置：关节参考已由 SitControlManager 写入 optimizedState，勿再对 WBC 关节加速度积分叠加
-          if (!seat_offset_running)
+          const bool acc_unusable = !wbc_shape_ok || !wbc_planned_joint_acc.allFinite() || !torque.allFinite() ||
+                                    wbc_planned_joint_acc.array().abs().maxCoeff() > 2000.0;
+          // QP 失败、解非有限或加速度超限时，等关节指令组完再换成上一拍真正发出的 q/v/tau。
+          // output_* 初始化是 0，RL 也不更新它，不能把它当成上一拍。
+          const bool discard_wbc_solution = qp_failed || acc_unusable;
+          if (discard_wbc_solution)
           {
-            bool is_joint_acc_out_of_range = wbc_planned_joint_acc.array().abs().maxCoeff() > 2000;
-            if (is_joint_acc_out_of_range)
-            {
-              ROS_INFO_STREAM("wbc_planned_joint_acc is out of range!");
+            hold_last_published_joint_cmd = true;
+            ROS_WARN_STREAM_THROTTLE(0.2, "discard WBC solution, hold last published joint command. qp_failed="
+                                              << qp_failed << " shape_ok=" << wbc_shape_ok);
+            if (wbc_shape_ok)
               std::cerr << "wbc_planned_joint_acc: " << wbc_planned_joint_acc.transpose() << std::endl;
-              torque = output_tau_;
-            }
-            else
+          }
+          else
+          {
+            // P3 座椅偏置：关节参考已由 SitControlManager 写入 optimizedState，勿再对 WBC 关节加速度积分叠加
+            if (!seat_offset_running)
             {
               posDes = posDes + 0.5 * wbc_planned_joint_acc * dt * dt;
               velDes = velDes + wbc_planned_joint_acc * dt;
@@ -4577,11 +5059,15 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
                 velDes.tail(armNumReal_) = armVelKeep;
               }
             }
+            output_pos_ = posDes;
+            output_vel_ = velDes;
+            output_tau_ = torque;
           }
 
           if (!safetyChecker_->check(currentObservation_, optimizedState_mrt, optimizedInput_mrt))
           {
             ROS_ERROR_STREAM("[humanoid Controller] Safety check failed!");
+            haltArmCmdStream();
             fall_down_state_ = FallStandState::FALL_DOWN;
 
             if (controller_manager_ && has_fall_stand_controller_)
@@ -4603,9 +5089,6 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             return;
           }
 
-          output_pos_ = posDes;
-          output_vel_ = velDes;
-          output_tau_ = torque;
           if (seat_offset_running)
             ros_logger_->publishValue("/seat/leg_l3_cmd_rad", output_pos_(2));
           wbcTimer_.endTimer();
@@ -4778,6 +5261,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         if (sitControlManager_->checkAnkleStall(ankle_torques)) {
           ROS_ERROR("[humanoidController] SEAT ANKLE STALL DETECTED (%.1f/%.1f/%.1f/%.1f N·m) — emergency stop!",
                     ankle_torques(0), ankle_torques(1), ankle_torques(2), ankle_torques(3));
+          haltArmCmdStream();
           std_msgs::Bool stop_msg;
           stop_msg.data = true;
           stop_pub_.publish(stop_msg);
@@ -4796,10 +5280,22 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     }
     else   //RL控制器
     {
+      kuavo_msgs::jointCmd published_snapshot;
+      {
+        std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+        published_snapshot = last_published_joint_cmd_;
+      }
       if (is_mpc_controller_) // 处理一次从MPC切换的逻辑
       {
         std::cout << "HumanoidController::update: pause MPC" << std::endl;
         mrtRosInterface_->pauseResumeMpcNode(true);
+        // The prepared IK pose and the first live AMP policy need not agree.
+        // Continue the entire last emitted WBC command, including torque;
+        // AMP joint_q alone is not its desired joint posture on v55.
+        mpc_to_amp_blend_pending_ = current_controller_ptr_ && !published_snapshot.control_modes.empty() &&
+            (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
+             current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
+             current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
       }
       is_mpc_controller_ = false;
 
@@ -4811,8 +5307,9 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         if (is_rl_to_rl_switch)
         {
           refreshRLToRLSwitchParams();
-          if (controller_manager_->getLastSwitchMotionState() ==
-              RLControllerManager::SwitchMotionState::WALKING)
+          if (member_blend.valid) rl_to_rl_switch_duration_ = member_blend.duration;
+          if (member_blend.valid || controller_manager_->getLastSwitchMotionState() ==
+                                   RLControllerManager::SwitchMotionState::WALKING)
           {
             tryActivateRLToRLWalkingPhaseSync(last_rl_controller, current_controller_ptr_, currentObservation_.time);
           }
@@ -4825,7 +5322,27 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         {
           updateRLToRLWalkingPhaseSync(currentObservation_.time);
         }
-        buildRLControllerJointCmd(current_controller_ptr_, time, jointCmdMsg);
+        if (!buildRLControllerJointCmd(current_controller_ptr_, time, jointCmdMsg) ||
+            (mpc_to_amp_blend_pending_ && !current_controller_ptr_->isReadyForInterpolation()))
+        {
+          ROS_ERROR_THROTTLE(1.0, "[RL] Target joint command unavailable; keeping the last valid command");
+          stopRLToRLInterpolation();
+          is_rl_to_rl_switch = false;
+          if (mpc_to_amp_blend_pending_ && !published_snapshot.control_modes.empty())
+            jointCmdMsg = published_snapshot;
+          else if (has_last_rl_joint_cmd_)
+            jointCmdMsg = last_rl_joint_cmd_;
+          else
+            return;
+          jointCmdMsg.header.stamp = time;
+        }
+        else if (mpc_to_amp_blend_pending_)
+        {
+          // Start the clock only once the complete target command is ready.
+          cmd_blend_.start(currentObservation_.time, published_snapshot,
+                           static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_), "MPC->AMP");
+          mpc_to_amp_blend_pending_ = false;
+        }
       }
 
       // 规范化jointCmd尺寸，确保与硬件/仿真期望一致（RL 和 搬运 都需要）
@@ -4878,14 +5395,14 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
           if (is_vmp_to_amp_switch)
           {
             ROS_INFO("[RL->RL] Live dual interpolation for VMP->AMP (target warmup): %s -> %s",
-                     last_rl_controller_name_.c_str(), active_rl_controller_name.c_str());
+                     blend_source_name.c_str(), blend_target_name.c_str());
           }
           activateRLToRLLiveSourceController(last_rl_controller,
-                                             last_rl_controller_name_,
-                                             active_rl_controller_name,
+                                             blend_source_name,
+                                             blend_target_name,
                                              currentObservation_.time,
                                              jointCmdMsg,
-                                             is_vmp_to_amp_switch);
+                                             is_vmp_to_amp_switch || !current_controller_ptr_->isReadyForInterpolation());
         }
         else
         {
@@ -4904,11 +5421,11 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
           if (is_vmp_to_amp_switch)
           {
             ROS_INFO("[RL->RL] Single-strategy joint_cmd interpolation for VMP->AMP: %s -> %s",
-                     last_rl_controller_name_.c_str(), active_rl_controller_name.c_str());
+                     blend_source_name.c_str(), blend_target_name.c_str());
           }
           startRLToRLInterpolation(currentObservation_.time,
-                                   last_rl_controller_name_,
-                                   active_rl_controller_name,
+                                   blend_source_name,
+                                   blend_target_name,
                                    last_rl_joint_reference_,
                                    current_controller_ptr_->getCurrentJointReference(),
                                    last_rl_controller->getJointKpVector(),
@@ -4954,7 +5471,9 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
             else
             {
               ROS_WARN("[Switch/RL->RL] stop: source joint_cmd unavailable");
+              const bool family_blend = rl_to_rl_blend_owner_ != nullptr;
               stopRLToRLInterpolation();
+              if (family_blend && has_last_rl_joint_cmd_) jointCmdMsg = last_rl_joint_cmd_;
             }
           }
         }
@@ -4970,9 +5489,10 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       if (is_rl_to_rl_switch)
       {
         ROS_INFO("[Switch/RL->RL] hard %s -> %s",
-                 last_rl_controller_name_.c_str(),
-                 active_rl_controller_name.c_str());
+                 blend_source_name.c_str(),
+                 blend_target_name.c_str());
       }
+      finishRLToRLBlendOwner(true);
       stopRLToRLInterpolation();
 #endif
       if (current_controller_ptr_ != nullptr)
@@ -5003,6 +5523,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       last_rl_joint_reference_.resize(0);
       last_rl_joint_cmd_ = kuavo_msgs::jointCmd();
       last_rl_controller_name_.clear();
+      mpc_to_amp_blend_pending_ = false;
     }
 
     last_is_rl_controller_ = is_rl_controller_;
@@ -5044,6 +5565,8 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
     if (transport_handoff_to_fallstand_.load())
     {
       transport_handoff_to_fallstand_ = false;
+      haltArmCmdStream();
+      publish_arm_from_stream = false;
       bool handoff_ok = false;
       if (has_fall_stand_controller_)
       {
@@ -5074,11 +5597,74 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       cmd_blend_.apply(currentObservation_.time, jointCmdMsg,
                        static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_), ros_logger_);
 
+    // 续接会改写本拍指令，保持必须放在它后面，否则 0.2s 混合会把上一拍再写掉。
+    // 快照和保持标志与 2ms 线程共用同一把锁，避免读到指令流启动时的旧全身力矩。
+    if (hold_last_published_joint_cmd)
+    {
+      const size_t body_count = static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_);
+      kuavo_msgs::jointCmd snapshot;
+      bool have_snapshot = false;
+      {
+        std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+        snapshot = last_published_joint_cmd_;
+        have_snapshot = jointCommandFinite(snapshot) && jointCommandBodyFinite(snapshot, body_count);
+        if (have_snapshot)
+        {
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = snapshot;
+        }
+      }
+      bool restored = false;
+      if (have_snapshot)
+      {
+        jointCmdMsg = snapshot;
+        jointCmdMsg.header.stamp = time;
+        restored = true;
+      }
+      else if (jointPosWBC_.size() >= static_cast<Eigen::Index>(body_count) &&
+               jointPosWBC_.head(static_cast<Eigen::Index>(body_count)).allFinite() &&
+               jointCmdMsg.joint_q.size() >= body_count && jointCmdMsg.joint_v.size() >= body_count &&
+               jointCmdMsg.tau.size() >= body_count)
+      {
+        for (size_t i = 0; i < jointCmdMsg.joint_q.size(); ++i)
+        {
+          if (i < body_count)
+            jointCmdMsg.joint_q[i] = jointPosWBC_(static_cast<Eigen::Index>(i));
+          if (i < jointCmdMsg.joint_v.size())
+            jointCmdMsg.joint_v[i] = 0.0;
+          if (i < jointCmdMsg.tau.size())
+            jointCmdMsg.tau[i] = 0.0;
+        }
+        restored = jointCommandFinite(jointCmdMsg);
+        if (restored)
+        {
+          std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = jointCmdMsg;
+        }
+      }
+      if (restored)
+      {
+        copyBodyCommandToOutput(jointCmdMsg, jointNumReal_, waistNum_, jointNum_, armNumReal_,
+                                output_pos_, output_vel_, output_tau_);
+      }
+      else
+      {
+        publish_joint_cmd = false;
+        {
+          std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+          joint_cmd_hold_last_ = true;
+          joint_cmd_hold_cmd_ = kuavo_msgs::jointCmd();
+        }
+        ROS_ERROR_THROTTLE(1.0, "[humanoid Controller] discard WBC solution and no finite previous or measured command; skip joint command");
+      }
+    }
+
     // 发布控制命令
     // 延迟测量: 发布滤波后的手臂轨迹数据 + WBC处理延迟
     {
       // 发布滤波后的手臂轨迹数据（弧度转角度，与IK节点发布格式一致）
-      if (armTrajFilteredPub_ && armNumReal_ > 0) {
+      if (publish_joint_cmd && armTrajFilteredPub_ && armNumReal_ > 0) {
         sensor_msgs::JointState filteredMsg;
         filteredMsg.header.stamp = time;
         filteredMsg.position.resize(armNumReal_);
@@ -5104,7 +5690,75 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
         ros_logger_->publishValue("/vr_incremental/wbc_processing_latency_ms", wbcProcessingLatencyMs);
       }
     }
-    publishControlCommands(jointCmdMsg);
+    bool posture_frame_published = false;
+    {
+      std::lock_guard<std::mutex> lock(arm_cmd_stream_mutex_);
+      const bool frame_revoked = arm_cmd_stream_epoch_ != arm_cmd_frame_epoch;
+      if (frame_revoked || arm_cmd_stream_halted_)
+      {
+        arm_cmd_stream_active_ = false;
+        arm_cmd_stream_base_valid_ = false;
+      }
+      if (frame_revoked)
+      {
+        // 安全停机已经作废这一拍。不能在这里重新打开 2ms 指令流，也不能再发这一拍。
+      }
+      else if (!publish_joint_cmd)
+      {
+        // 没有可用的上一拍或实测位置。本拍不发，2ms 线程也不再推进插补。
+      }
+      else if (hold_last_published_joint_cmd)
+      {
+        // 只按本拍是否失败保持。成员标志留给后面的正常发布分支清除，否则一次失败后再也走不出去。
+        const bool stream_already = arm_cmd_stream_active_ && arm_cmd_stream_base_valid_;
+        if (!stream_already)
+        {
+          arm_cmd_stream_active_ = false;
+          arm_cmd_stream_base_valid_ = false;
+          publishControlCommands(jointCmdMsg);
+          last_published_joint_cmd_ = jointCmdMsg;
+          posture_frame_published = true;
+        }
+      }
+      else if (publish_arm_from_stream && !arm_cmd_stream_halted_)
+      {
+        joint_cmd_hold_last_ = false;
+        const bool stream_already = arm_cmd_stream_active_ && arm_cmd_stream_base_valid_;
+        arm_cmd_stream_base_ = jointCmdMsg;
+        arm_cmd_stream_base_valid_ = !jointCmdMsg.joint_q.empty();
+        const bool still_ultra_fast =
+            static_cast<bool>(use_ros_arm_joint_trajectory_) &&
+            ultra_fast_mode_ == kuavo_msgs::changeArmCtrlMode::Request::ik_ultra_fast_mode;
+        arm_cmd_stream_active_ = arm_cmd_stream_base_valid_ && still_ultra_fast;
+        // 指令流已经在发时，本拍不再发，避免和 2ms 线程各写一次 SHM。
+        // 实际发出的指令由 2ms 线程写入 last_published_joint_cmd_。
+        if (!stream_already && still_ultra_fast)
+        {
+          publishControlCommands(jointCmdMsg);
+          last_published_joint_cmd_ = jointCmdMsg;
+          posture_frame_published = true;
+        }
+      }
+      else
+      {
+        joint_cmd_hold_last_ = false;
+        arm_cmd_stream_active_ = false;
+        arm_cmd_stream_base_valid_ = false;
+        publishControlCommands(jointCmdMsg);
+        last_published_joint_cmd_ = jointCmdMsg;
+        posture_frame_published = true;
+      }
+    }
+    // Keep RESET_BASE through the final WBC frame so neither limbs nor gains
+    // briefly revert to a normal MPC command before the RL handover.
+    if (finish_posture_interpolation_after_frame && posture_frame_published)
+    {
+      resetting_mpc_state_ = ResettingMpcState::NORMAL;
+      if (is_rl_controller_ && current_controller_ptr_)
+        current_controller_ptr_->onInterpolationComplete();
+    }
+    if (posture_frame_published && is_rl_controller_ && !transport_flow)
+      last_rl_joint_cmd_ = jointCmdMsg;
     {
       robotVisualizer_->updateSimplifiedArmPositions(simplifiedJointPos_);
       if (is_rl_controller_ || resetting_mpc_state_ != ResettingMpcState::NORMAL)
@@ -5333,26 +5987,59 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       // 发布拉起保护启用状态
       ros_logger_->publishValue("/state_estimate/enable_pull_up", enable_pull_up);
 
+      bool pull_up_checked = false;
       bool new_pull_up_state = false;
+      bool force_below_threshold = false;
       if (enable_pull_up)
       {
         new_pull_up_state = stateEstimate_->checkPullUp(pull_up_force_threshold_);
+        pull_up_checked = true;
+        force_below_threshold = stateEstimate_->isPullUpSampleBelowThreshold();
       }
+      // 确认计时看本拍滤波力，不看 checkPullUp 的窗口锁存。
+      // 窗口在真假混合时会一直返回上一轮结果，短时低力后再在阈值附近波动也会被累加到 0.30 秒。
+      // 力回到阈值以上，或本拍没有做拉起检测，都重新计时。
+      constexpr double kPullUpConfirmSec = 0.30;
+      if (pull_up_checked && force_below_threshold)
+      {
+        if (!pull_up_below_threshold_)
+        {
+          pull_up_below_threshold_ = true;
+          pull_up_below_since_ = currentObservation_.time;
+        }
+      }
+      else
+      {
+        pull_up_below_threshold_ = false;
+      }
+      const bool pull_up_confirmed = pull_up_checked && force_below_threshold && pull_up_below_threshold_ &&
+                                     (currentObservation_.time - pull_up_below_since_ >= kPullUpConfirmSec);
+
       ros_logger_->publishValue("/state_estimate/pull_up_state", isPullUp_);
-      if (enable_pull_up &&  new_pull_up_state && !isPullUp_)
+      if (pull_up_confirmed && !isPullUp_)
       {
         ROS_WARN_STREAM("Pull up detected");
         isPullUp_ = true;
         setPullUpState_=true;
         pull_up_trigger_time_ = currentObservation_.time;  // 记录触发时间
         ROS_WARN_STREAM("now Contact Force: " << contactForce_[2]+contactForce_[8] <<
-                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81);
+                        " desired Contact Force: " << pull_up_force_threshold_ * robotMass_ * 9.81 <<
+                        ", low-force held for " << (currentObservation_.time - pull_up_below_since_) << " s");
+      }
+      else if (isPullUp_ && pull_up_checked && !new_pull_up_state)
+      {
+        // 支撑力在急停前恢复，说明是下蹲卸载而不是被拎起，解除锁存。
+        ROS_WARN_STREAM("Pull up cleared: contact force recovered before protection action");
+        isPullUp_ = false;
+        setPullUpState_ = false;
+        pull_up_below_threshold_ = false;
       }
       else if (isPullUp_ && (currentObservation_.time - pull_up_trigger_time_ > 2.0))
       {
         if (!has_fall_stand_controller_)
         {
           ROS_WARN_STREAM("Pull up protection triggered - publishing stop_robot message");
+          haltArmCmdStream();
           // 发布stop_robot话题
           ROS_ERROR_STREAM("[stop_robot_debug] publishing /stop_robot from pull-up protection branch, observation_time=" << currentObservation_.time); //waao
           std_msgs::Bool stop_msg;
@@ -5361,6 +6048,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
           ROS_WARN_STREAM("stop_robot message published");
         }else {
           // 检查控制器列表是否存在倒地起身控制器，自动切换过去
+          haltArmCmdStream();
           ROS_WARN_STREAM("Pull up detected, switch to fall down controller");
           controller_manager_->switchController(RLControllerType::FALL_STAND_CONTROLLER);
           current_controller_ptr_ = controller_manager_->getCurrentController();
@@ -5478,6 +6166,7 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
 
   humanoidController::~humanoidController()
   {
+    stopArmCmdStream();
     controllerRunning_ = false;
     if (mpcThread_.joinable())
     {
@@ -6565,94 +7254,219 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
   }
 
   
+  bool humanoidController::finishRlToMpcInterpolation(double current_time)
+  {
+    if (!std::isfinite(current_time) || !currentObservation_.state.allFinite() ||
+        currentObservation_.input.size() == 0)
+    {
+      ROS_ERROR_THROTTLE(1.0, "[Switch/RL->MPC] measured state is not finite, keep RESET_BASE");
+      return false;
+    }
+
+    if (!mpc_handoff_realign_pending_)
+    {
+      // 插值计时结束不等于身体已经站稳。速度还在时继续保持终点姿态。
+      constexpr double kBaseLinearVelocityLimit = 0.05;   // m/s，与站立切换阈值一致
+      constexpr double kBaseAngularVelocityLimit = 0.05;  // rad/s
+      constexpr double kArmVelocityLimit = 0.20;          // rad/s
+      const int arm_start = jointNumReal_ + waistNum_;
+      const bool arm_measured = armNumReal_ > 0 &&
+                                jointVelWBC_.size() >= arm_start + armNumReal_ &&
+                                jointPosWBC_.size() >= arm_start + armNumReal_;
+      const double arm_velocity = arm_measured
+                                      ? jointVelWBC_.segment(arm_start, armNumReal_).lpNorm<Eigen::Infinity>()
+                                      : std::numeric_limits<double>::infinity();
+      vector_t torso_state;
+      if (stateEstimate_)
+        torso_state = stateEstimate_->getTorsoState();
+      const bool torso_ready = torso_state.size() >= 12 && torso_state.allFinite() &&
+                               torso_state.segment<3>(6).norm() <= kBaseLinearVelocityLimit &&
+                               torso_state.segment<3>(9).norm() <= kBaseAngularVelocityLimit &&
+                               stateEstimate_->isTorsoVelocityStable();
+      const bool arm_ready = armNumReal_ <= 0 ||
+                             (arm_measured &&
+                              jointVelWBC_.segment(arm_start, armNumReal_).allFinite() &&
+                              arm_velocity <= kArmVelocityLimit);
+      if (stateEstimate_ && (!torso_ready || !arm_ready))
+      {
+        ROS_INFO_THROTTLE(1.0, "[Switch/RL->MPC] measured motion still above stance threshold, keep RESET_BASE (arm_vel=%.3f)",
+                          arm_velocity);
+        return false;
+      }
+
+      vector_t target_input = vector_t::Zero(currentObservation_.input.size());
+      const auto& info = centroidalModelInfo_;
+      const int force_dim = static_cast<int>(3 * info.numThreeDofContacts);
+      if (force_dim >= 24 && target_input.size() >= force_dim && contactForce_.size() >= 9)
+      {
+        const double fz_left = std::max(0.0, static_cast<double>(contactForce_(2)));
+        const double fz_right = std::max(0.0, static_cast<double>(contactForce_(8)));
+        for (int i = 0; i < 4; ++i)
+          target_input(3 * i + 2) = fz_left / 4.0;
+        for (int i = 4; i < 8; ++i)
+          target_input(3 * i + 2) = fz_right / 4.0;
+      }
+      currentObservation_.input = target_input;
+      vector_t reset_state = currentObservation_.state;
+      if (reset_state.size() >= 6)
+        reset_state.head(6).setZero();
+      if (arm_measured)
+        mpc_handoff_measured_arm_ = jointPosWBC_.segment(arm_start, armNumReal_);
+      else
+        mpc_handoff_measured_arm_.resize(0);
+      const TargetTrajectories target({current_time}, {reset_state}, {target_input});
+      mrtRosInterface_->resetMpcNode(target);
+      mpc_handoff_realign_pending_ = true;
+      ROS_INFO("[Switch/RL->MPC] interpolation done, realign MPC to measured state");
+      return false;
+    }
+
+    // 重置在独立线程里清计数，主循环可能先收到新策略。用重置代号判断这一轮是否已经完成。
+    const auto reset_observation = mrtRosInterface_->getResetObservation();
+    const bool reset_settled = reset_observation.requested != 0 &&
+                               reset_observation.completed == reset_observation.requested &&
+                               reset_observation.policies_since_reset > 1;
+    const bool ready = reset_settled &&
+                       mrtRosInterface_->initialPolicyReceived() &&
+                       mrtRosInterface_->updatePolicy() &&
+                       mrtRosInterface_->isPolicyUpdated();
+    if (!ready)
+    {
+      ROS_INFO_THROTTLE(1.0, "[Switch/RL->MPC] waiting for realigned MPC policy (requested=%llu completed=%llu policies=%zu)",
+                        static_cast<unsigned long long>(reset_observation.requested),
+                        static_cast<unsigned long long>(reset_observation.completed),
+                        reset_observation.policies_since_reset);
+      return false;
+    }
+
+    mpc_handoff_realign_pending_ = false;
+    ROS_INFO("[Switch/RL->MPC] realigned MPC policy ready, enter NORMAL");
+    return true;
+  }
+
   // ==================== MPC-RL 插值系统实现 ====================
   // 注意：target_torso_pose 输入约定为 [x,y,z, roll,pitch,yaw]，
   // 但 torso_interpolation_result_ 输出到 WBC 时约定为 [x,y,z, yaw,pitch,roll]，
   // 因此代码中会出现 (3)=yaw, (5)=0(roll) 的转换。
-  void humanoidController::startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose, const vector_t& target_arm_pos)
+  bool humanoidController::startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose,
+                                                  const vector_t& target_arm_pos, bool synchronize_posture)
   {
-    // 获取当前躯干位姿，输入顺序 [x,y,z, roll,pitch,yaw]
-    vector6_t current_torso_pose = vector6_t::Zero();
-    current_torso_pose.segment<3>(0) = currentObservation_.state.segment<3>(6); // 位置 xyz
-    current_torso_pose(3) = 0.0;                 // roll
-    current_torso_pose(4) = currentObservation_.state(10);  // pitch
-    current_torso_pose(5) = currentObservation_.state(9); // yaw
+    const int body_dof = jointNumReal_ + waistNum_ + armNumReal_;
+    auto reject = [this](const std::string& reason) {
+      ROS_ERROR_STREAM("[Switch/Posture] transition rejected: " << reason);
+      haltArmCmdStream();
+      std_msgs::Bool stop_msg;
+      stop_msg.data = true;
+      stop_pub_.publish(stop_msg);
+      return false;
+    };
+    // Validate the complete snapshot before publishing any new trajectory state.
+    if (!std::isfinite(current_time) || !target_torso_pose.allFinite() ||
+        target_arm_pos.size() != armNumReal_ || !target_arm_pos.allFinite() ||
+        jointPosWBC_.size() < body_dof || !jointPosWBC_.head(body_dof).allFinite() ||
+        currentObservation_.state.size() < 12 + jointNumReal_ ||
+        !currentObservation_.state.allFinite() ||
+        initial_status_.size() < 12 + jointNumReal_)
+      return reject("invalid pose or joint dimensions");
 
-    // WBC 输出 torso_interpolation_result_ 使用 [x,y,z, yaw,pitch,roll]
-    torso_interpolation_result_ = current_torso_pose;
-    torso_interpolation_result_(3) = currentObservation_.state(9);  // yaw
-    torso_interpolation_result_(5) = 0.0;                           // roll
-
-    // 获取当前手臂位置
-    vector_t current_arm_pos = vector_t::Zero(armNumReal_);
-    current_arm_pos = jointPosWBC_.segment(jointNumReal_ + waistNum_, armNumReal_);
-    arm_interpolation_result_ = current_arm_pos;
-
-    // 计算躯干位移距离（仅 xyz 用于限速；xy 锁定为当前值算时长，MPC->RL 仍对完整 target 做 xy 插值）
-    vector3_t target_position_torso = target_torso_pose.segment<3>(0);
-    target_position_torso.head(2) = current_torso_pose.head(2);
-
-    vector3_t current_torso_pos = current_torso_pose.segment<3>(0);
-    double torso_distance = (target_position_torso - current_torso_pos).norm();
-
-    // 计算手臂位移距离
-    double arm_distance = 0.0;
-    if (target_arm_pos.size() == current_arm_pos.size())
+    vector6_t current_torso_pose = vector6_t::Zero();  // [x,y,z, roll,pitch,yaw]
+    current_torso_pose.head<3>() = currentObservation_.state.segment<3>(6);
+    current_torso_pose(4) = currentObservation_.state(10);
+    current_torso_pose(5) = currentObservation_.state(9);
+    const vector_t current_arm_pos = jointPosWBC_.segment(jointNumReal_ + waistNum_, armNumReal_);
+    const vector_t current_leg_pos = jointPosWBC_.head(jointNumReal_);
+    vector_t leg_start, leg_target;
+    try
     {
-      arm_distance = (target_arm_pos - current_arm_pos).norm();
+      // A common measured start prevents a leg-only IK projection on entry.
+      leg_start = synchronize_posture ? current_leg_pos :
+          torso_position_interpolator_ptr_->getlegJointAngles(
+              currentObservation_.state, current_torso_pose, current_leg_pos);
+      // Keep the existing fixed-foot, knee-protected IK for the endpoint.
+      leg_target = torso_position_interpolator_ptr_->getlegJointAngles(
+          currentObservation_.state, target_torso_pose, initial_status_.segment(12, jointNumReal_));
     }
-    else
+    catch (const std::exception& error)
     {
-      ROS_ERROR("[Switch/%s] skip: arm dim mismatch (%zu vs %zu)",
-                is_rl_controller_ ? "MPC->RL" : "RL->MPC",
-                target_arm_pos.size(), current_arm_pos.size());
+      return reject(error.what());
     }
+    if (leg_start.size() != jointNumReal_ || leg_target.size() != jointNumReal_ ||
+        !leg_start.allFinite() || !leg_target.allFinite())
+      return reject("invalid leg IK result");
 
-    // 设置插值参数
-    is_torso_interpolation_active_ = true;
-    last_interpolation_time_ = current_time - 0.01;
+    vector_t joint_start(body_dof), joint_delta(body_dof);
+    joint_start.head(jointNumReal_) = leg_start;
+    joint_start.segment(jointNumReal_, waistNum_) = jointPosWBC_.segment(jointNumReal_, waistNum_);
+    joint_start.tail(armNumReal_) = current_arm_pos;
+    joint_delta.head(jointNumReal_) = leg_target - leg_start;
+    joint_delta.segment(jointNumReal_, waistNum_) = -joint_start.segment(jointNumReal_, waistNum_);
+    joint_delta.tail(armNumReal_) = target_arm_pos - current_arm_pos;
+    if (!joint_start.allFinite() || !joint_delta.allFinite())
+      return reject("invalid MPC/RL joint interpolation");
+
+    const double torso_distance = std::abs(target_torso_pose(2) - current_torso_pose(2));
+    const double arm_distance = joint_delta.tail(armNumReal_).norm();
+    const double torso_speed = std::isfinite(torso_interpolation_max_velocity_) && torso_interpolation_max_velocity_ > 0.0
+        ? torso_interpolation_max_velocity_ : 0.1;
+    const double arm_speed = std::isfinite(arm_interpolation_max_velocity_) && arm_interpolation_max_velocity_ > 0.0
+        ? arm_interpolation_max_velocity_ : 1.0;
+    constexpr double peak_velocity_factor = 1.875;
+    double duration = std::max(torso_distance / torso_speed, arm_distance / arm_speed);
+    if (synchronize_posture)
+      duration *= peak_velocity_factor;
+    duration = std::max(duration, std::max(dt_, 1e-3));
+
+    // 只截断 MPC→AMP。近姿态的原时长低于上限，速度不变；抬手的长插值被压到上限。
+    // 关节硬件限速在截断之后计算，仍可以把时长再拉长。
+    const bool entering_amp = synchronize_posture && is_rl_controller_ && current_controller_ptr_ &&
+        (current_controller_ptr_->getType() == RLControllerType::AMP_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WAQ_CONTROLLER ||
+         current_controller_ptr_->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER);
+    const double planned_duration = duration;
+    constexpr double mpc_to_amp_posture_max_duration = 3.0;
+    if (entering_amp)
+      duration = std::min(duration, mpc_to_amp_posture_max_duration);
+
+    if (synchronize_posture)
+    {
+      const auto& velocity_limits = kuavo_settings_.hardware_settings.joint_velocity_limits;
+      for (int i = 0; i < body_dof && i < static_cast<int>(velocity_limits.size()); ++i)
+      {
+        const double limit = velocity_limits[i];
+        if (std::isfinite(limit) && limit > 0.0)
+          duration = std::max(duration, peak_velocity_factor * std::abs(joint_delta(i)) / limit);
+      }
+    }
+    if (!std::isfinite(duration) || duration <= 0.0)
+      return reject("invalid MPC/RL posture interpolation");
+
+    // Commit all limbs and the torso together after validation succeeds.
+    synchronize_mpc_rl_posture_ = synchronize_posture;
+    joint_interpolation_start_pose_ = std::move(joint_start);
+    joint_interpolation_delta_ = std::move(joint_delta);
     torso_interpolation_start_pose_ = current_torso_pose;
     torso_interpolation_target_pose_ = target_torso_pose;
-
-    vector_t currentLegJointAngles = currentObservation_.state.segment(12, jointNumReal_);
-    vector_t targetLegJointAngles = initial_status_.segment(12, jointNumReal_);
-
-    leg_interpolation_start_pose_ = torso_position_interpolator_ptr_->getlegJointAngles(currentObservation_.state, current_torso_pose, currentLegJointAngles);
-    leg_interpolation_target_pose_ = torso_position_interpolator_ptr_->getlegJointAngles(currentObservation_.state, target_torso_pose, targetLegJointAngles);
-
-    leg_interpolation_result_.setZero(waistNum_ + jointNumReal_);
-    leg_interpolation_result_.head(jointNumReal_) = leg_interpolation_start_pose_;
-
-    double leg_distance = 0.0;
-    if (leg_interpolation_start_pose_.size() == leg_interpolation_target_pose_.size())
-    {
-      leg_distance = (leg_interpolation_target_pose_ - leg_interpolation_start_pose_).norm();
-    }
+    torso_transition_clock_.reset(current_time);
+    torso_interpolation_duration_ = duration;
+    torso_interpolation_result_ = current_torso_pose;
+    torso_interpolation_result_(3) = current_torso_pose(5);  // WBC: yaw,pitch,roll
+    torso_interpolation_result_(5) = 0.0;
+    leg_interpolation_result_ = joint_interpolation_start_pose_.head(jointNumReal_ + waistNum_);
+    if (!synchronize_posture)
+      leg_interpolation_result_.tail(waistNum_).setZero();
+    arm_interpolation_result_ = current_arm_pos;
+    joint_interpolation_velocity_ = vector_t::Zero(body_dof);
+    is_torso_interpolation_active_ = true;
+    mpc_handoff_realign_pending_ = false;
+    if (planned_duration > duration + 1e-3)
+      ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs capped from %.2fs (t=%.2fm a=%.2frad)",
+               is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
+               duration, planned_duration, torso_distance, arm_distance);
     else
-    {
-      ROS_ERROR("[Switch/%s] skip: leg dim mismatch (%zu vs %zu)",
-                is_rl_controller_ ? "MPC->RL" : "RL->MPC",
-                leg_interpolation_start_pose_.size(), leg_interpolation_target_pose_.size());
-    }
-
-    // torso_interpolation_target_pose_.head(2) = current_torso_pose.head(2);
-    torso_interpolation_start_time_ = current_time;
-    
-    // 计算总期望插值时间（基于躯干和手臂的最大距离和最大速度）
-    torso_interpolation_duration_ = torso_distance / torso_interpolation_max_velocity_;
-    double arm_interpolation_duration = arm_distance / arm_interpolation_max_velocity_;
-    torso_interpolation_duration_ = std::max(arm_interpolation_duration, torso_interpolation_duration_);
-
-    // 初始化手臂插值参数
-    arm_interpolation_start_pos_ = current_arm_pos;
-    arm_interpolation_target_pos_ = target_arm_pos;
-
-    // 初始化插值状态变量
-    last_interpolated_pose_ = current_torso_pose;
-    // last_interpolation_time_ = current_time;
-    ROS_INFO("[Switch/%s] torso %.2fs (t=%.2fm a=%.2frad)",
-             is_rl_controller_ ? "MPC->RL" : "RL->MPC",
-             torso_interpolation_duration_, torso_distance, arm_distance);
+      ROS_INFO("[Switch/%s] synchronized=%d torso %.2fs (t=%.2fm a=%.2frad)",
+               is_rl_controller_ ? "MPC->RL" : "RL->MPC", synchronize_posture,
+               duration, torso_distance, arm_distance);
+    return true;
   }
 
   void humanoidController::updateMPCRLInterpolation(double current_time)
@@ -6660,9 +7474,9 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     if (!is_torso_interpolation_active_)
       return;
     
-    double dt = current_time - last_interpolation_time_;
-    if (dt <= 0.001) // 避免除零和过于频繁的更新
-      return;
+    const double elapsed_time = torso_transition_clock_.advance(current_time);
+    if (torso_transition_clock_.discontinuity())
+      ROS_WARN_THROTTLE(1.0, "[Switch/Posture] control time discontinuity; hold posture phase");
     
     // 计算目标方向向量（xyz）
     // auto mpc_target_pose = mpc_current_target_trajectories_.getDesiredState(current_time).segment<6>(6);
@@ -6672,30 +7486,28 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     vector3_t pos_direction = direction.segment<3>(0);
     double distance_to_target = std::abs(pos_direction[2]);
     // 计算基于时间的插值进度
-    double elapsed_time = current_time - torso_interpolation_start_time_;
-    double alpha = std::min(1.0, elapsed_time / torso_interpolation_duration_);
-
-    // 如果已经到达目标位置
-    if (current_time - torso_interpolation_start_time_ >= torso_interpolation_duration_+0.1 && 
-      (distance_to_target < switch_distance_threshold_ || current_time - torso_interpolation_start_time_ > torso_interpolation_duration_ + switch_timeout_base_threshold_))
+    double alpha = std::clamp(elapsed_time / torso_interpolation_duration_, 0.0, 1.0);
+    ros_logger_->publishValue("/humanoid_controller/posture_interpolation/alpha", alpha);
+    vector6_t interpolated_pose;
+    const double progress = synchronize_mpc_rl_posture_ ? quinticBlend(alpha) : alpha;
+    interpolated_pose = torso_interpolation_start_pose_ +
+                        progress * (torso_interpolation_target_pose_ - torso_interpolation_start_pose_);
+    leg_interpolation_result_.head(jointNumReal_) =
+        joint_interpolation_start_pose_.head(jointNumReal_) +
+        progress * joint_interpolation_delta_.head(jointNumReal_);
+    arm_interpolation_result_ =
+        joint_interpolation_start_pose_.tail(armNumReal_) +
+        progress * joint_interpolation_delta_.tail(armNumReal_);
+    if (synchronize_mpc_rl_posture_)
     {
-      is_torso_interpolation_active_ = false;
-      is_arm_interpolating_ = false;
-      ROS_INFO("[Switch/%s] torso done %.2fs",
-               is_rl_controller_ ? "MPC->RL" : "RL->MPC",
-               current_time - torso_interpolation_start_time_);
-      return;
+      leg_interpolation_result_.tail(waistNum_) =
+          joint_interpolation_start_pose_.segment(jointNumReal_, waistNum_) +
+          progress * joint_interpolation_delta_.segment(jointNumReal_, waistNum_);
+      const double rate = torso_transition_clock_.discontinuity() ? 0.0 :
+          30.0 * alpha * alpha * (1.0 - alpha) * (1.0 - alpha) / torso_interpolation_duration_;
+      joint_interpolation_velocity_ = rate * joint_interpolation_delta_;
     }
-    
-    // 使用线性插值计算当前躯干位姿
-    vector6_t interpolated_pose = torso_interpolation_start_pose_ + alpha * (torso_interpolation_target_pose_ - torso_interpolation_start_pose_);
-    leg_interpolation_result_.head(jointNumReal_) = leg_interpolation_start_pose_ + alpha * (leg_interpolation_target_pose_ - leg_interpolation_start_pose_);
-
-    // 计算手臂插值
-    arm_interpolation_result_ = arm_interpolation_start_pos_ + alpha * (arm_interpolation_target_pos_ - arm_interpolation_start_pos_);
-    // 更新位姿和时间
-    last_interpolated_pose_ = interpolated_pose;
-    last_interpolation_time_ = current_time;
+    // 更新位姿
     torso_interpolation_result_ = interpolated_pose;
     torso_interpolation_result_(3) = stanceState_mrt_(9);  // yaw 保持 stance yaw
     torso_interpolation_result_(5) = 0.0;                  // roll 置 0
@@ -6705,12 +7517,55 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     geometry_msgs::Twist twist_msg;
     twist_msg.linear.x = interpolated_pose(0);  // x位置
     twist_msg.linear.y = interpolated_pose(1);  // y位置
-    twist_msg.linear.z = torso_interpolation_target_pose_(2) - default_state_[8];  // z位置与基准高度的差值
-    twist_msg.angular.x = torso_interpolation_target_pose_(3); // roll
-    twist_msg.angular.y = torso_interpolation_target_pose_(4); // pitch
-    twist_msg.angular.z = torso_interpolation_target_pose_(5); // yaw
+    const vector6_t& command_pose = synchronize_mpc_rl_posture_ ? interpolated_pose : torso_interpolation_target_pose_;
+    twist_msg.linear.z = command_pose(2) - default_state_[8];
+    twist_msg.angular.x = command_pose(3); // roll
+    twist_msg.angular.y = command_pose(4); // pitch
+    twist_msg.angular.z = command_pose(5); // yaw
     
     cmdPoseWorldPublisher_.publish(twist_msg);
+
+    // Publish/sample the full endpoint before declaring completion; the last
+    // WBC frame must contain the final pose for both legs and arms.
+    bool interpolation_done = false;
+    if (synchronize_mpc_rl_posture_)
+    {
+      if (elapsed_time >= torso_interpolation_duration_)
+      {
+        const int body_dof = jointNumReal_ + waistNum_ + armNumReal_;
+        const double torso_vz = std::abs(currentObservation_.state(2));
+        const double max_arm_err =
+            armNumReal_ > 0 && jointPosWBC_.size() >= body_dof
+                ? (arm_interpolation_result_ - jointPosWBC_.segment(jointNumReal_ + waistNum_, armNumReal_))
+                      .cwiseAbs()
+                      .maxCoeff()
+                : 0.0;
+        const double max_joint_vel =
+            jointVelWBC_.size() >= body_dof
+                ? jointVelWBC_.head(body_dof).cwiseAbs().maxCoeff()
+                : 0.0;
+        const bool settled = distance_to_target < 0.015 &&
+                             max_arm_err < 0.05 &&
+                             torso_vz < 0.03 &&
+                             max_joint_vel < 0.2;
+        interpolation_done =
+            settled || elapsed_time > torso_interpolation_duration_ + switch_timeout_base_threshold_;
+      }
+    }
+    else
+    {
+      interpolation_done =
+          elapsed_time >= torso_interpolation_duration_ + 0.1 &&
+          (distance_to_target < switch_distance_threshold_ ||
+           elapsed_time > torso_interpolation_duration_ + switch_timeout_base_threshold_);
+    }
+
+    if (interpolation_done)
+    {
+      is_torso_interpolation_active_ = false;
+      is_arm_interpolating_ = false;
+      ROS_INFO("[Switch/%s] torso done %.2fs", is_rl_controller_ ? "MPC->RL" : "RL->MPC", elapsed_time);
+    }
   }
 
 
@@ -6730,8 +7585,8 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     if (controller->supportsWalkingPhaseSyncSwitch())
     {
       const bool use_phase_sync = rl_to_rl_walking_phase_sync_active_ &&
-                                  (controller == rl_to_rl_phase_sync_source_controller_ptr_ ||
-                                   controller == rl_to_rl_phase_sync_target_controller_ptr_);
+                                  (controller->getExecutionController() == rl_to_rl_phase_sync_source_controller_ptr_ ||
+                                   controller->getExecutionController() == rl_to_rl_phase_sync_target_controller_ptr_);
       controller->setExternalPhaseOverride(use_phase_sync,
                                            std::sin(rl_to_rl_phase_sync_phi_rad_),
                                            std::cos(rl_to_rl_phase_sync_phi_rad_),
@@ -6742,7 +7597,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     vector_t baseState = stateEstimate_->getTorsoState();
     controller->applyFeetPositions(feetPositions);
     controller->applyBaseState(baseState);
-    controller->update(time, getRobotSensorData(), getRobotState(), joint_cmd);
+    if (!controller->update(time, getRobotSensorData(), getRobotState(), joint_cmd)) return false;
 
     const size_t expected_size = static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_ + headNum_);
 
@@ -6827,12 +7682,21 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       return false;
     }
 
+    source_controller = source_controller->getExecutionController();
+    target_controller = target_controller->getExecutionController();
+    const bool is_internal_amp_pair = rl_to_rl_blend_owner_ != nullptr;
+    ocs2::humanoid::CommandDataRL target_command;
+    const bool target_walking = target_controller->getGaitCommandState(target_command) &&
+                                target_command.cmdStance_ < 0.5;
     const bool is_amp_depth_pair =
         (source_controller->getType() == RLControllerType::AMP_CONTROLLER &&
          target_controller->getType() == RLControllerType::DEPTH_LOCO_CONTROLLER) ||
         (source_controller->getType() == RLControllerType::DEPTH_LOCO_CONTROLLER &&
          target_controller->getType() == RLControllerType::AMP_CONTROLLER);
-    if (!is_amp_depth_pair ||
+    if ((!is_amp_depth_pair && !is_internal_amp_pair) ||
+        (is_internal_amp_pair && (!target_walking || !target_controller->hasValidWalkingPhase() ||
+         source_controller->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER ||
+         target_controller->getType() == RLControllerType::AMP_WILD_IMP_CONTROLLER)) ||
         !source_controller->supportsWalkingPhaseSyncSwitch() ||
         !target_controller->supportsWalkingPhaseSyncSwitch() ||
         !source_controller->hasValidWalkingPhase())
@@ -6918,7 +7782,8 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       }
     };
 
-    if (!rl_to_rl_velocity_dip_enabled_ || !is_rl_to_rl_interpolation_active_)
+    if (!rl_to_rl_velocity_dip_enabled_ || !is_rl_to_rl_interpolation_active_ ||
+        rl_to_rl_skip_velocity_dip_for_pair_)
     {
       apply_scale(rl_to_rl_live_source_controller_ptr_, 1.0);
       apply_scale(current_controller_ptr_, 1.0);
@@ -7085,7 +7950,9 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     {
       rl_to_rl_target_warmup_end_time_ = 0.0;
     }
-    if (!freeze_dance_source)
+    // A family source is already running and has completed its exit preparation.
+    // Resuming SOFT here would request impedance again after its handover to WALK.
+    if (!freeze_dance_source && !rl_to_rl_live_source_controller_ptr_->isActive())
     {
 #if RL_TO_RL_USE_WARM_RESUME
       rl_to_rl_live_source_controller_ptr_->resumeWarm();
@@ -7131,7 +7998,8 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     const size_t body_joint_count = static_cast<size_t>(jointNumReal_ + waistNum_ + armNumReal_);
     if (rl_to_rl_target_warmup_active_)
     {
-      if (current_time < rl_to_rl_target_warmup_end_time_)
+      if (current_time < rl_to_rl_target_warmup_end_time_ ||
+          !current_controller_ptr_ || !current_controller_ptr_->isReadyForInterpolation())
       {
         publishRLToRLSwitchDebugState(0.0, "warmup_live", current_time);
         const size_t valid_joint_count = std::min({body_joint_count,
@@ -7270,6 +8138,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       publishRLToRLSwitchDebugState(1.0,
                                     finished_frozen_dance ? "finished_frozen_dance" : "finished_live",
                                     current_time);
+      finishRLToRLBlendOwner(true);
     }
   }
 
@@ -7465,6 +8334,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
       ROS_INFO("[Switch/RL->RL] done %s -> %s",
                rl_to_rl_source_controller_name_.c_str(), rl_to_rl_target_controller_name_.c_str());
       publishRLToRLSwitchDebugState(1.0, "finished", current_time);
+      finishRLToRLBlendOwner(true);
     }
   }
 
@@ -7509,6 +8379,15 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
     rl_to_rl_frozen_dance_source_joint_cmd_ = kuavo_msgs::jointCmd();
     rl_to_rl_source_controller_name_.clear();
     rl_to_rl_target_controller_name_.clear();
+    finishRLToRLBlendOwner(false);
+  }
+
+  void humanoidController::finishRLToRLBlendOwner(bool success)
+  {
+    auto* owner = rl_to_rl_blend_owner_;
+    rl_to_rl_blend_owner_ = nullptr;
+    rl_to_rl_skip_velocity_dip_for_pair_ = false;
+    if (owner) owner->finishSwitchBlend(success);
   }
 
   void humanoidController::publishRLToRLSwitchDebugState(double progress,
@@ -7551,7 +8430,7 @@ Eigen::VectorXd humanoidController::getMotionAnchorOriB(const Eigen::Quaterniond
 
     stanceState_mrt_ = currentObservation_.state;
     stanceInput_mrt_ = initialInput2WBC_mrt_;
-    startMPCRLInterpolation(currentObservation_.time, target_torso, target_arm);
+    startMPCRLInterpolation(currentObservation_.time, target_torso, target_arm, false);
     resetting_mpc_state_ = ResettingMpcState::RESET_BASE;
 
 

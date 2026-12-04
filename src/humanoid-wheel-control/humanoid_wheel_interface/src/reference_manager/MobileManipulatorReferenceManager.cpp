@@ -1,4 +1,5 @@
 #include <pinocchio/fwd.hpp> // forward declarations must be included first.
+#include <kuavo_msgs/whole_body_ik_record.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 
@@ -278,8 +279,14 @@ namespace mobile_manipulator {
           // 累积更新，保持连续
           yaw = last_yaw + delta;
       }
-        // 更新上一次的值
-        last_yaw = yaw;
+      // waist_yaw 关节只有 ±π。贴着分界时，对侧的 yaw_raw 会让连续角跨出 ±π
+      // （+3.092 被展开成 -3.192）。折回 (-π, π] 后与传感器一致，反向键才能离开限位。
+      if (yaw > M_PI) {
+          yaw -= 2.0 * M_PI;
+      } else if (yaw < -M_PI) {
+          yaw += 2.0 * M_PI;
+      }
+      last_yaw = yaw;
 
       return {pitch, yaw};
   }
@@ -708,6 +715,13 @@ namespace mobile_manipulator {
 
   void MobileManipulatorReferenceManager::setupSubscriptions(std::string nodeHandleName)
   {
+    // 部署版 WBC 的 VR 控制使用 BaseArm。先设置启动模式，再对外提供模式服务。
+    if (nodeHandle_.param<int>("/wheel_control_type", 0) != 0 &&
+        nodeHandle_.param<bool>("/use_external_mpc", false) &&
+        nodeHandle_.param<bool>("/use_vr_control", false)) {
+      currentMpcControlMode_ = MpcControlMode::BaseArm;
+    }
+
     torsoResetWindowActivePub_ = nodeHandle_.advertise<std_msgs::Bool>(
         "/mobile_manipulator_torso_reset_window_active", 1, true);
     std_msgs::Bool resetWindowMsg;
@@ -1092,6 +1106,7 @@ namespace mobile_manipulator {
     // 添加订阅/kuavo_arm_traj话题
     auto armJointTrajCallback = [this](const sensor_msgs::JointState::ConstPtr &msg)
     {
+      if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
 
@@ -1125,6 +1140,7 @@ namespace mobile_manipulator {
     // 添加订阅/lb_leg_traj话题
     auto lbLegJointTrajCallback = [this](const sensor_msgs::JointState::ConstPtr &msg)
     {
+      if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
 

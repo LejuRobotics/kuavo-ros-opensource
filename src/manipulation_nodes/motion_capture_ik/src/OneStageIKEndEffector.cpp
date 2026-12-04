@@ -81,6 +81,14 @@ OneStageIKEndEffector::OneStageIKEndEffector(drake::multibody::MultibodyPlant<do
   }
 }
 
+void OneStageIKEndEffector::reseed(const Eigen::VectorXd& q) {
+  if (q.size() != nq_) return;
+  updateLatestSolution(q);
+  historyBuffer_.clear();
+  const IKSolveResult seeded(q, std::chrono::milliseconds(0));
+  historyBuffer_.add(seeded);
+}
+
 IKSolveResult OneStageIKEndEffector::solveIK(const std::vector<PoseData>& PoseConstraintList,
                                              ArmIdx controlArmIndex,
                                              const Eigen::VectorXd& jointMidValues /*未使用，可传空*/) {

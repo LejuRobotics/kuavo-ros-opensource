@@ -26,12 +26,14 @@
 #include <memory>
 #include <mutex>
 #include <functional>
+#include <optional>
 #include <ros/ros.h>
 
 #include "humanoid_controllers/util/TopicMonitor.h"
 
 namespace humanoid_controller
 {
+  class AmpAssembleController;
   /**
    * @brief RL控制器管理类
    * 提供控制器的加载、切换、查询等功能
@@ -257,6 +259,9 @@ namespace humanoid_controller
      */
     void setMpcStanceState(bool is_stance, const std::string& gait_name);
 
+    // AMP→MPC 归位终点。空向量表示仍用手臂控制器自己的默认位。
+    void setMpcStandArmPos(const Eigen::VectorXd& arm_pos);
+
     /**
      * @brief 获取WALK_CONTROLLER类型的控制器列表（包括BASE控制器）
      * @return WALK_CONTROLLER类型的控制器名称列表
@@ -311,6 +316,9 @@ namespace humanoid_controller
      * @brief 注册躯干速度回调函数
      * @param callback 回调函数，返回12维躯干状态向量 [x, y, z, yaw, pitch, roll, vx, vy, vz, angularVx, angularVy, angularVz]
      */
+    // Called by the control loop after estimation; service threads read a locked snapshot.
+    void updateAmpMpcSafety(bool stationary, const ros::Time& sensor_stamp);
+
     void registerTorsoStabilityCallback(std::function<bool()> callback)
     {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -396,7 +404,7 @@ namespace humanoid_controller
     /**
      * @brief 控制周期中处理自动控制器切换。
      */
-    void processAutoControllerSwitch();
+    void processAutoControllerSwitch(bool outer_blend_active = false);
 
     /**
      * @brief 自动切换缓冲期间是否应暂缓行走速度命令执行。
@@ -432,6 +440,16 @@ namespace humanoid_controller
     bool isVmpToAmpSwitchPending() const;
 
   private:
+    bool ampMpcSwitchReadyLocked() const;
+    bool ampMpcStationarySampleReadyLocked() const;
+    bool directMpcManipulateEntryReadyLocked() const;
+    bool amp_mpc_stationary_ = false;
+    ros::Time amp_mpc_sensor_stamp_;
+    ros::WallTime amp_mpc_sample_wall_time_;
+    bool direct_mpc_stopped_command_ = false;
+    bool direct_mpc_walking_intent_ = false;
+    bool direct_mpc_arm_auto_ready_ = false;
+    bool switchControllerWithEntryMember(const std::string& name, const std::string& entry_member);
     enum class AutoSwitchCommandBufferType
     {
       NONE,
@@ -634,6 +652,18 @@ namespace humanoid_controller
 
     void updateSwitchMotionStateLocked();
 
+    // The family occupies one outer index; member names are request aliases only.
+    std::string resolveControllerNameLocked(const std::string& name) const;
+    AmpAssembleController* currentAmpFamilyLocked() const;
+    void clearPendingAmpFamilyExitLocked(bool cancel_exit);
+    // nullopt continues through the unchanged outer-controller lifecycle.
+    std::optional<bool> routeAmpFamilySwitchLocked(const std::string& name);
+    // Owns its lock boundary: child advance must run without mutex_.
+    bool processAmpFamilySwitch(bool outer_blend_active);
+    bool notifyAmpFamilyExternalControlLocked();
+    void applyPendingAmpMemberRequestLocked();
+    bool logAmpFamilyExitRetry(const std::string& message) const;
+
 
   private:
     std::map<std::string, std::unique_ptr<RLControllerBase>> controllers_;  ///< 控制器映射表
@@ -687,6 +717,15 @@ namespace humanoid_controller
 
     bool mpc_is_stance_mode_ = false;               ///< MPC控制器是否处于stance模式
     bool pending_mpc_switch_ = false;               ///< 手臂归位后自动触发MPC切换
+    Eigen::VectorXd mpc_stand_arm_pos_;             ///< WBC 站立手臂，AMP→MPC 归位终点
+    bool pending_amp_family_exit_ = false;         ///< Includes an empty target for MPC.
+    bool pending_direct_mpc_exit_ = false;          ///< Explicit stationary MANIPULATE -> MPC only.
+    bool completing_amp_family_exit_ = false;      ///< Only the control cycle commits a queued exit.
+    bool outer_blend_active_ = false;
+    std::string pending_amp_family_exit_source_name_;
+    std::string pending_amp_family_exit_target_name_;
+    std::string pending_amp_member_request_;       ///< Member requested during VMP arm return.
+    std::string pending_amp_member_target_name_;   ///< Family that owns the deferred member request.
     bool pending_vmp_to_amp_switch_ = false;        ///< VMP手臂归零后自动触发AMP切换
     bool pending_vmp_to_amp_switch_completing_ = false;
     std::string pending_vmp_to_amp_source_name_;

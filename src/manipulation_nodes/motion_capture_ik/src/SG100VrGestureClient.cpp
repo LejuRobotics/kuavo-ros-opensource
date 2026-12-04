@@ -27,12 +27,13 @@ void SG100VrGestureClient::stop() {
 }
 
 void SG100VrGestureClient::start() {
+  nh_.param("/sg100/test_profile", test_profile_, false);
   trigger_pub_ = nh_.advertise<std_msgs::Float32MultiArray>(kSg100TriggerTopic, 10);
   step_client_ = nh_.serviceClient<kuavo_msgs::SG100StepGesture>("/sg100/vr_step_gesture");
   stop_.store(false);
   thread_ = std::thread(&SG100VrGestureClient::loop, this);
-  ROS_INFO("[SG100VrGestureClient] publishing %s, stepping via /sg100/vr_step_gesture",
-           kSg100TriggerTopic);
+  ROS_INFO("[SG100VrGestureClient] publishing %s, stepping via /sg100/vr_step_gesture; "
+           "%s", kSg100TriggerTopic, test_profile_ ? "X+A/B: 0.3 s" : "Y+A/B: 0.8 s; press Y to lock/unlock");
 }
 
 void SG100VrGestureClient::loop() {
@@ -46,7 +47,7 @@ void SG100VrGestureClient::loop() {
       }
       had_fresh_input = false;
       pending_dir_ = 0;
-      debounce_ = false;
+      debounce_ = true;
       rate.sleep();
       continue;
     }
@@ -58,14 +59,35 @@ void SG100VrGestureClient::loop() {
       trigger_pub_.publish(std_msgs::Float32MultiArray{});
       had_fresh_input = false;
       pending_dir_ = 0;
-      debounce_ = false;
+      debounce_ = true;
       ROS_WARN_THROTTLE(1.0, "[SG100VrGestureClient] invalid trigger; pausing commands");
       rate.sleep();
       continue;
     }
+    // 与 Drake 绝对式一致：左手 Y 按下沿锁定当前扳机，再按一次解除。
+    // 锁定期间不再切手势，并继续发布按下瞬间的值，避免松手。
+    const bool y_pressed = !test_profile_ && vr_.left_second_pressed && vr_.left_second_pressed();
+    if (y_pressed && !y_pressed_last_) {
+      finger_locked_ = !finger_locked_;
+      pending_dir_ = 0;
+      debounce_ = true;
+      if (finger_locked_) {
+        frozen_left_ = std::max(0.f, std::min(1.f, static_cast<float>(trigger.data[0])));
+        frozen_right_ = std::max(0.f, std::min(1.f, static_cast<float>(trigger.data[1])));
+      }
+      ROS_INFO("[SG100VrGestureClient] Button Y is pressed. SG100 finger lock: %s",
+               finger_locked_ ? "ON" : "OFF");
+    }
+    y_pressed_last_ = y_pressed;
+    if (finger_locked_) {
+      trigger.data[0] = frozen_left_;
+      trigger.data[1] = frozen_right_;
+    }
     trigger_pub_.publish(trigger);
     had_fresh_input = true;
-    checkVrGestureSwitch();
+    if (!finger_locked_) {
+      checkVrGestureSwitch();
+    }
     rate.sleep();
   }
   if (had_fresh_input && ros::ok()) {
@@ -79,35 +101,31 @@ void SG100VrGestureClient::checkVrGestureSwitch() {
   }
   const ros::WallTime now = ros::WallTime::now();
 
-  const bool x_touched = vr_.left_first_touched();
-  if (!x_touched) {
+  const bool x = vr_.left_first_touched();
+  const bool y = vr_.left_second_touched();
+  const bool a = vr_.right_first_touched();
+  const bool b = vr_.right_second_touched();
+  const bool pressed = vr_.left_first_pressed() || vr_.left_second_pressed() ||
+                       vr_.right_first_pressed() || vr_.right_second_pressed();
+  // Complete release is required after a switch or cancellation.
+  if (!x && !y && !a && !b && !pressed) {
     pending_dir_ = 0;
     debounce_ = false;
     return;
   }
-
-  int direction = 0;
-  bool btn_pressed = false;
-  if (vr_.right_first_touched()) {
-    direction = 1;
-    btn_pressed = vr_.right_first_pressed();
-  } else if (vr_.right_second_touched()) {
-    direction = -1;
-    btn_pressed = vr_.right_second_pressed();
-  } else {
+  const bool modifier = test_profile_ ? x : y;
+  const bool other = test_profile_ ? y : x;
+  if (other || pressed || (a && b) || !vr_.sticks_neutral()) {
     pending_dir_ = 0;
-    debounce_ = false;
+    debounce_ = true;
     return;
   }
-
-  if (vr_.left_first_pressed() && btn_pressed) {
+  if (debounce_) return;
+  if (!modifier || a == b) {
     pending_dir_ = 0;
     return;
   }
-
-  if (debounce_) {
-    return;
-  }
+  const int direction = a ? 1 : -1;
 
   if (pending_dir_ != direction) {
     pending_dir_ = direction;
@@ -115,7 +133,7 @@ void SG100VrGestureClient::checkVrGestureSwitch() {
     return;
   }
 
-  if ((now - pending_start_).toSec() < kConfirmDelaySec) {
+  if ((now - pending_start_).toSec() < (test_profile_ ? 0.3 : kConfirmDelaySec)) {
     return;
   }
 

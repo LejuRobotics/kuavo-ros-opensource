@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <kuavo_msgs/jointCmd.h>
 #include "humanoid_controllers/rl/rl_switch_config.h"
+#include "humanoid_controllers/TransitionClock.h"
 
 namespace ocs2
 {
@@ -29,10 +30,11 @@ public:
 
 private:
   bool active_{false};
-  double start_time_{0.0};
+  TransitionClock clock_;
   double duration_{CONTROLLER_CMD_BLEND_DURATION_DEFAULT};
   const char* tag_{""};
   kuavo_msgs::jointCmd source_;
+  kuavo_msgs::jointCmd last_output_;
 };
 
 }  // namespace humanoid_controller

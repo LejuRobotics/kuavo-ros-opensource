@@ -9,6 +9,24 @@ incremental/humanoid sources are unchanged from the target dev branch.
 
 ## 使用与启动 / Getting started
 
+### 构建依赖
+
+本包使用 `nlohmann_json`，已在 `package.xml` 声明对应 rosdep 依赖
+`nlohmann-json-dev`。Ubuntu 20.04 对应的开发包为 `nlohmann-json3-dev`，
+需同时提供头文件与 CMake 配置；仓库其他目录中的 `json.hpp` 不能替代开发包。
+
+标准系统安装后可直接构建：
+
+```bash
+sudo apt-get install nlohmann-json3-dev
+catkin build wheel_arm_abs_vel
+```
+
+无 sudo 权限时，可将该发行版开发包解包到用户目录，再使用
+`--cmake-args -Dnlohmann_json_DIR=<解包目录>/usr/lib/cmake/nlohmann_json`
+指定包含 `nlohmann_jsonConfig.cmake` 的实际目录。该路径仅用于本机构建，
+不要提交到工作空间的共享构建配置中。
+
 完整中文使用指南见 [研扬 / AGX 自动识别与启动](docs/platform_runtime_adaptation.md)。
 包含5.19可复制的两终端命令、机型一次性配置、14/16核研扬与12核AGX分配、
 只读检查、Pico/可见仿真、常见报错、停止与回退。
@@ -27,6 +45,36 @@ bash src/wheel_arm_abs_vel/scripts/platform_roslaunch.sh wheel_arm_abs_vel quest
 底盘默认锁定；上述 `base_locked:=false` 仅在ACTIVE跟随时启用左摇杆平移（各轴0.40 m/s）和右摇杆转向（0.45 rad/s）。暂停、失去正式参考或指令超时0.20秒即清零；详细操作和底盘网段说明见完整指南。
 
 新版输入操作说明见 [Quest / Pico 按键、头控与终端 o](docs/pico_quest_controls.md)。
+
+### 绝对式折叠臂锁定
+
+在绝对式全身 IK 的 Quest 或 Pico 启动命令后加 `lock_knee_leg:=true`（默认 `false`）。躯干跟随时，1 号底部铰链（`knee_joint`）和 2 号折叠铰链（`leg_joint`）固定，3 号腰部俯仰和 4 号腰部偏航继续跟随。运动中开启时，前两轴按原有加速度限制减速停住。运行中可用以下命令切换。
+
+```bash
+rosservice call /quest3/set_lock_knee_leg "data: true"
+```
+
+将 `true` 改为 `false` 即可恢复。这项设置仅约束遥操跟随，`X+A` 仍按全身准备姿态复位。
+
+`TeleopTcpTarget` 增加了一个字段。Mapper 和 IK 分机运行时，两端都需重新编译 `wheel_arm_abs_vel`。回放旧版 `/mm/teleop_tcp_target` 消息时，可在工作区根目录用 `rosbag fix old.bag updated.bag src/wheel_arm_abs_vel/migration_rules/TeleopTcpTarget.bmr` 转换，旧帧采用默认的解锁状态。
+
+## TEST 增量速度 IK
+
+在 ROS Noetic 工作区安装仓库要求的 Drake、Pinocchio 和 catkin_tools 后，于仓库根目录编译。已编译过的工作区可以复用现有构建产物。
+
+```bash
+source /opt/ros/noetic/setup.bash
+bash src/wheel_arm_abs_vel/scripts/build_workspace.sh
+source devel/setup.bash
+```
+
+两个终端都加载工作区环境，并将 `ROBOT_VERSION` 设为实际轮臂机型。第一个终端按原流程启动全身 IK 主控。第二个终端选择头显入口，例如 Quest 自动发现：
+
+```bash
+roslaunch wheel_arm_abs_vel quest_velocity_ik.launch ip_address:=auto teleop_mode:=incremental
+```
+
+Pico 使用 `pico_velocity_ik.launch teleop_mode:=incremental`。双 Quest 使用 `dual_quest_incremental_velocity_ik.launch`，传入两台头显各自的 `left_ip` 和 `right_ip`。单头显入口省略 `teleop_mode` 时使用绝对式。增量模式按住对应手柄侧扳机，以腕部锚点计算位移；松开后可单手重握，默认姿态采用绝对跟随。
 
 ## Selection
 
@@ -228,10 +276,10 @@ hand_side 为 0=左手、1=右手、2=双手。服务会选择服务控制并执
 服务接收成功表示目标已接受，实际到位请查看 /sg100_hand_state。
 
 全身 IK 的 `quest_velocity_ik.launch` / `pico_velocity_ik.launch` 在 heiman 机型默认启用摸键切换：
-摸 X+A 持续 300 ms 切下一个，摸 X+B 持续 300 ms 切上一个；松开后才能再次切换。
+仅轻触 Y+A 持续 800 ms 切下一个，轻触 Y+B 持续 800 ms 切上一个；四个摇杆轴原始值必须在 ±0.1 内。切换或取消后完全松开 X/Y/A/B 才能重试。
 Quest 躯干控制仅使用右摇杆：X+下拉全部锁定，X+上推全部解锁；单独下拉只保留腰部 yaw，单独上推全部解锁。沿用超过 0.8、连续超过 100 个新样本的确认条件，操作后须回中。原触摸 X+Y 后按 B 的躯干入口已删除。
 `control_torso` 启动参数保留，默认首次有效跟随开启躯干。Pico 仍用 Y+RT 切换躯干／手臂模式。X+A 执行腰部、折叠臂与双臂全身复位并清除手动躯干选择，恢复时应用启动参数；X+B 仅暂停／恢复双臂。Pico 建议先按 Y 再捏 RT，避免先单独捏 RT 控制夹爪。操作、松开后的夹爪接管及复位行为见 [Quest/Pico 操作说明](docs/pico_quest_controls.md)。
-同时按下组合键不触发手势切换，避免与手臂解锁冲突。
+触摸 X、按下任一 X/Y/A/B、同时触摸 A/B 或摇杆偏转都取消手势切换，避免复位／解锁及松键残留触摸误触；原有按键和摇杆控制保持原行为。
 VR 使用 `/sg100/vr_step_gesture`（同 SG100StepGesture 类型），要求新鲜扳机输入，
 切换双手手势并接管 VR 控制；松开扳机使用 YAML 第一列，捏住扳机向第二列插值。
 普通 `/sg100/step_gesture` 和 `/sg100/switch_gesture` 仍独立执行服务目标。

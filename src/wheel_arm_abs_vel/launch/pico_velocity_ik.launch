@@ -1,5 +1,7 @@
 <?xml version="1.0"?>
 <launch>
+  <arg name="teleop_mode" default="absolute" />
+  <arg name="lock_knee_leg" default="false" />
   <arg name="filter_tuning_enabled" default="$(optenv KUAVO_ABS_FILTER_TUNING true)" />
   <!--Pico transport entry; all control defaults and overrides are shared with Quest.-->
   <arg name="ip_address" default="" />
@@ -35,7 +37,8 @@
   <arg name="hand_prediction_config" default="" doc="Optional explicit control overlay; empty uses the aligned test defaults." />
   <arg name="s6_motion_profile" default="true" />
   <arg name="publish_legacy_arm_traj" default="true" />
-  <arg name="publish_absolute_bag_topics" default="true" />
+  <arg name="publish_incremental_bag_topics" default="true" />
+  <arg name="publish_absolute_bag_topics" default="$(arg publish_incremental_bag_topics)" />
   <arg name="hand_position_cutoff_hz" default="5.0" />
   <arg name="hand_position_filter_order" default="3" />
   <arg name="hand_orientation_cutoff_hz" default="4.0" />
@@ -162,6 +165,8 @@
   <arg name="zyx_limits_ee" default="[1.4923, 1.4923, 1.4923]" />
   <arg name="zyx_limits_link4" default="[1.5708, 0.6, 0.6]" />
   <include file="$(find wheel_arm_abs_vel)/launch/quest_velocity_ik.launch">
+    <arg name="teleop_mode" value="$(arg teleop_mode)" />
+    <arg name="lock_knee_leg" value="$(arg lock_knee_leg)" />
     <arg name="filter_tuning_enabled" value="$(arg filter_tuning_enabled)" />
     <arg name="wrist_envelope_enabled" value="$(arg wrist_envelope_enabled)" />
     <arg name="require_ik_hard_isolation" value="$(arg require_ik_hard_isolation)" />

@@ -17,6 +17,7 @@ find_package(catkin REQUIRED COMPONENTS
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(pinocchio REQUIRED pinocchio)
 pkg_check_modules(hpp-fcl REQUIRED hpp-fcl)
+find_package(tinyxml QUIET CONFIG)
 # 4c972c465e: tinyxml.h 在就走 TiXmlDocument（老 urdfdom），tinyxml2.h 在就走
 # XMLDocument（Ubuntu 24.04）。XMLPrinter 的构造函数在 libtinyxml2 里，只包含头文件会留下未定义符号。
 pkg_check_modules(tinyxml2 QUIET tinyxml2)
@@ -82,6 +83,10 @@ target_link_libraries(${PROJECT_NAME}
   ${catkin_LIBRARIES}
   ${pinocchio_LIBRARIES}
 )
+# cmeel exports the TinyXML ABI setting (TIXML_USE_STL) on this target.
+if(TARGET cmeel::tinyxml)
+  target_link_libraries(${PROJECT_NAME} cmeel::tinyxml)
+endif()
 if(tinyxml2_LIBRARIES)
   target_link_libraries(${PROJECT_NAME} ${tinyxml2_LIBRARIES})
 endif()

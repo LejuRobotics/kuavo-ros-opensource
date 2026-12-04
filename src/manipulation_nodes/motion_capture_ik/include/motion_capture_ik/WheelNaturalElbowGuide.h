@@ -24,6 +24,17 @@ struct WheelNaturalElbowGuideConfig {
   // intentional elbow motion at ~100 Hz teleop rates.
   double maxCommandDirectionStepRad = 0.30;
 
+  // A near-straight arm has no bending plane. Radial offsets smaller than this
+  // are tracking noise. Normalizing them and placing the elbow at circleRadius
+  // amplifies that noise into a sideways flare.
+  double minMeasuredPlaneRadius = 0.02;
+
+  // Below this circle radius the arm is still fully extended: hold the measured
+  // elbow. Above it the hand has come in and the arm must bend, but the measured
+  // plane is still noise, so the bend uses a stable forward/gravity direction
+  // instead of the noise radial.
+  double singularBendRadius = 0.035;
+
   // Keep circle construction away from the exact reach boundary.
   double reachMargin = 0.002;
 
@@ -82,6 +93,10 @@ struct WheelNaturalElbowGuideOutput {
   bool humanDirectionValid = false;
   bool gravityDirectionValid = false;
   bool handTargetReachable = false;
+  // False while the measured elbow is still too close to the shoulder-hand axis
+  // to define a bend. The command is then a held elbow or a stable forward bend,
+  // and the caller should not let a weak elbow cost flip the solver.
+  bool measuredPlaneTrusted = true;
 };
 
 /**
@@ -105,6 +120,7 @@ class WheelNaturalElbowGuide final {
   void reset() {
     hasLastRobotAxis_ = false;
     hasLastCommandDirection_ = false;
+    lastDirectionFromSingularBend_ = false;
     lastRobotAxis_.setZero();
     lastCommandDirection_.setZero();
   }
@@ -156,10 +172,64 @@ class WheelNaturalElbowGuide final {
     output.circleRadius = std::sqrt(radiusSquared);
     output.circleCenter = input.shoulderPosition + centerDistance * robotAxis;
 
-    Eigen::Vector3d continuityDirection = radialDirection(
-        input.currentElbowPosition, input.shoulderPosition, robotAxis, eps);
-    if (continuityDirection.norm() <= eps && hasLastCommandDirection_) {
-      continuityDirection = projectAndNormalize(lastCommandDirection_, robotAxis, eps);
+    // Trust the measured bending plane only once the elbow is clearly off the
+    // shoulder-hand axis. A few millimetres of noise on a straight arm is not
+    // a direction; amplifying it to circleRadius is what spins the elbow on a
+    // second grip of a reset, still hand.
+    const double minPlaneRadius = std::max(config_.minMeasuredPlaneRadius, eps);
+    Eigen::Vector3d rawRadial = Eigen::Vector3d::Zero();
+    if (isFiniteVector(input.currentElbowPosition)) {
+      const Eigen::Vector3d fromShoulder =
+          input.currentElbowPosition - input.shoulderPosition;
+      rawRadial = fromShoulder - robotAxis * fromShoulder.dot(robotAxis);
+    }
+    const bool measuredPlaneTrusted = rawRadial.norm() >= minPlaneRadius;
+    output.measuredPlaneTrusted = measuredPlaneTrusted;
+    Eigen::Vector3d continuityDirection =
+        measuredPlaneTrusted ? normalizedOrZero(rawRadial, eps) : Eigen::Vector3d::Zero();
+    if (!measuredPlaneTrusted) {
+      // A plane learned while the arm was bent must not be reused once the
+      // elbow is back on the axis. That stale direction is why the first
+      // unlock (no history) stays forward and every later X+A lift flares.
+      const Eigen::Vector3d gravity(0.0, 0.0, -1.0);
+      const Eigen::Vector3d gravityProjection =
+          gravity - robotAxis * gravity.dot(robotAxis);
+      const double gravityNorm = gravityProjection.norm();
+      const double fullNorm = std::max(config_.downProjectionFullNorm, eps);
+      output.gravityDirectionValid = gravityNorm >= std::max(config_.downProjectionMinNorm, eps);
+
+      if (output.circleRadius < std::max(config_.singularBendRadius, eps)) {
+        hasLastCommandDirection_ = false;
+        lastDirectionFromSingularBend_ = false;
+        lastCommandDirection_.setZero();
+        output.elbowPosition = isFiniteVector(input.currentElbowPosition)
+                                    ? input.currentElbowPosition
+                                    : output.circleCenter;
+        output.elbowTrackingActivation = 0.0;
+        output.commandDirection.setZero();
+        output.naturalDirection.setZero();
+        return output;
+      }
+
+      Eigen::Vector3d direction = Eigen::Vector3d::Zero();
+      if (lastDirectionFromSingularBend_ && hasLastCommandDirection_) {
+        direction = projectAndNormalize(lastCommandDirection_, robotAxis, eps);
+      }
+      if (direction.norm() <= eps) {
+        const Eigen::Vector3d gravityDir = normalizedOrZero(gravityProjection, eps);
+        direction = (gravityNorm >= fullNorm && gravityDir.norm() > eps)
+                        ? gravityDir
+                        : deterministicPlaneDirection(robotAxis, eps);
+      }
+      output.commandDirection = direction;
+      output.naturalDirection = direction;
+      output.elbowPosition = output.circleCenter + output.circleRadius * direction;
+      output.elbowTrackingActivation = extensionActivation(
+          output.requestedShoulderHandDistance, maxReachRaw);
+      lastCommandDirection_ = direction;
+      hasLastCommandDirection_ = direction.norm() > eps;
+      lastDirectionFromSingularBend_ = hasLastCommandDirection_;
+      return output;
     }
 
     const Eigen::Vector3d gravity(0.0, 0.0, -1.0);
@@ -262,6 +332,7 @@ class WheelNaturalElbowGuide final {
 
     lastCommandDirection_ = output.commandDirection;
     hasLastCommandDirection_ = true;
+    lastDirectionFromSingularBend_ = false;
     return output;
   }
 
@@ -428,6 +499,9 @@ class WheelNaturalElbowGuide final {
 
   bool hasLastRobotAxis_ = false;
   bool hasLastCommandDirection_ = false;
+  // True only while lastCommandDirection_ was chosen for a still-straight arm.
+  // A direction learned from a real bend is dropped once the elbow returns to the axis.
+  bool lastDirectionFromSingularBend_ = false;
   Eigen::Vector3d lastRobotAxis_ = Eigen::Vector3d::Zero();
   Eigen::Vector3d lastCommandDirection_ = Eigen::Vector3d::Zero();
 };

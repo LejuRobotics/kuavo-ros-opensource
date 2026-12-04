@@ -1,3 +1,4 @@
+from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -6,6 +7,11 @@ from humanoid_plan_arm_trajectory.srv import planArmTrajectoryBezierCurve, planA
 from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveCubicPoint
 from kuavo_msgs.srv import changeArmCtrlMode
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
+from utils.h12_log_serial import get_h12_log_channel_error
+from utils.h12_vr_launch_config import (
+    H12VrLaunchConfigError,
+    ensure_scheme_supports_ik_backend,
+)
 import time
 import signal
 import datetime
@@ -189,6 +195,11 @@ def send_wifi_info_to_serial(serial_device="/dev/H12_log_channel", baudrate=5760
     :param baudrate: 波特率
     :return: bool, 发送是否成功
     """
+    h12_log_error = get_h12_log_channel_error(serial_device)
+    if h12_log_error:
+        print("拒绝打开 H12 日志串口：{}".format(h12_log_error))
+        return False
+
     try:
         wifi_info = get_wifi_info()
         # 构造指定格式的数据
@@ -222,6 +233,11 @@ def _wifi_report_loop(serial_device, baudrate, interval=1.0):
     :param interval: 上报间隔（秒）
     """
     global _wifi_report_stop_event
+    h12_log_error = get_h12_log_channel_error(serial_device)
+    if h12_log_error:
+        print("拒绝启动 H12 WiFi 上报：{}".format(h12_log_error))
+        return
+
     ser = None
     try:
         ser = serial.Serial(serial_device, baudrate, timeout=1)
@@ -553,7 +569,12 @@ def print_state_transition(trigger, source, target) -> None:
 
 
 def launch_humanoid_robot(real_robot=True,calibrate=False):
-    
+    try:
+        ensure_scheme_supports_ik_backend("rl")
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
+
     robot_version = os.getenv('ROBOT_VERSION')
     print(f"current robot version: {robot_version}")
     subprocess.run(["tmux", "kill-session", "-t", HUMANOID_ROBOT_SESSION_NAME], 
@@ -569,7 +590,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
     
     # TODO: RL 有半身吗？
     # 通过读取kuavo.json文件，获取only_half_up_body参数，在launch_cmd中添加only_half_up_body:=true
-    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{'55' if robot_version == '57' else robot_version}", "kuavo.json")
+    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{robot_version}", "kuavo.json")
     if not os.path.exists(kuavo_json):
         print(f"Error: Could not find {kuavo_json}")
         raise Exception(f"Error: Could not find {kuavo_json}")
@@ -582,7 +603,8 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
     if rospy.has_param("h12_log_channel"):
         log_channel_status = rospy.get_param("h12_log_channel")
         if log_channel_status is True:
-            if os.path.exists("/dev/H12_log_channel"):
+            h12_log_error = get_h12_log_channel_error()
+            if not h12_log_error:
                 # 启动 WiFi 信息持续上报（1秒间隔）
                 start_wifi_info_report("/dev/H12_log_channel", baudrate=57600, interval=1.0)
 
@@ -590,7 +612,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
                 log_channel_cmd_end = "2>&1 | sed -u -e 's/\\x1b\\[[0-9;]*[mK]//g' -e 's/$/\\r/' | stdbuf -oL tee /dev/H12_log_channel"
                 launch_cmd = f"{log_channel_cmd_start} {launch_cmd} {log_channel_cmd_end}"
             else:
-                rospy.logerr("未检测到 /dev/H12_log_channel 设备文件，请确认已加载遥控器串口 udev 规则并连接设备。")
+                rospy.logerr("H12 日志串口校验失败：%s", h12_log_error)
 
     print(f"launch_cmd: {launch_cmd}")
     print("If you want to check the session, please run 'tmux attach -t humanoid_robot'")
@@ -624,10 +646,25 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
         raise Exception("Failed to start humanoid_robot")
         
 
+_vr_hand_handover = VrHandHandover()
+
+
+def _cleanup_vr_hand_process():
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+                   stderr=subprocess.DEVNULL)
+
+
+@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    print(f"`launch_cmd`: {LAUNCH_VR_REMOTE_CONTROL_CMD}")
+    try:
+        ensure_scheme_supports_ik_backend("rl")
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
+    launch_cmd = _vr_hand_handover.prepare(LAUNCH_VR_REMOTE_CONTROL_CMD)
+    print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [
         "tmux", "new-session",
         "-s", VR_REMOTE_CONTROL_SESSION_NAME, 
@@ -638,7 +675,7 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
-          {LAUNCH_VR_REMOTE_CONTROL_CMD}; exec bash'"
+          {launch_cmd}; exec bash'"
     ]
     subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
                   stderr=subprocess.DEVNULL) 
@@ -653,12 +690,14 @@ def start_vr_remote_control_callback(event):
                               capture_output=True)
     if result.returncode == 0:
         print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
+        _vr_hand_handover.activate()
         print_state_transition(trigger, source, "vr_remote_control")
     else:
         print("Failed to start vr_remote_control")
         raise Exception("Failed to create tmux session")
     
 
+@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")

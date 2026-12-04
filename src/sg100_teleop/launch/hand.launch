@@ -1,0 +1,22 @@
+<launch>
+  <arg name="sg100_init_retry" default="true" />
+  <arg name="sg100_init_retry_interval" default="5.0" />
+  <arg name="left_port" default="/dev/lefthand" />
+  <arg name="right_port" default="/dev/righthand" />
+  <arg name="baudrate" default="1000000" />
+  <arg name="start_driver" default="true" />
+  <!-- quest_velocity_ik starts the adapter when ee_type:=heiman. -->
+  <arg name="start_mapper_bridge" default="false" />
+  <group if="$(arg start_driver)">
+    <!-- Standalone hand-only entry; do not run beside the main hardware driver. -->
+    <include file="$(find motion_capture_ik)/launch/sg100_hand_control.launch">
+      <arg name="sg100_test_profile" value="true" />
+      <arg name="sg100_left_port" value="$(arg left_port)" />
+      <arg name="sg100_right_port" value="$(arg right_port)" />
+      <arg name="sg100_baudrate" value="$(arg baudrate)" />
+      <arg name="sg100_init_retry" value="$(arg sg100_init_retry)" />
+      <arg name="sg100_init_retry_interval" value="$(arg sg100_init_retry_interval)" />
+    </include>
+  </group>
+  <node pkg="sg100_teleop" type="sg100_mapper_bridge" name="sg100_mapper_bridge" if="$(arg start_mapper_bridge)" output="screen" required="true" />
+</launch>

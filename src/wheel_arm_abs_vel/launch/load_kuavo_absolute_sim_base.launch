@@ -14,7 +14,7 @@
   <param name="/controller_type" value="wheel_arm_abs_vel" />
   <param name="/cmd_truncation_enable" value="true" />
   <arg name="simulation_motor_servo" default="true" />
-  <param name="/absolute_simulation/motor_servo" value="$(arg simulation_motor_servo)" />
+    <param name="/absolute_simulation/motor_servo" value="$(arg simulation_motor_servo)" />
   <rosparam command="load" ns="/absolute_simulation" file="$(find wheel_arm_abs_vel)/config/simulation_servo.yaml" />
   <arg name="dynamics_backend" default="wbc" />
   <arg name="rnea_mode" default="full" />
@@ -39,15 +39,17 @@
   <arg name="use_sqp" default="true" doc="Use SQP if true, DDP if false" />
   <arg name="rviz" default="true" />
   <arg name="multiplot" default="false" />
+  <arg name="ee_type" default="auto" />
   <arg name="robot_version" default="$(optenv ROBOT_VERSION UNCONFIGURED_ROBOT_VERSION)" />
-  <param name="/absolute_velocity_ik/end_effector_contract" type="str" command="python3 $(find wheel_arm_abs_vel)/scripts/absolute_end_effector.py --config $(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json --ee-type=auto --machine-mode=false --contract-version=$(arg robot_version)" />
+  <arg name="simulation_robot_version" default="$(arg robot_version)" />
+  <param name="/absolute_velocity_ik/end_effector_contract" type="str" command="python3 $(find wheel_arm_abs_vel)/scripts/absolute_end_effector.py --config $(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json --ee-type=$(arg ee_type) --machine-mode=false --contract-version=$(arg robot_version)" />
   <include file="$(find wheel_arm_abs_vel)/launch/velocity_model_contract.launch">
     <arg name="robot_version" value="$(arg robot_version)" />
   </include>
   <!-- 设置VR控制参数 -->
   <arg name="use_vr_control" default="true" />
   <arg name="use_whole_body_ik_reference" default="true" />
-  <arg name="initialize_whole_body_ik_natural_pose" default="$(arg use_whole_body_ik_reference)" />
+  <arg name="initialize_whole_body_ik_natural_pose" default="false" doc="Legacy straight-arm simulation override; false uses the same startup pose as hardware" />
   <param name="use_vr_control" value="$(arg use_vr_control)" />
   <!-- Keep the operational 21-D q/dq/ddq adapter disabled until shadow
          development is explicitly promoted to actuator takeover. -->
@@ -55,10 +57,20 @@
   <param name="/vr_ik/velocity_ik_reference_topic" value="/whole_body_velocity_ik/reference" type="string" />
   <param name="/vr_ik/velocity_ik_reference_timeout_sec" value="0.05" type="double" />
   <param name="/vr_ik/wbc_arm_ddq_feedforward_gain" value="0.25" type="double" />
-  <!-- Simulation-only starting state: [lower body 4, left arm 7, right arm 7].
-         Keep the legacy wheel-arm zero lower-body pose and ready height from
-         fixed_base_18d.yaml while both arms hang naturally.  Trigger activation
-         is responsible for the bounded motion to the human hands. -->
+  <!-- Startup-only. enable_base_control subscribes to the joystick topic;
+       base_locked:=false is also required before those commands reach the wheels. -->
+  <arg name="enable_base_control" default="true" doc="Subscribe to /whole_body_velocity_ik/base_cmd_vel" />
+  <arg name="base_locked" default="true" doc="False releases joystick chassis commands when enable_base_control is true" />
+  <param name="/vr_ik/enable_base_control" value="$(arg enable_base_control)" type="bool" />
+  <param name="/base_locked" value="$(arg base_locked)" type="bool" />
+  <!-- Default to the controller's hardware startup pose, including qibeng
+         and custom preparation selection. Remove an old override when
+         relaunching under the same ROS master. The zero-pose experiment
+         remains explicit opt-in: [lower body 4, left arm 7, right arm 7]. -->
+  <group unless="$(arg initialize_whole_body_ik_natural_pose)" ns="/simulation_initial_lower_arm_joint_state" clear_params="true" />
+  <!-- MuJoCo and reference services wait for this controller-produced value.
+       A value left by the previous launch would bypass that startup barrier. -->
+  <group ns="/robot_init_state_param" clear_params="true" />
   <group if="$(arg initialize_whole_body_ik_natural_pose)">
     <rosparam param="/simulation_initial_lower_arm_joint_state">
         [0.0, 0.0, 0.0, 0.0,
@@ -72,6 +84,14 @@
     <arg name="rviz" value="$(arg rviz)" />
     <arg name="rvizconfig" default="$(find humanoid_wheel_interface_ros)/rviz/mobile_manipulator.rviz" />
   </include>
+  <!-- Re-apply explicit contract parameters after version manager and nested configs. -->
+  <param name="/robot_version" value="$(arg robot_version)" type="int" />
+  <param name="/urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/taskFile" value="$(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info" />
+  <param name="/kuavo_configuration" textfile="$(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json" />
+  <param name="/referenceFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/reference.info" />
+  <param name="/gaitCommandFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/gait.info" />
+  <param name="/dynamicQrFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/mpc/dynamic_qr.info" />
   <!-- The URDF model of the robot -->
   <arg name="urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
   <param name="gaitCommandFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/gait.info" />
@@ -223,4 +243,14 @@
     <arg name="head_control_mode" value="track_hand" />
     <arg name="head_track_target" value="$(arg head_track_target)" />
   </include>
+  <!-- Final version-scoped assets must win over parameters from nested legacy launches. -->
+  <param name="/robot_version" value="$(arg robot_version)" type="int" />
+  <param name="/urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/taskFile" value="$(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info" />
+  <param name="/robot_description" textfile="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/legged_robot_scene_param" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/xml/scene.xml" />
+  <param name="/kuavo_configuration" textfile="$(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json" />
+  <param name="/referenceFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/reference.info" />
+  <param name="/gaitCommandFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/gait.info" />
+  <param name="/dynamicQrFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/mpc/dynamic_qr.info" />
 </launch>

@@ -32,14 +32,49 @@ class LaunchModelTest(unittest.TestCase):
             for field, expected in [('sg100_kp', 2.0), ('sg100_kd', 0.04), ('sg100_output_limit', 0.35)]:
                 self.assertEqual(cfg.params['/'+field].value, expected)
 
+    def test_shared_scripts_are_the_only_ros_node_candidates(self):
+        from roslib.packages import find_node
+
+        for name in ('ik_ros_velocity.py', 'absolute_end_effector.py'):
+            with self.subTest(name=name):
+                candidates = [Path(path).resolve()
+                              for path in find_node('wheel_arm_abs_vel', name)]
+                self.assertEqual(candidates, [PACKAGE / 'scripts' / name])
+
     def test_shared_model_contract_matches_both_entries(self):
         import json
-        for version in (62, 63, 210062, 310062, 400062):
+        for version in (62, 63, 210062, 310062, 400062, 410062, 410063):
             real = self.load('load_kuavo_real_velocity_ik.launch', ['robot_version:=' + str(version)])
             quest = self.load('quest_velocity_ik.launch', ['robot_version:=' + str(version)])
             key = '/whole_body_velocity_ik/model_contract_json'
             self.assertEqual(json.loads(real.params[key].value), json.loads(quest.params[key].value))
             self.assertEqual(json.loads(real.params[key].value)['robot_version'], version)
+
+    def test_v4_quest_velocity_profile_and_model(self):
+        import json
+        for version in (410062, 410063):
+            with self.subTest(version=version):
+                cfg = self.load('quest_velocity_ik.launch', ['robot_version:=' + str(version)])
+                params = {key: value.value for key, value in cfg.params.items()}
+                self.assertEqual(params['/vr_cmd_vel/linear_scale_x'], 0.4)
+                self.assertEqual(params['/vr_cmd_vel/linear_scale_y'], 0.4)
+                self.assertEqual(params['/vr_cmd_vel/angular_scale_z'], 0.45)
+                self.assertEqual(params['/humanoid_quest_control_with_arm/robot_version'], version)
+                contract = json.loads(params['/whole_body_velocity_ik/model_contract_json'])
+                self.assertEqual(contract['robot_version'], version)
+                self.assertEqual(contract['velocity_ik_urdf'],
+                                 f'biped_s{version}/urdf/biped_s{version}.urdf')
+                config = json.loads(Path(contract['config_path']).read_text())
+                self.assertEqual(config['EndEffectorType'], ['heiman', 'heiman'])
+
+    def test_v4_real_startup_keeps_existing_restart_policy(self):
+        for version, restart in ((400062, True), (400063, False),
+                                 (410062, True), (410063, False)):
+            with self.subTest(version=version):
+                cfg = self.load('load_kuavo_real_velocity_ik.launch',
+                                ['robot_version:=' + str(version)])
+                self.assertEqual(any(n.name == 'restart_urobot_service' for n in cfg.nodes),
+                                 restart)
 
     def test_port_parameters_are_shared_and_explicit(self):
         for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
@@ -94,6 +129,19 @@ class LaunchModelTest(unittest.TestCase):
                 self.assertEqual(cfg.params['/absolute_velocity_ik/use_controller_startup_arm_pose'].value,
                                  enabled)
 
+    def test_controller_end_effector_override_reaches_real_and_sim(self):
+        import json
+        for entry, real, extra in [('load_kuavo_real_velocity_ik.launch', True, []),
+                                   ('load_kuavo_mujoco_velocity_ik.launch', False, []),
+                                   ('control.launch', True, ['controller_type:=wheel_arm_abs_vel', 'real:=true']),
+                                   ('control.launch', False, ['controller_type:=wheel_arm_abs_vel', 'real:=false'])]:
+            for requested, expected in [('auto', 'heiman'), ('lejuclaw', 'lejuclaw')]:
+                with self.subTest(entry=entry, requested=requested):
+                    cfg = self.load(entry, extra + ['robot_version:=410062', 'ee_type:=' + requested])
+                    contract = json.loads(cfg.params['/absolute_velocity_ik/end_effector_contract'].value)
+                    self.assertEqual(contract['types'], [expected, expected])
+                    self.assertEqual(contract['real'], real)
+
     def test_private_sim_motor_servo_and_rollback(self):
         cfg = self.load("load_kuavo_mujoco_velocity_ik.launch", ["robot_version:=62"])
         self.assertEqual(cfg.params["/dynamics_backend"].value, "rnea")
@@ -114,7 +162,7 @@ class LaunchModelTest(unittest.TestCase):
         import json
         import shlex
         import subprocess
-        for version in (62, 63, 210062, 310062, 400062):
+        for version in (62, 63, 210062, 310062, 400062, 410062, 410063):
             config = PACKAGE.parent / "kuavo_assets" / "config" / ("kuavo_v%d" % version) / "kuavo.json"
             expected = json.loads(config.read_text())["EndEffectorType"][0]
             for entry in ("quest_velocity_ik.launch", "pico_velocity_ik.launch"):
@@ -133,9 +181,6 @@ class LaunchModelTest(unittest.TestCase):
                             command = shlex.split(bridge[0].args)
                             command.remove("--bridge")  # Read-only resolver: never launch a bridge in a test.
                             self.assertIn('--machine-mode=auto', command)
-                            # This case checks the model-config fallback, without
-                            # a ROS master. Machine inventory has its own suite.
-                            command[command.index('--machine-mode=auto')] = '--machine-mode=false'
                             result = subprocess.run(["/usr/bin/python3",
                                 str(PACKAGE/"scripts/absolute_end_effector.py")] + command,
                                 capture_output=True, text=True, check=True)
@@ -202,7 +247,8 @@ class LaunchModelTest(unittest.TestCase):
                 self.load('load_kuavo_mujoco_velocity_ik.launch', [])
 
     def test_real_manager_version_overrides_missing_or_stale_environment(self):
-        for version in (62, 63, 210062, 310062, 400062):
+        import json
+        for version in (62, 63, 210062, 310062, 400062, 410062, 410063):
             for inherited in (None, "", "40", "invalid"):
                 for entry, extra in (
                     ("load_kuavo_real_velocity_ik.launch", []),
@@ -219,6 +265,14 @@ class LaunchModelTest(unittest.TestCase):
                         self.assertEqual(managers[0].args, "manager")
                         self.assertEqual(dict(managers[0].env_args)["ROBOT_VERSION"], str(version))
                         self.assertEqual(int(cfg.params["/robot_version"].value), version)
+                        params = {key: value.value for key, value in cfg.params.items()}
+                        self.assertTrue(params["/urdfFile"].endswith(
+                            "/biped_s{0}/urdf/biped_s{0}.urdf".format(version)))
+                        self.assertTrue(params["/taskFile"].endswith(
+                            "/kuavo_s{0}/task.info".format(version)))
+                        self.assertEqual(json.loads(params["/kuavo_configuration"]),
+                                         json.loads((PACKAGE.parent / "kuavo_assets/config" /
+                                                     ("kuavo_v%d" % version) / "kuavo.json").read_text()))
 
     def test_s62_and_s63_entries(self):
         for version in (62, 63, 210062, 310062, 400062):

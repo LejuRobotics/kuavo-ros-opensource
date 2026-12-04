@@ -2,6 +2,8 @@
 #define VELOCITY_IK_OFFLINE_TEST
 #include "../src/pinocchio_velocity_ik_node.cpp"
 #include <iostream>
+#include <type_traits>
+#include <ros/callback_queue.h>
 #include <ros/serialization.h>
 struct VelocityIkOfflineTest {
  using Node=PinocchioVelocityIk;
@@ -14,8 +16,13 @@ struct VelocityIkOfflineTest {
   require(input && size>0 && size<1000000,"bad offline bag message length");
   std::vector<uint8_t> bytes(size);input.read(reinterpret_cast<char*>(bytes.data()),size);
   require(bool(input),"truncated offline bag message");
-  ros::serialization::IStream stream(bytes.data(),size);
-  auto message=boost::make_shared<M>();ros::serialization::deserialize(stream,*message);return message;
+  // Old raw target fixtures ended just before the trailing knee_leg_hold flag.
+  const bool is_target = std::is_same<M, Msg>::value;
+  if (is_target) bytes.push_back(0);
+  ros::serialization::IStream stream(bytes.data(),bytes.size());
+  auto message=boost::make_shared<M>();ros::serialization::deserialize(stream,*message);
+  require(stream.getLength() <= (is_target ? 1u : 0u), "unexpected offline message length");
+  return message;
  }
  static void replayBag(Node& n,const std::string& path,double lag) {
   std::ifstream input(path,std::ios::binary);
@@ -105,11 +112,50 @@ struct VelocityIkOfflineTest {
   }
   std::cout<<"PASS arm/lower boundary numerical seams and material overrun rejection\n";
  }
+ // Exercise the QP with nonzero error and feedforward even on the held axes.
+ // An integration test on a correctly clamped target alone cannot detect a nonzero held row.
+ static void checkTorsoTaskRows(Node& n) {
+   const int dof = n.decisionDofCount();
+   Node::SolverRequest request;
+   auto& intent = request.target.body_intent;
+   intent.torso_valid = true;
+   const Eigen::Vector3d mismatch(.15, .20, .09);
+   intent.desired_torso_feature = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_);
+   intent.desired_torso_feature.tail<3>() += mismatch;
+   intent.desired_torso_velocity.tail<3>().setConstant(.1);
+   request.input_budget = request.acquisition_blend = 1.;
+   for (bool position_hold : {false, true}) {
+     for (bool knee_hold : {false, true}) {
+       request.target.torso_position_hold = position_hold;
+       request.target.knee_leg_hold = knee_hold;
+       DecisionMatrix jacobian, hessian = DecisionMatrix::Zero(dof, dof);
+       DecisionVector velocity, gradient = DecisionVector::Zero(dof);
+       bool root_active;
+       double error, base_error;
+       require(n.calculateBodyTaskTerms(request, n.reference_q_, &jacobian, &velocity, &hessian,
+                                        &gradient, &error, &base_error, &root_active), "invalid torso task");
+       Eigen::Vector3d expected = mismatch;
+       if (position_hold || knee_hold) expected(0) = 0.;
+       if (position_hold) expected(1) = 0.;
+       for (int axis = 0; axis < 3; ++axis) {
+         const bool active = expected(axis) != 0.;
+         require((jacobian.row(axis).norm() > 1.e-12) == active &&
+                 (std::abs(velocity(axis)) > 1.e-12) == active, "incorrect Jacobian or velocity clutch");
+       }
+       require(std::abs(error - expected.norm()) < 1.e-12, "torso error included a held task axis");
+     }
+   }
+ }
  static void run(Node& n,const std::string& scenario){
   n.reference_q_=n.preparation_position_;n.reference_dq_.setZero();n.reference_ddq_.setZero();
   // Locked means current pose, not the configured ready pose.
   const int knee=n.lowerBodyDecisionIndex(1);
   n.reference_q_(knee)=std::clamp(n.reference_q_(knee)+.03,n.joint_safe_lower_(knee),n.joint_safe_upper_(knee));
+  if (scenario == "knee_leg_lock") {
+    n.reference_q_(n.lowerBodyDecisionIndex(0)) = .18;
+    n.reference_q_(n.lowerBodyDecisionIndex(1)) = -.38;
+    n.reference_q_(n.lowerBodyDecisionIndex(2)) = .20;
+  }
   const bool full_reset=scenario.rfind("reset_",0)==0;
   if(full_reset) {
    for(int i:n.dof_layout_.decisionIndices(DofGroup::kLowerBody)) {
@@ -182,6 +228,102 @@ struct VelocityIkOfflineTest {
    p.position.x=pose.translation().x();p.position.y=pose.translation().y();p.position.z=pose.translation().z();
    const Eigen::Quaterniond q(pose.rotation().matrix());p.orientation.x=q.x();p.orientation.y=q.y();p.orientation.z=q.z();p.orientation.w=q.w();
   }
+  if (scenario=="torso_orientation") {
+    constexpr double deg=M_PI/180.;
+    m->torso_control_enabled=true;
+    n.session_anchor_.valid=true;
+    int frame=0;
+    auto observe=[&](double roll,double pitch,double yaw) {
+      const Eigen::Quaterniond chest=
+          Eigen::AngleAxisd(yaw,Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(pitch,Eigen::Vector3d::UnitY()) *
+          Eigen::AngleAxisd(roll,Eigen::Vector3d::UnitX()) * rot;
+      m->chest_pose.orientation=n.toPose(Eigen::Vector3d::Zero(),chest).orientation;
+      m->header.seq=++frame;m->header.stamp.fromSec(100.+frame*.01);
+      m->mapper_publish_stamp=ros::Time::now();
+      // Acquisition-time estimates may jitter backwards even for a newer
+      // source stamp. They must not discard a valid orientation observation.
+      m->source_relative_age=frame%2?.001:0.;
+      n.targetCallback(m);
+      require(n.target_.valid,"orientation callback rejected a valid source frame");
+    };
+    for(double roll:{0.,15.*deg,-20.*deg}) {
+      ++m->body_coordinate_epoch;
+      observe(roll,0.,179.*deg);
+      require(n.captureSessionBodyAnchor(n.target_,n.reference_q_,false),"orientation anchor capture failed");
+      const auto robot_anchor=n.session_body_anchor_.robot_torso_feature;
+      const auto human_anchor=n.session_body_anchor_.human.torso_orientation.rpy;
+      for(int i=0;i<=2400;++i) {
+        const double pitch=(i<=1200?i:2400-i)*.1*deg;
+        observe(roll,pitch,179.*deg);
+        const auto intent=n.calculateBodyIntent(n.target_);
+        require(intent.torso_valid,"continuous torso intent became invalid");
+        const double yaw_command=intent.desired_torso_feature(3)-robot_anchor(3);
+        if(std::abs(roll)<1e-12)
+          require(std::abs(yaw_command)<1e-8,"pure bow commanded waist yaw");
+        else
+          require(std::abs(yaw_command)<n.torso_yaw_gain_*(std::abs(roll)+5.*deg),
+                  "pure bow yaw followed the singular roll split");
+        require(std::abs(intent.desired_torso_feature(2)-robot_anchor(2)-n.torso_pitch_gain_*pitch)<1e-8,
+                "pitch folded back across 90 degrees");
+        require(intent.desired_torso_velocity.allFinite(),"singular torso feedforward");
+        require((n.session_body_anchor_.human.torso_orientation.rpy-human_anchor).norm()<1e-12,
+                "orientation continuation moved the fixed human anchor");
+        const auto repeated=n.calculateBodyIntent(n.target_);
+        require((repeated.desired_torso_feature-intent.desired_torso_feature).norm()<1e-12,
+                "repeated solver read advanced the orientation state");
+      }
+      for(int i=0;i<=1100;++i)observe(roll,i*.1*deg,179.*deg);
+      for(int i=1;i<=600;++i)observe(roll,110.*deg,(179.+i*.1)*deg);
+      const auto turned=n.calculateBodyIntent(n.target_);
+      const Eigen::Matrix3d turned_rotation=
+          (Eigen::AngleAxisd((179.+60.)*deg,Eigen::Vector3d::UnitZ())*
+           Eigen::AngleAxisd(110.*deg,Eigen::Vector3d::UnitY())*
+           Eigen::AngleAxisd(roll,Eigen::Vector3d::UnitX())).toRotationMatrix();
+      const double turned_yaw=velocity_ik::ContinuousTorsoOrientation::nearest(
+          velocity_ik::torsoHeading(turned_rotation).yaw, human_anchor.z());
+      require(std::abs(turned.desired_torso_feature(3)-robot_anchor(3)-
+                       n.torso_yaw_gain_*(turned_yaw-human_anchor.z()))<1e-6,
+              "turning while bent or crossing yaw wrap lost its absolute gain");
+      const auto before=n.target_.body.torso_orientation;
+      m->arm_hold=true;++m->arm_operation_seq;
+      n.targetCallback(m);  // A same-stamp X+B packet is authority, not a new pose.
+      require(n.target_.arm_hold,"X+B operation was rejected");
+      require(n.target_.body.torso_orientation.source_time==before.source_time &&
+              (n.target_.body.torso_orientation.rpy-before.rpy).norm()<1e-12,
+              "lifecycle-only packet advanced orientation history");
+      m->chest_valid=false;
+      m->header.seq=++frame;m->header.stamp.fromSec(100.+frame*.01);
+      m->mapper_publish_stamp=ros::Time::now();
+      n.targetCallback(m);
+      require(n.target_.body.torso_orientation.source_time==before.source_time,
+              "cached invalid-body frame renewed orientation history");
+      m->chest_valid=true;
+      m->control_valid=false;
+      m->header.seq=++frame;m->header.stamp.fromSec(100.+frame*.01);
+      n.targetCallback(m);
+      require(!n.target_.valid &&
+              n.target_.body.torso_orientation.source_time==before.source_time,
+              "invalid contract renewed or discarded the orientation branch");
+      m->control_valid=true;
+      ++m->generation;m->arm_hold=false;++m->arm_operation_seq;
+      observe(roll,110.*deg,239.*deg);
+      require((n.target_.body.torso_orientation.rpy-before.rpy).norm()<1e-8,
+              "generation change inverted the retained orientation branch");
+      require(n.captureSessionBodyAnchor(n.target_,n.reference_q_,false),"X+A-style recapture failed");
+      const auto recaptured=n.calculateBodyIntent(n.target_);
+      require((recaptured.desired_torso_feature-n.session_body_anchor_.robot_torso_feature).norm()<1e-8,
+              "new absolute anchor retained old motion");
+    }
+    ++m->body_coordinate_epoch;
+    observe(0.,0.,-30.*deg);
+    require(std::abs(n.target_.body.torso_orientation.rpy.z()+30.*deg)<1e-8 &&
+            n.target_.body.torso_orientation.pitch_yaw_rate.norm()<1e-8,
+            "new coordinate epoch retained old orientation history");
+    std::cout<<"PASS production callback/absolute torso intent: deep bow, side lean, "
+             <<"turning, fixed anchor, repeated reads, X+B/generation and coordinate reset\n";
+    return;
+  }
   int tick=0;
   bool publish_target=true;
   auto step=[&]{
@@ -201,6 +343,173 @@ struct VelocityIkOfflineTest {
    require(!n.dynamic_fault_latched_,"dynamic fault");require(!n.reference_tracking_fault_latched_,"tracking fault");
    require(maxAbs(n.reference_q_-q-.001*(v+n.reference_dq_))<1e-8,"integration mismatch");
   };
+  if (scenario == "knee_leg_lock") {
+    const int knee = n.lowerBodyDecisionIndex(0), leg = n.lowerBodyDecisionIndex(1);
+    const int pitch = n.lowerBodyDecisionIndex(2), yaw = n.lowerBodyDecisionIndex(3);
+    checkTorsoTaskRows(n);
+    using Shadow = wheel_arm_abs_vel::VelocityIkShadow;
+    Shadow::ConstPtr diagnostic;
+    ros::CallbackQueue queue;
+    ros::NodeHandle observer;
+    observer.setCallbackQueue(&queue);
+    const auto sub = observer.subscribe<Shadow>(n.reference_pub_.getTopic(), 1,
+        [&](const Shadow::ConstPtr& msg) { diagnostic = msg; });
+    n.diagnostics_async_ = false;
+    auto run_ticks = [&](int count) { for (int i = 0; i < count; ++i) step(); };
+    auto permission = [&](bool enabled, bool position_hold, bool knee_leg_hold) {
+      m->torso_control_enabled = enabled;
+      m->torso_position_hold = position_hold;
+      m->knee_leg_hold = knee_leg_hold;
+      ++m->torso_operation_seq;
+    };
+    auto lower_pair = [&](const DecisionVector& q) { return Eigen::Vector2d(q[knee], q[leg]); };
+    permission(true, false, false);
+    for (int i = 0; i < 1500 && (n.unlock_phase_ != Node::UnlockPhase::Done || !n.torso_control_requested_); ++i)
+      step();
+    require(n.unlock_phase_ == Node::UnlockPhase::Done && n.torso_control_requested_, "torso follow was not ready");
+    m->chest_pose.position.z += .08;
+    run_ticks(75);
+    const auto moving = lower_pair(n.reference_dq_);
+    require(moving.cwiseAbs().minCoeff() > 1.e-4, "both folding joints must be moving before locking");
+
+    const auto old = boost::make_shared<Msg>(*m);
+    permission(true, false, true);
+    n.targetCallback(m);  // An operator can change permissions between two skeleton frames.
+    require(n.target_.knee_leg_hold, "same-stamp knee lock was discarded");
+    n.targetCallback(old);
+    old->torso_operation_seq = m->torso_operation_seq;
+    n.targetCallback(old);
+    require(n.target_.knee_leg_hold, "late or contradictory packet undid the knee lock");
+    auto speed = moving.cwiseAbs().eval();
+    for (int i = 0; i < 200; ++i) {
+      step();
+      const auto next = lower_pair(n.reference_dq_).cwiseAbs().eval();
+      require((next - speed).maxCoeff() < 1.e-7, "locked folding joints accelerated");
+      speed = next;
+    }
+    require(speed.maxCoeff() < 1.e-7, "folding joints failed to stop");
+    const auto stopped = n.reference_q_.eval();
+    double drift = 0.;
+    auto track_locked = [&](int count) {
+      for (int i = 0; i < count; ++i) {
+        step();
+        drift = std::max(drift, (lower_pair(n.reference_q_) - lower_pair(stopped)).cwiseAbs().maxCoeff());
+      }
+    };
+    track_locked(500);  // Settle the earlier height command with both joints locked.
+    const double level_pitch = n.reference_q_[pitch];
+    m->chest_pose.position.z -= .15;
+    track_locked(500);
+    queue.callAvailable();
+    require(diagnostic && diagnostic->valid && diagnostic->target_seq + 40 >= m->header.seq,
+            "missing live torso-error diagnostic after the squat");
+    const double squat_error = diagnostic->torso_task_error;
+    const double squat_pitch = std::abs(n.reference_q_[pitch] - level_pitch);
+    const auto feature = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_);
+    const double height_error = std::abs(n.torso_reference_.p(0) - feature(1));
+    const double held_height_speed = std::abs(n.torso_reference_.v(0));
+
+    auto set_orientation = [&](double chest_pitch, double chest_yaw) {
+      const Eigen::Quaterniond q = Eigen::AngleAxisd(chest_yaw, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(chest_pitch, Eigen::Vector3d::UnitY()) * rot;
+      m->chest_pose.orientation = n.toPose(Eigen::Vector3d::Zero(), q).orientation;
+    };
+    const auto before_turn = n.reference_q_.eval();
+    set_orientation(.10, .18);
+    m->left_tcp_pose.position.x += .04;
+    m->right_tcp_pose.position.x += .04;
+    track_locked(650);
+    const auto turned = n.reference_q_.eval();
+    require(turned[pitch] - before_turn[pitch] > .01 && turned[yaw] - before_turn[yaw] > .01,
+            "locked folding joints blocked waist pitch or yaw");
+    require(armMax(n, turned - before_turn) > .001, "knee lock blocked arm following");
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,1.,1.}}, "wrong follow permissions");
+
+    permission(true, true, true);
+    track_locked(250);
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,0.,1.}}, "yaw-only bypassed");
+    const double held_pitch = n.reference_q_[pitch], initial_yaw = n.reference_q_[yaw];
+    set_orientation(.29, .29);
+    track_locked(550);
+    require(std::abs(n.reference_q_[pitch] - held_pitch) < 1.e-7 &&
+            n.reference_q_[yaw] - initial_yaw > .02, "position lock failed to isolate pitch from live yaw");
+    const double height_offset = n.session_body_anchor_.position_resume_offset(0);
+    permission(true, false, true);  // Pitch resumes; height remains held.
+    double pitch_release_drift = 0.;
+    for (int i = 0; i < 200; ++i) {
+      track_locked(1);
+      pitch_release_drift = std::max(pitch_release_drift, std::abs(n.reference_q_[pitch] - held_pitch));
+    }
+    const bool height_anchor_unchanged = n.session_body_anchor_.position_resume_offset(0) == height_offset;
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,1.,1.}}, "pitch did not resume");
+    const double pitch_offset = n.session_body_anchor_.position_resume_offset(1);
+    // Height changes again after the pitch-only release. Its own unlock must discard this history.
+    m->chest_pose.position.z -= .09;
+    track_locked(450);
+    const auto released = lower_pair(n.reference_q_);
+    permission(true, false, false);  // Keep every human pose unchanged from the very first unlocked tick.
+    double release_drift = 0.;
+    for (int i = 0; i < 200; ++i) {
+      step();
+      release_drift = std::max(release_drift, (lower_pair(n.reference_q_) - released).cwiseAbs().maxCoeff());
+    }
+    std::cout << "clutch measurements: locked_drift_rad=" << drift << " squat_pitch_rad=" << squat_pitch
+              << " torso_task_error=" << squat_error << " shaped_height_error_m=" << height_error
+              << " pitch_release_drift_rad=" << pitch_release_drift
+              << " stationary_unlock_peak_rad=" << release_drift << std::endl;
+    require(height_anchor_unchanged, "releasing pitch changed the locked height anchor");
+    require(n.session_body_anchor_.position_resume_offset(1) == pitch_offset,
+            "releasing height changed the live pitch anchor");
+    require(drift < 1.e-7 && squat_pitch < 1.e-4, "height input displaced locked joints or waist pitch");
+    require(squat_error < 1.e-4 && height_error < 1.e-7 && held_height_speed < 1.e-9,
+            "held height accumulated in the shaper or the published torso task error");
+    require(pitch_release_drift < 1.e-5, "waist pitch caught up with a historical rotation on release");
+    require(release_drift < 1.e-5, "folding joints chased the historical height on release");
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{1.,1.,1.,1.}},
+            "unlock failed to restore all four permissions");
+    const auto before_lift = lower_pair(n.reference_q_);
+    const double old_height = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_)(1);
+    m->chest_pose.position.z += .06;
+    for (int i = 0; i < 250; ++i) {
+      const auto old_speed = lower_pair(n.reference_dq_);
+      step();
+      const auto delta_speed = (lower_pair(n.reference_dq_) - old_speed).cwiseAbs().eval();
+      require((delta_speed - n.dt_ * lower_pair(n.acceleration_limit_)).maxCoeff() < 1.e-7,
+              "new height command exceeded folding joint acceleration limits");
+    }
+    const auto release_motion = (lower_pair(n.reference_q_) - before_lift).eval();
+    const double lift = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_)(1) - old_height;
+    require(lift > .005 && release_motion.cwiseAbs().minCoeff() > 1.e-4 && release_motion.cwiseAbs().maxCoeff() > .01,
+            "new height command did not restore folding-joint following");
+    // Release height during live angular motion as well: neither angular shaper may be reseeded.
+    permission(true, false, true);
+    for (int i = 1; i <= 150; ++i) {
+      set_orientation(.29 + .0004 * i, .29 + .0006 * i);
+      step();
+    }
+    const auto angular_speed = n.torso_reference_.v.tail<2>().eval();
+    require(angular_speed.minCoeff() > .05, "fixture did not establish live pitch and yaw");
+    permission(true, false, false);
+    set_orientation(.29 + .0004 * 151, .29 + .0006 * 151);
+    step();
+    require((n.torso_reference_.v.tail<2>() - angular_speed).cwiseAbs().maxCoeff() < .01,
+            "height release interrupted live pitch or yaw");
+
+    permission(false, false, true);
+    step();
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,0.,0.}}, "torso lock bypassed");
+    m->control_state = Msg::CONTROL_PREPARE;
+    ++m->generation;
+    for (int i = 0; i < 6000 && !n.preparation_complete_; ++i) step();
+    require(n.preparation_complete_ && lowerMax(n, n.reference_q_ - n.preparation_position_) <=
+            n.preparation_lower_position_tolerance_, "knee lock blocked explicit full-body reset");
+    std::cout << "PASS knee/leg lock: initial_dq=" << moving.transpose()
+              << " released_delta_rad=" << release_motion.transpose()
+              << " new_height_response_m=" << lift
+              << " waist_pitch_yaw_rad=" << turned[pitch] - before_turn[pitch] << ' '
+              << turned[yaw] - before_turn[yaw] << " reset=complete" << std::endl;
+    return;
+  }
   if (scenario == "xa_close_return") {
     // The first seed is the frozen command in the 17:39:17 bag, with
     // 8.84 mm model clearance. The second is the former 6 mm rejection
@@ -492,6 +801,11 @@ struct VelocityIkOfflineTest {
 int main(int argc,char**argv){ros::init(argc,argv,"torso_permission_test",ros::init_options::NoSigintHandler);
  ros::NodeHandle p("~");p.setParam("robot_version",argc>1?std::stoi(argv[1]):62);p.setParam("enable_natural_hang_bootstrap",false);
  try{PinocchioVelocityIk n;VelocityIkOfflineTest::boundarySeams(n);
-  if(argc>4 && std::string(argv[2])=="bag_replay")VelocityIkOfflineTest::replayBag(n,argv[3],std::stod(argv[4]));
-  else VelocityIkOfflineTest::run(n,argc>2?argv[2]:"normal");
+  const std::string scenario = argc > 2 ? argv[2] : "normal";
+  if (scenario == "bag_replay") {
+    VelocityIkOfflineTest::require(argc == 5, "bag_replay requires an input file and a feedback lag");
+    VelocityIkOfflineTest::replayBag(n, argv[3], std::stod(argv[4]));
+  } else {
+    VelocityIkOfflineTest::run(n, scenario);
+  }
  }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

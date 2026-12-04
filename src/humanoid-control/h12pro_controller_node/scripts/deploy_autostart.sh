@@ -217,21 +217,51 @@ else
   sudo ./creat_remote_udev_rule.sh
 fi
 
+cleanup_h12_log_rule() {
+    local rule_target="/etc/udev/rules.d/99-H12_log_serial.rules"
+    local log_link="/dev/H12_log_channel"
+    local old_target=""
+
+    echo "清理旧 H12 日志串口规则和链接..."
+    if [ -f "$rule_target" ]; then
+        sudo rm -f "$rule_target"
+        echo "已删除旧规则：$rule_target"
+    else
+        echo "旧规则不存在，无需删除。"
+    fi
+
+    # 只删除旧规则创建的软链接，绝不删除底层 ttyUSB 设备。
+    if [ -L "$log_link" ]; then
+        old_target="$(readlink -f "$log_link" 2>/dev/null || true)"
+        sudo rm -f "$log_link"
+        echo "已删除旧链接：$log_link -> $old_target"
+    else
+        echo "旧 H12 日志链接不存在，无需删除。"
+    fi
+
+    # 只 reload，不做全局 udev trigger。
+    sudo udevadm control --reload-rules
+}
+
 while true; do
-    echo "是否需要加载遥控器查看 log 使用串口的 udev 规则？确认有接线才可以使用。(y/n): "
+    echo "是否启用 H12 日志串口？(y=检测并安装规则，n=禁用并删除旧规则) (y/n): "
     read -r load_h12_log_channel
     if [[ "$load_h12_log_channel" == "y" || "$load_h12_log_channel" == "Y" ]]; then
-        if ls /dev | grep H12_log_channel; then
-            echo "遥控器设备文件已存在，无需加载规则。"
+        # 先清理旧规则，确保检测失败时也不会留下可误匹配 IMU 的历史规则。
+        cleanup_h12_log_rule
+        echo "正在检测并安装 H12 日志串口规则..."
+        cd "$SCRIPT_DIR"
+        sudo chmod +x load_h12_log_serial_rule.sh
+        if sudo ./load_h12_log_serial_rule.sh; then
+            echo "H12 日志串口规则安装完成。"
         else
-            echo "正在加载遥控器 udev 规则..."
-            cd $SCRIPT_DIR
-            sudo chmod +x load_h12_log_serial_rule.sh
-            sudo ./load_h12_log_serial_rule.sh                        
+            echo "未检测到有效的独立 H12 日志串口，不安装规则。"
+            echo "系统保持无 H12 日志规则状态，不影响 IMU。"
         fi
         break
     elif [[ "$load_h12_log_channel" == "n" || "$load_h12_log_channel" == "N" ]]; then
-        echo "跳过加载遥控器 udev 规则。"
+        echo "不启用 H12 日志串口，清理旧规则。"
+        cleanup_h12_log_rule
         break
     else
         echo "输入无效，请输入 y 或 n。"
@@ -281,6 +311,97 @@ esac
 
 echo "楼梯建图相机类型: $STAIR_DETECTION_CAMERA"
 
+# ik_backend 写到用户覆盖文件。启动控制器和进入 VR 时都读它，
+# 不把后端选择只烘焙进 systemd，避免改 yaml 后必须重新部署。
+USER_VR_CONFIG="$HOME/.config/lejuconfig/h12_vr_launch.yaml"
+write_user_vr_field() {
+    local key="$1"
+    local value="$2"
+    local comment="$3"
+    mkdir -p "$(dirname "$USER_VR_CONFIG")"
+    if [ -f "$USER_VR_CONFIG" ] && grep -q "^${key}:" "$USER_VR_CONFIG"; then
+        sed -i "s|^${key}:.*|${key}: ${value}|" "$USER_VR_CONFIG"
+    elif [ -f "$USER_VR_CONFIG" ]; then
+        printf '\n# %s\n%s: %s\n' "$comment" "$key" "$value" >> "$USER_VR_CONFIG"
+    else
+        cat > "$USER_VR_CONFIG" <<EOF
+# 由 deploy_autostart.sh 写入。缺省字段沿用包内 config/h12_vr_launch.yaml。
+# ${comment}
+${key}: ${value}
+EOF
+    fi
+    echo "已写入 ${key}: ${value} -> $USER_VR_CONFIG"
+}
+
+while true; do
+    echo "请选择 VR 遥操 IK 后端（写入 h12_vr_launch.yaml 的 ik_backend）："
+    echo "1. Drake IK（launch_quest3_ik，默认绝对式）"
+    echo "2. 全身速度 IK（quest_velocity_ik；轮臂控制器改为 load_kuavo_real_velocity_ik）"
+    echo -n "请选择 (默认为 Drake IK，直接回车选择默认): "
+    read -r ik_backend_choice
+    case "$ik_backend_choice" in
+        2)
+            IK_BACKEND=velocity
+            echo "已选择: 全身速度 IK"
+            break
+            ;;
+        1|"")
+            IK_BACKEND=drake
+            echo "已选择: Drake IK"
+            break
+            ;;
+        *)
+            echo "输入无效，请输入 1 或 2，直接回车默认 Drake IK。"
+            ;;
+    esac
+done
+
+if [ "$IK_BACKEND" = "velocity" ] && [ "$KUAVO_CONTROL_SCHEME" = "rl" ]; then
+    echo ""
+    echo "[错误] 全身速度 IK 不能与 rl 控制方案同时使用。"
+    echo "       rl 没有 load_kuavo_real_velocity_ik 这条控制器。"
+    echo "       请重新运行本脚本，控制方案选 1 (ocs2) 或 3 (multi)，或 IK 后端选 1 (Drake)。"
+    exit 1
+fi
+
+write_user_vr_field "ik_backend" "$IK_BACKEND" "遥操 IK 后端: drake 或 velocity"
+
+if [ "$IK_BACKEND" = "velocity" ]; then
+    while true; do
+        echo "全身速度 IK 是否使用增量模式（写入 teleop_mode，传给 quest_velocity_ik.launch）："
+        echo "1. 绝对式（teleop_mode:=absolute）"
+        echo "2. 增量式（teleop_mode:=incremental）"
+        echo -n "请选择 (默认为绝对式，直接回车选择默认): "
+        read -r teleop_mode_choice
+        case "$teleop_mode_choice" in
+            2)
+                TELEOP_MODE=incremental
+                echo "已选择: 增量式"
+                break
+                ;;
+            1|"")
+                TELEOP_MODE=absolute
+                echo "已选择: 绝对式"
+                break
+                ;;
+            *)
+                echo "输入无效，请输入 1 或 2，直接回车默认绝对式。"
+                ;;
+        esac
+    done
+    write_user_vr_field "teleop_mode" "$TELEOP_MODE" "全身速度 IK 遥操模式: absolute 或 incremental"
+fi
+
+if [ "$IK_BACKEND" = "velocity" ]; then
+    echo "全身速度 IK：编译 wheel_arm_abs_vel"
+    cd "$KUAVO_ROS_CONTROL_WS_PATH"
+    if [ -d "$INSTALLED_DIR" ] && [ -f "$INSTALLED_DIR/setup.bash" ]; then
+        # shellcheck disable=SC1090
+        source "$INSTALLED_DIR/setup.bash"
+    fi
+    catkin build wheel_arm_abs_vel
+fi
+
 # 询问用户选择 VR 拉起方式
 echo "请选择 VR 拉起方式："
 echo "1. 仅 VR 控制"
@@ -290,12 +411,15 @@ read -r vr_launch_choice
 
 case $vr_launch_choice in
     2)
-        LAUNCH_VR_REMOTE_CONTROL_CMD="bash $KUAVO_ROS_CONTROL_WS_PATH/src/wheel_arm_abs_vel/scripts/platform_roslaunch.sh noitom_hi5_hand_udp_python launch_quest3_ik_videostream_orbbec.launch"
+        if [ "$IK_BACKEND" = "velocity" ]; then
+            LAUNCH_VR_REMOTE_CONTROL_CMD="roslaunch wheel_arm_abs_vel quest_velocity_ik.launch enable_videostream:=true"
+        else
+            LAUNCH_VR_REMOTE_CONTROL_CMD="roslaunch noitom_hi5_hand_udp_python launch_quest3_ik_videostream_orbbec.launch"
+        fi
         echo -n "请输入 Quest3 IP (可选，直接回车不指定): "
         read -r quest3_ip_address
         if [ -n "$quest3_ip_address" ]; then
             # 写入用户配置 yaml，运行时统一读取该文件，避免硬编码进 systemd 环境变量
-            USER_VR_CONFIG="$HOME/.config/lejuconfig/h12_vr_launch.yaml"
             if [ -f "$USER_VR_CONFIG" ]; then
                 if grep -q '^ip_address:' "$USER_VR_CONFIG"; then
                     sed -i "s|^ip_address:.*|ip_address: \"$quest3_ip_address\"|" "$USER_VR_CONFIG"
@@ -311,12 +435,17 @@ case $vr_launch_choice in
         echo "已选择: VR 控制 + Orbbec 视频回传"
         ;;
     1|""|*)
-        LAUNCH_VR_REMOTE_CONTROL_CMD="bash $KUAVO_ROS_CONTROL_WS_PATH/src/wheel_arm_abs_vel/scripts/platform_roslaunch.sh noitom_hi5_hand_udp_python launch_quest3_ik.launch"
+        if [ "$IK_BACKEND" = "velocity" ]; then
+            LAUNCH_VR_REMOTE_CONTROL_CMD="roslaunch wheel_arm_abs_vel quest_velocity_ik.launch"
+        else
+            LAUNCH_VR_REMOTE_CONTROL_CMD="roslaunch noitom_hi5_hand_udp_python launch_quest3_ik.launch"
+        fi
         echo "已选择: 仅 VR 控制"
         ;;
 esac
 
 echo "VR 拉起命令: $LAUNCH_VR_REMOTE_CONTROL_CMD"
+echo "实际启动时以 $USER_VR_CONFIG 的 ik_backend 为准；velocity 会改用 platform_roslaunch.sh 拉起上述 launch。"
 
 sed -i "s|^Environment=ROS_MASTER_URI=.*|Environment=ROS_MASTER_URI=$ROS_MASTER_URI|" $OCS2_H12PRO_MONITOR_SERVICE
 sed -i "s|^Environment=ROS_IP=.*|Environment=ROS_IP=$ROS_IP|" $OCS2_H12PRO_MONITOR_SERVICE

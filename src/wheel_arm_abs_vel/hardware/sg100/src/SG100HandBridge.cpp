@@ -207,9 +207,11 @@ void SG100HandBridge::start() {
     return;
   }
 
-  // 限位就绪后再加载手势库(避免为一次注定失败的启动做无用功)
-  const std::string gesture_dir =
-      ros::package::getPath("wheel_arm_abs_vel") + "/config";
+  // 与老 IK / 仿真 dexhand 同一套手势库（motion_capture_ik/config）。
+  std::string gesture_dir;
+  const bool test_profile = nh_.param<bool>("/sg100/test_profile", false);
+  nh_.param<std::string>("/sg100/gesture_dir", gesture_dir,
+                         ros::package::getPath("motion_capture_ik") + (test_profile ? "/config/sg100_test" : "/config"));
   const std::string left_path = gesture_dir + "/sg100_left_gesture.yaml";
   const std::string right_path = gesture_dir + "/sg100_right_gesture.yaml";
 

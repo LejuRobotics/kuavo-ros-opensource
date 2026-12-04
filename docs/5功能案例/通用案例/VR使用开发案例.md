@@ -137,6 +137,8 @@
   roslaunch noitom_hi5_hand_udp_python launch_quest3_ik.launch
   ```
 
+  > 直接手动启动时，launch 会为本次 Python VR 生成独立手指会话；IK 就绪后自动申请驱动控制权，退出 launch 时自动停止发布并撤销会话。G12 启动的 VR 仍由 G12 状态切换管理会话。无需手动填写会话编号。
+
   > 如果手动输入VR的IP地址, 在启动命令后追加参数 `ip_address:=192.168.3.32`(替换成VR的实际IP地址)
 
   > 现在 VR 头盔中的 APP 会自动广播自身IP，启动节点不需要手动输入 ip，但是假如 VR 节点程序关掉了，你需要在 VR 头盔中重新打开 VR 程序，才会重新广播IP

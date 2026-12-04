@@ -24,6 +24,16 @@ Quest/Pico 数据 → 输入有效性与手柄状态 → 绝对坐标映射 → 
 
 正式参考含底盘 3 维、腰部 4 维、双臂 14 维；固定底盘时仍要区分整体参考与 18 维腰臂控制。默认共享内存键为 344421/344422，控制器和输入必须一致。先启动控制器，再启动一种输入。同一 IPC 命名空间不能同时运行多套使用相同键的链路。
 
+### 2.1 单 Quest 全身增量 IK 的 DAgger 候选模式
+
+在已编译并加载本工作区的 ROS 终端运行以下命令。主控与 Quest 须连接同一 ROS master，`robot_version` 与实际 5W 机型一致。主控提供带当前时间戳的 `/sensors_data_raw`。
+
+```bash
+roslaunch wheel_arm_abs_vel quest_velocity_ik.launch robot_version:=62 teleop_mode:=incremental dagger_candidate_only:=true
+```
+
+左右握把分别请求介入，扳机值发布到 `/dagger/vr/eef_action`。IK 将双臂 14 关节的候选位置和速度（rad、rad/s）发布到 `/dagger/vr/arm_candidate`，有订阅者时还发布 `/dagger/ik/arm_sample`（`motion_capture_ik/DaggerArmSample`）。两者可以按 `session` 和 `sequence` 配对。腰部配置从 `/dagger/vr/waist_config` 输入，回执可在 JSON 的 `waist.config_session` 检查。控制授权与执行由外部仲裁和主控负责。普通增量遥操省略 `dagger_candidate_only`。
+
 ## 3. 输入切换、HOLD 与恢复
 
 手臂模式为固定 0、复位 1、跟随 2。X+A 在 1 与 2 间切换，0 下允许切回复位；X+B 只在 2 与 0 间切换，1 下禁止。输入恢复、连续性恢复、操作确认和执行权取得是不同条件。`confirm_ready` 表示具备确认条件，不表示确认已经被接受。长时间丢失可以锁存 HOLD；不能仅靠新帧到来判断已经重新跟随。
@@ -167,7 +177,7 @@ Pico App 继续通过“查找机器人”发现 `KUAVO`：输入进程在未收
 | robot_version | default | $(optenv ROBOT_VERSION UNCONFIGURED_ROBOT_VERSION) |  |
 | use_vr_control | default | true |  |
 | use_whole_body_ik_reference | default | true |  |
-| initialize_whole_body_ik_natural_pose | default | $(arg use_whole_body_ik_reference) |  |
+| initialize_whole_body_ik_natural_pose | default | false | 默认沿用实物启动姿态；true 显式启用旧的全零仿真姿态 |
 | urdfFile | value | $(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf |  |
 | taskFile | value | $(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info |  |
 | libFolder | value | /var/ocs2/kuavo_s$(arg robot_version) |  |
@@ -622,8 +632,8 @@ Pico App 继续通过“查找机器人”发现 `KUAVO`：输入进程在未收
 
 | 参数 | 声明类型 | 源码值 | 说明 |
 | --- | --- | --- | --- |
-| left_port | default | /dev/lefthand |  |
-| right_port | default | /dev/righthand |  |
+| left_port | default | /dev/LJ485A |  |
+| right_port | default | /dev/LJ485B |  |
 | baudrate | default | 1000000 |  |
 | start_driver | default | true |  |
 | start_mapper_bridge | default | false |  |
@@ -1339,8 +1349,8 @@ kd: [150, 150, 80, 30, 20, 10, 10, 10, 6, 6, 6, 20, 10, 10, 10, 6, 6, 6, 1, 1]
 <param name="/pinocchio_deployment/LEGACY_NORMAL_QUICK_SWITCH" value="DISABLED" type="str" />
 <param name="/pinocchio_deployment/IK_PIPELINE" value="PINOCCHIO_VELOCITY" type="str" />
 <param name="use_custom_arm_prepare" type="bool" value="$(arg use_custom_arm_prepare)" />
-<param name="sg100_left_port" value="/dev/lefthand" />
-<param name="sg100_right_port" value="/dev/righthand" />
+<param name="sg100_left_port" value="/dev/LJ485A" />
+<param name="sg100_right_port" value="/dev/LJ485B" />
 <param name="sg100_baudrate" value="1000000" />
 <param name="sg100_control_rate" value="100.0" />
 <param name="sg100_publish_joint_states" value="true" />
@@ -1789,7 +1799,7 @@ Quest与Pico使用不同的连接方式。第一份真机和仿真Quest命令都
 | 仿真dynamics_backend | rnea | 仅仿真控制器追加dynamics_backend:=wbc等已验证选项；输入入口不传此参数 |
 | base_locked | true，底盘锁定 | 仅真机控制器末尾追加base_locked:=false；当前仿真顶层入口未声明该参数 |
 | ros_ip | 真机默认192.168.26.1 | 控制器追加ros_ip:=本机实际底盘通信地址 |
-| ee_type | auto，读取机型JSON | 输入入口追加ee_type:=实际末端类型，通常不覆盖 |
+| ee_type | auto，读取机型JSON | 在主控启动命令追加 `ee_type:=实际末端类型`。Quest/Pico 可沿用 auto 或传同一类型 |
 | enable_head_control | false | 由控制器的 head_control_node 负责，默认 vr_follow；此兼容参数不重新启用接收器头控 |
 | enable_terminal_start | false；默认第一个控制器终端按 o | 仅需输入端备用监听时追加 enable_terminal_start:=true |
 | Quest ip_address | 源码空值会自动发现，本文不采用 | 必须在Quest输入命令填写ip_address:=头显IPv4地址 |

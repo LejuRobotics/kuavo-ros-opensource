@@ -1,3 +1,4 @@
+from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -6,7 +7,12 @@ from humanoid_plan_arm_trajectory.srv import planArmTrajectoryBezierCurve, planA
 from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveCubicPoint
 from kuavo_msgs.srv import changeArmCtrlMode, switchToNextController, getControllerList, switchController, SetString, SetStringRequest
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
-from utils.h12_vr_launch_config import build_vr_launch_args_for_command, H12VrLaunchConfigError
+from utils.h12_log_serial import get_h12_log_channel_error
+from utils.h12_vr_launch_config import (
+    H12VrLaunchConfigError,
+    apply_ik_backend_controller_launch,
+    resolve_vr_remote_launch_command,
+)
 from utils.vr_connect_gate import (
     DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD,
     QUEST3_CONNECTED_PARAM,
@@ -20,13 +26,13 @@ from utils.vr_connect_gate import (
 
 # 导入RobotVersion，兼容不同环境
 try:
-    from robot_version import RobotVersion
+    from robot_version import RobotVersion, is_wheel_arm_version
 except ImportError:
     import rospkg
     rospack = rospkg.RosPack()
     import sys
     sys.path.insert(0, os.path.join(rospack.get_path('kuavo_common'), 'python'))
-    from robot_version import RobotVersion
+    from robot_version import RobotVersion, is_wheel_arm_version
 
 import time
 import signal
@@ -214,6 +220,11 @@ def send_wifi_info_to_serial(serial_device="/dev/H12_log_channel", baudrate=5760
     :param baudrate: 波特率
     :return: bool, 发送是否成功
     """
+    h12_log_error = get_h12_log_channel_error(serial_device)
+    if h12_log_error:
+        print("拒绝打开 H12 日志串口：{}".format(h12_log_error))
+        return False
+
     try:
         wifi_info = get_wifi_info()
         # 构造指定格式的数据
@@ -247,6 +258,11 @@ def _wifi_report_loop(serial_device, baudrate, interval=1.0):
     :param interval: 上报间隔（秒）
     """
     global _wifi_report_stop_event
+    h12_log_error = get_h12_log_channel_error(serial_device)
+    if h12_log_error:
+        print("拒绝启动 H12 WiFi 上报：{}".format(h12_log_error))
+        return
+
     ser = None
     try:
         ser = serial.Serial(serial_device, baudrate, timeout=1)
@@ -312,7 +328,11 @@ _switch_controller_cooling_until = 0.0  # 冷却期结束时间戳
 SWITCH_CONTROLLER_COOLDOWN = 3.0  # 冷却期时长（秒）
 # 可与 mpc 互相切换的 amp 侧控制器（switch_controller_callback 使用）
 # 当前控制器只要在此列表内即可切到 mpc；从 mpc 切回时固定切到 amp_controller
-SWITCHABLE_AMP_CONTROLLERS = ("amp_controller", "amp_wild_controller")
+AMP_FAMILY_CONTROLLER = "amp_assemble_controller"
+SWITCHABLE_AMP_CONTROLLERS = (
+    "amp_controller", "amp_wild_controller", "amp_run_controller",
+    "amp_wild_imp_controller", AMP_FAMILY_CONTROLLER,
+)
 _depth_loco_restore_controller_name = None  # 进入 depth_loco_controller 前的控制器名
 current_dir = os.path.dirname(os.path.abspath(__file__))
 config_dir = os.path.join(os.path.dirname(current_dir), "config")
@@ -663,11 +683,11 @@ def is_not_wheel_robot(event):
     轮臂机器人版本号以6开头（60-69），禁止切换walk/trot步态
     返回True允许状态切换，返回False阻止切换
     """
-    # 判断是否为轮臂机器人(6代: major=6)
+    # 轮臂: major=6，以及 410062/410063（编码后 major 不再是 6）
     robot_version = os.environ.get('ROBOT_VERSION', '0')
     is_wheel = False
     try:
-        is_wheel = RobotVersion.create(int(robot_version)).start_with(major=6)
+        is_wheel = is_wheel_arm_version(robot_version)
     except (ValueError, TypeError):
         rospy.logerr(f"ROBOT_VERSION环境变量格式错误: {robot_version}，默认不为轮臂")
 
@@ -694,7 +714,7 @@ def _robot_module_of_version(robot_version: str) -> str:
     try:
         kuavo_json = os.path.join(
             kuavo_ros_control_ws_path, "src", "kuavo_assets", "config",
-            f"kuavo_v{'55' if robot_version == '57' else robot_version}", "kuavo.json")
+            f"kuavo_v{robot_version}", "kuavo.json")
         with open(kuavo_json, "r") as f:
             return str(json.load(f).get("ROBOT_MODULE", ""))
     except Exception:
@@ -708,7 +728,7 @@ def _robot_kind_from_version(robot_version: str) -> str:
     if rv is not None:
         if rv.start_with(major=5):   # 50-59 人型
             return "humanoid"
-        if rv.start_with(major=6):   # 60-69 轮臂
+        if is_wheel_arm_version(rv):  # 60-69，以及 410062/410063
             return "wheel"
     # major 判不出来: 回退 ROBOT_MODULE(与 launch 选择同一真源)
     module = _robot_module_of_version(robot_version).strip().upper()
@@ -781,7 +801,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
     reset_robot_action_state()
     
     # 通过读取kuavo.json文件，获取ROBOT_MODULE和only_half_up_body参数
-    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{'55' if robot_version == '57' else robot_version}", "kuavo.json")
+    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{robot_version}", "kuavo.json")
     if not os.path.exists(kuavo_json):
         print(f"Error: Could not find {kuavo_json}")
         raise Exception(f"Error: Could not find {kuavo_json}")
@@ -806,7 +826,17 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
             launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_CMD
     else:
         launch_cmd = LAUNCH_HUMANOID_ROBOT_SIM_CMD
-    
+
+    try:
+        launch_cmd = apply_ik_backend_controller_launch(
+            launch_cmd,
+            real_robot=real_robot,
+            ws_path=kuavo_ros_control_ws_path,
+        )
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
+
     if calibrate:
         # LUNBI_V62 只执行 cali:=true，不执行 cali_arm
         if robot_module == "LUNBI_V62":
@@ -815,7 +845,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
             launch_cmd += " cali:=true cali_arm:=true"
     
     # 通过读取kuavo.json文件，获取only_half_up_body参数，在launch_cmd中添加only_half_up_body:=true
-    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{'55' if robot_version == '57' else robot_version}", "kuavo.json")
+    kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{robot_version}", "kuavo.json")
     if not os.path.exists(kuavo_json):
         print(f"Error: Could not find {kuavo_json}")
         raise Exception(f"Error: Could not find {kuavo_json}")
@@ -826,12 +856,16 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
         launch_cmd += " only_half_up_body:=true"
 
     if use_sit_init:
-        launch_cmd += " use_sit_init:=true"
+        if "load_kuavo_real_velocity_ik.launch" in launch_cmd:
+            print("[h12_vr_launch] 全身速度 IK 控制器没有 use_sit_init，已忽略")
+        else:
+            launch_cmd += " use_sit_init:=true"
 
     if rospy.has_param("h12_log_channel"):
         log_channel_status = rospy.get_param("h12_log_channel")
         if log_channel_status is True:
-            if os.path.exists("/dev/H12_log_channel"):
+            h12_log_error = get_h12_log_channel_error()
+            if not h12_log_error:
                 # 启动 WiFi 信息持续上报（1秒间隔）
                 start_wifi_info_report("/dev/H12_log_channel", baudrate=57600, interval=1.0)
 
@@ -839,7 +873,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
                 log_channel_cmd_end = "2>&1 | sed -u -e 's/\\x1b\\[[0-9;]*[mK]//g' -e 's/$/\\r/' | stdbuf -oL tee /dev/H12_log_channel"
                 launch_cmd = f"{log_channel_cmd_start} {launch_cmd} {log_channel_cmd_end}"
             else:
-                rospy.logerr("未检测到 /dev/H12_log_channel 设备文件，请确认已加载遥控器串口 udev 规则并连接设备。")
+                rospy.logerr("H12 日志串口校验失败：%s", h12_log_error)
 
     print(f"launch_cmd: {launch_cmd}")
     print("If you want to check the session, please run 'tmux attach -t humanoid_robot'")
@@ -873,27 +907,39 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
         raise Exception("Failed to start humanoid_robot")
         
 
+_vr_hand_handover = VrHandHandover()
+
+
+def _cleanup_vr_hand_process():
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+                   stderr=subprocess.DEVNULL)
+
+
+@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    # 读取 h12_vr_launch.yaml，按拉起命令把 IP/遥操形式/控腰/急停开关拼成
-    # launch 参数追加到拉起命令（videostream 变体只注入其已声明字段）。
+    # 读取 h12_vr_launch.yaml 的 ik_backend：
+    #   drake    — 环境变量里的 launch_quest3_ik，并附上增量/控腰参数
+    #   velocity — quest_velocity_ik.launch（不传 use_cpp_incremental_ik）
     # 配置非法时输出异常日志并终止启动，不回退默认。
     # #4673：仅当 /quest3/connected 为 True 才提交切到 vr_remote_control（否则会 mute H12）。
-    launch_cmd = LAUNCH_VR_REMOTE_CONTROL_CMD
     used_default_launch = LAUNCH_VR_USED_DEFAULT
-    if used_default_launch:
+    try:
+        launch_cmd = resolve_vr_remote_launch_command(
+            LAUNCH_VR_REMOTE_CONTROL_CMD,
+            kuavo_ros_control_ws_path,
+        )
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
+        raise
+    if used_default_launch and "quest_velocity_ik.launch" not in launch_cmd:
         print(
             f"[vr_connect_gate] LAUNCH_VR_REMOTE_CONTROL_CMD 未设置，"
             f"使用默认: {DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD}"
         )
-    try:
-        vr_launch_args = build_vr_launch_args_for_command(launch_cmd)
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
-        raise
-    if vr_launch_args:
-        launch_cmd = f"{launch_cmd} {vr_launch_args}"
+    launch_cmd = _vr_hand_handover.prepare(launch_cmd)
+    robot_version = os.getenv("ROBOT_VERSION", "")
     print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [
         "tmux", "new-session",
@@ -904,6 +950,7 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
+          export ROBOT_VERSION={robot_version} && \
           {launch_cmd}; exec bash'"
     ]
     subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
@@ -944,6 +991,7 @@ def start_vr_remote_control_callback(event):
         require_false_before_true=False,
     )
     if connected:
+        _vr_hand_handover.activate()
         print(f"[vr_connect_gate] {QUEST3_CONNECTED_PARAM}=True，进入 vr_remote_control")
         print_state_transition(trigger, source, "vr_remote_control")
         return
@@ -977,6 +1025,7 @@ def start_vr_remote_control_callback(event):
     )
     
 
+@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
@@ -1464,6 +1513,19 @@ def get_current_controller_name():
         rospy.logerr(f"Service '{service_name}' not available: {e}")
         return None
 
+def get_active_amp_member_name(controller_name):
+    """只有需要成员能力判定时读取成员状态，外层名称与循环索引保持不变。"""
+    if controller_name != AMP_FAMILY_CONTROLLER:
+        return controller_name
+    try:
+        return rospy.wait_for_message(
+            "/humanoid_controller/amp_family/active_member", String, timeout=0.3
+        ).data
+    except rospy.ROSException as exc:
+        rospy.logwarn(f"[AMPFamily] Active member is unavailable: {exc}")
+        return None
+
+
 def _set_depth_loco_restore_controller_name(controller_name):
     """记录进入 depth_loco_controller 之前的控制器名。"""
     global _depth_loco_restore_controller_name
@@ -1666,7 +1728,7 @@ def depth_loco_switch_callback(event):
 
 def check_can_switch_to_vmp(event):
     """检查是否可以切换到VMP控制器
-    条件：当前控制器必须是 amp_controller
+    条件：当前控制器或装配体的活动成员必须是 amp_controller
     :return: bool, True表示可以切换，False表示不能切换
     """
     try:
@@ -1678,8 +1740,8 @@ def check_can_switch_to_vmp(event):
         
         current_controller_lower = current_controller.lower()
         
-        if current_controller_lower != "amp_controller":
-            rospy.logwarn(f"[VMPController] Cannot switch to VMP controller mode from '{current_controller}'. Only amp_controller is allowed.")
+        if get_active_amp_member_name(current_controller_lower) != "amp_controller":
+            rospy.logwarn(f"[VMPController] Cannot switch to VMP controller mode from '{current_controller}'. The active AMP member must be amp_controller.")
             return False
         
         return True
@@ -1688,7 +1750,7 @@ def check_can_switch_to_vmp(event):
         return False
 
 def check_is_amp_controller(event):
-    """检查当前控制器是否为 amp 系列控制器（amp_controller / amp_wild_controller）
+    """检查当前控制器是否为 AMP 装配体或旧版平铺 AMP 控制器
     用于限制某些状态转换只能在 amp 控制器下执行（mpc 不支持）
     TODO：属于临时添加的回调函数，后续 mpc 支持 trot 之后删除此函数
     :return: bool, True表示当前是 amp 系列控制器，False表示不是
@@ -1705,7 +1767,7 @@ def check_is_amp_controller(event):
         if current_controller_lower in SWITCHABLE_AMP_CONTROLLERS:
             return True
         else:
-            rospy.logwarn(f"[StanceTransition] Cannot switch to stance from '{current_controller}'. Only amp_controller/amp_wild_controller are supported.")
+            rospy.logwarn(f"[StanceTransition] Cannot switch to stance from '{current_controller}'. An AMP controller is required.")
             return False
     except Exception as e:
         rospy.logerr(f"Error in check_is_amp_controller: {e}")

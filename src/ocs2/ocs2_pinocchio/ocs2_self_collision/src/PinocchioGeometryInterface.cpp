@@ -32,7 +32,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_self_collision/PinocchioGeometryInterface.h>
 
 #include <pinocchio/algorithm/geometry.hpp>
-#if __has_include(<pinocchio/collision/distance.hpp>)
+#if PINOCCHIO_MAJOR_VERSION >= 3
 #include <pinocchio/collision/distance.hpp>
 #endif
 #include <pinocchio/multibody/data.hpp>
@@ -58,7 +58,7 @@ namespace {
 std::string xmlDocumentToString(const TiXmlDocument& document) {
   TiXmlPrinter printer;
   document.Accept(&printer);
-  return printer.Str();
+  return printer.CStr();
 }
 #endif
 

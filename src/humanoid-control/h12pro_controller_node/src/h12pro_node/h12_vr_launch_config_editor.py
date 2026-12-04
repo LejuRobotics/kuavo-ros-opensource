@@ -25,11 +25,13 @@ from utils.h12_vr_launch_config import (  # noqa: E402
 
 # 字段顺序（ip_address 在前，其余为 BOOL_FIELDS）与各字段用途说明，
 # 用于编辑前的表格展示，让现场先看清每个开关干嘛的再逐项改。
-_FIELD_ORDER = ("ip_address",) + BOOL_FIELDS
+_FIELD_ORDER = ("ik_backend", "teleop_mode", "ip_address") + BOOL_FIELDS
 _FIELD_DESC = {
+    "ik_backend": "drake=Drake IK；velocity=全身速度 IK（控制器一并切换）",
+    "teleop_mode": "仅 velocity：absolute 或 incremental（teleop_mode:=incremental）",
     "ip_address": "VR 设备 IP，留空走 launch 默认（广播发现）",
-    "use_cpp_incremental_ik": "位置遥操是否用增量模式",
-    "use_incremental_hand_orientation": "姿态遥操是否用增量模式（位置非增量时不能开）",
+    "use_cpp_incremental_ik": "位置遥操是否用增量模式（仅 drake）",
+    "use_incremental_hand_orientation": "姿态遥操是否用增量模式（仅 drake，位置非增量时不能开）",
     "control_torso": "是否启用控腰，false 可避免 VR 重连腰部猛转",
     "enable_vr_stop_robot": "VR 手柄 X+Y 是否触发急停，false 后仅遥控器可关机",
 }
@@ -38,6 +40,14 @@ _FIELD_DESC = {
 _USER_FILE_TEMPLATE = """\
 # H12/G12 启动 VR 遥操配置（由 h12_vr_launch_config_editor.py 生成）。
 # 缺省字段沿用包内默认 config/h12_vr_launch.yaml。
+
+# 遥操 IK 后端: drake 或 velocity
+# velocity 会同时改 VR 节点和轮臂控制器
+ik_backend: {ik_backend}
+
+# 全身速度 IK 遥操模式: absolute 或 incremental
+# incremental 时 VR 启动传入 teleop_mode:=incremental
+teleop_mode: {teleop_mode}
 
 # VR 设备 IP，留空则不注入、走 launch 文件默认
 ip_address: "{ip_address}"
@@ -80,6 +90,8 @@ def _pad(text, width):
 def _fmt_value(field, value):
     if field == "ip_address":
         return repr(value)  # 显式区分空串 '' 与广播
+    if field in ("ik_backend", "teleop_mode"):
+        return str(value)
     return "true" if value else "false"
 
 
@@ -110,6 +122,32 @@ def _prompt_str(name, current):
     return value.strip()
 
 
+def _prompt_backend(current):
+    print("  1 或 drake = Drake IK；2 或 velocity = 全身速度 IK")
+    while True:
+        value = input(f"ik_backend [{current}]（回车保留）: ").strip().lower()
+        if value == "":
+            return current
+        if value in ("1", "drake"):
+            return "drake"
+        if value in ("2", "velocity"):
+            return "velocity"
+        print("  请输入 1/drake 或 2/velocity")
+
+
+def _prompt_teleop_mode(current):
+    print("  1 或 absolute = 绝对式；2 或 incremental = 增量式（仅全身速度 IK）")
+    while True:
+        value = input(f"teleop_mode [{current}]（回车保留）: ").strip().lower()
+        if value == "":
+            return current
+        if value in ("1", "absolute"):
+            return "absolute"
+        if value in ("2", "incremental"):
+            return "incremental"
+        print("  请输入 1/absolute 或 2/incremental")
+
+
 def _prompt_bool(name, current):
     while True:
         value = input(f"{name} [{current}]（y/n，回车保留）: ").strip().lower()
@@ -129,6 +167,8 @@ def main():
     print("当前各字段值与说明：\n")
     _print_table(config)
     print("\n开始逐项编辑（回车保留当前值）：\n")
+    config["ik_backend"] = _prompt_backend(config.get("ik_backend", "drake"))
+    config["teleop_mode"] = _prompt_teleop_mode(config.get("teleop_mode", "absolute"))
     config["ip_address"] = _prompt_str("ip_address", config.get("ip_address", ""))
     for field in BOOL_FIELDS:
         config[field] = _prompt_bool(field, config.get(field))
@@ -142,6 +182,8 @@ def main():
     os.makedirs(os.path.dirname(USER_CONFIG_PATH), exist_ok=True)
     with open(USER_CONFIG_PATH, "w") as f:
         f.write(_USER_FILE_TEMPLATE.format(
+            ik_backend=config["ik_backend"],
+            teleop_mode=config["teleop_mode"],
             ip_address=config["ip_address"],
             use_cpp_incremental_ik=str(config["use_cpp_incremental_ik"]).lower(),
             use_incremental_hand_orientation=str(config["use_incremental_hand_orientation"]).lower(),

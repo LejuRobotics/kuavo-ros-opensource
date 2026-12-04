@@ -64,3 +64,15 @@ add_test(
   NAME sg100_gesture_library_test
   COMMAND $<TARGET_FILE:sg100_gesture_library_test>
 )
+
+add_executable(
+  sg100_action_list_test
+  sg100_action_list_test.cpp
+  ../src/SG100GestureLibrary.cpp
+)
+target_link_libraries(sg100_action_list_test ${catkin_LIBRARIES} yaml-cpp)
+target_compile_features(sg100_action_list_test PUBLIC cxx_std_17)
+add_test(
+  NAME sg100_action_list_test
+  COMMAND $<TARGET_FILE:sg100_action_list_test> "${CMAKE_CURRENT_SOURCE_DIR}/data"
+)

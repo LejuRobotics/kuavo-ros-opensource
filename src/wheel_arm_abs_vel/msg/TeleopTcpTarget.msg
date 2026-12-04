@@ -98,3 +98,6 @@ geometry_msgs/Vector3 left_elbow_velocity
 geometry_msgs/Vector3 right_elbow_velocity
 geometry_msgs/Twist chest_twist
 geometry_msgs/Vector3 root_velocity
+
+# Restrict only knee/leg during torso follow. PREPARE still owns all four joints.
+bool knee_leg_hold

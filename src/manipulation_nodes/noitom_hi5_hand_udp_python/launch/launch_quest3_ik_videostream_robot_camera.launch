@@ -1,4 +1,7 @@
 <launch>
+    <arg name="vr_hand_session_id" default="$(anon vr_hand_session)"/>
+    <arg name="vr_hand_session_managed" default="false"/>
+    <arg name="hand_input_timeout_s" default="0.2"/>
     <!-- VR 启动目标模式：收到当前 fixed 状态时调用独立头控服务，其余模式保持。 -->
     <arg name="head_control_mode" default="vr_follow"/>
     <arg name="head_track_target" default="both_hands_midpoint"/>
@@ -14,10 +17,14 @@
 
     <!-- motion_capture_ik -->
     <node pkg="motion_capture_ik" type="ik_ros_uni.py" name="ik_ros_uni" args=" --version $(arg version) --ctrl_arm_idx $(arg ctrl_arm_idx) --ik_type_idx $(arg ik_type_idx) --send_srv=$(arg send_srv) --control_torso=$(arg control_torso) --hand_reference_mode=$(arg hand_reference_mode)" output="screen">
+        <param name="vr_hand_session_id" value="$(arg vr_hand_session_id)" type="str"/>
+        <param name="vr_hand_session_managed" value="$(arg vr_hand_session_managed)" type="bool"/>
+        <param name="hand_input_timeout_s" value="$(arg hand_input_timeout_s)" type="double"/>
     </node>
 
     <!-- noitom_hi5_hand_udp_python -->
     <node pkg="noitom_hi5_hand_udp_python" type="monitor_quest3.py" args="$(arg ip_address)" name="monitor_quest3" output="screen">
+        <param name="vr_hand_session_id" value="$(arg vr_hand_session_id)" type="str"/>
         <param name="head_control_mode" value="$(arg head_control_mode)" type="str"/>
         <param name="head_track_target" value="$(arg head_track_target)"/>
     </node>

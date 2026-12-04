@@ -94,7 +94,7 @@ struct Joy { bool left_first_button_pressed=false, right_first_button_pressed=fa
 struct FSM {
  Joy joystick_data_, joystick_data_prev_;
  bool enable_velocity_ik_takeover_=true, arm_collision_control_=false;
- bool use_cpp_incremental_ik_=false, arm_ctrl_mode_dual_feed_=false;
+ bool incremental_velocity_=false, use_cpp_incremental_ik_=false, arm_ctrl_mode_dual_feed_=false;
  bool use_auto_track_=false, only_half_up_body_=false;
  bool quest3_arm_reset_head_snapshot_active_=false, suppress_next_quest3_head_fixed_intent_=false;
  int arm_ctrl_mode_=1, arm_ctrl_mode_current_=1, robot_type_=1;

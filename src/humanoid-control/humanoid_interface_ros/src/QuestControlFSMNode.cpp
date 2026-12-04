@@ -214,6 +214,7 @@ namespace ocs2
             
             // 添加 enable_wbc_arm_trajectory_control 服务客户端
             enable_wbc_arm_trajectory_control_client_ = nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>("/enable_wbc_arm_trajectory_control");
+            reset_arm_traj_to_stand_client_ = nodeHandle_.serviceClient<std_srvs::Trigger>("/humanoid_controller/reset_arm_traj_to_stand");
             
             // VR腰部控制动态Q矩阵服务客户端
             vr_waist_control_service_client_ = nodeHandle_.serviceClient<std_srvs::SetBool>("/humanoid/mpc/vr_waist_control");
@@ -450,6 +451,24 @@ namespace ocs2
             else
             {
                 ROS_ERROR("Failed to call EnableWbcArmTrajectorySrv");
+            }
+        }
+
+        void callResetArmTrajToStandSrv()
+        {
+            if (!reset_arm_traj_to_stand_client_.waitForExistence(ros::Duration(0.5)))
+            {
+                ROS_WARN("reset_arm_traj_to_stand service not available, skipping call");
+                return;
+            }
+            std_srvs::Trigger srv;
+            if (reset_arm_traj_to_stand_client_.call(srv) && srv.response.success)
+            {
+                ROS_INFO("ResetArmTrajToStandSrv call successful: %s", srv.response.message.c_str());
+            }
+            else
+            {
+                ROS_WARN("Failed to replace arm_joint_trajectory_.pos with stand pose");
             }
         }
 
@@ -798,6 +817,15 @@ namespace ocs2
             last_body_yaw_ = 0.0;
             accumulated_yaw_offset_ = 0.0;
             torso_control_start_time_ = ros::Time(0);
+
+            // 退出 VR 时清掉低时延留下的 WBC 手臂轨迹标志。该标志活在仍在运行的
+            // humanoidController 里，只关掉 VR 节点不会自动置 0；残留会使后续
+            // G12 动作在 Phase2 入口用到过期的 /kuavo_arm_traj（kuavodevlab#5064）。
+            // 必须放在「腰部是否曾使能」判断之外：#5064 复现时腰部控制已经是关闭的。
+            callEnableWbcArmTrajectorySrv(0);
+            // 低时延最后一帧还留在 humanoidController 的 arm_joint_trajectory_.pos。
+            // 下次打开轨迹控制时，10Hz 滤波会先朝这帧抬一下。退出 VR 后换成站立姿态。
+            callResetArmTrajToStandSrv();
 
             res.success = true;
             res.message = was_torso_control_enabled ? "Torso control disabled (VR node shutdown reset)"
@@ -1837,21 +1865,44 @@ namespace ocs2
             hand_wrench_enabled_ = false;
         }
 
-        // 获取当前步态名称
+        // 获取当前步态名称。单步转向每个摇杆周期都会问一次，服务在控制器起来前和关机后都不存在。
+        // 这时 call() 会马上失败；按周期打 ERROR 就会刷屏。失败后隔一段时间再试，关机过程不再调用。
         std::string getCurrentGaitName()
         {
-            kuavo_msgs::getCurrentGaitName srv;
-            if (get_current_gait_name_service_client_.call(srv)) {
-                if (srv.response.success) {
-                    return srv.response.gait_name;
-                } else {
-                    ROS_WARN("Failed to get current gait name - service returned success: false");
-                    return "";
-                }
-            } else {
-                ROS_ERROR("Failed to call /humanoid_get_current_gait_name service");
+            if (!ros::ok())
+            {
                 return "";
             }
+
+            const ros::Time now = ros::Time::now();
+            if (!gait_name_retry_time_.isZero() && now < gait_name_retry_time_)
+            {
+                return "";
+            }
+
+            kuavo_msgs::getCurrentGaitName srv;
+            if (!get_current_gait_name_service_client_.call(srv))
+            {
+                gait_name_retry_time_ = now + ros::Duration(0.5);
+                if (gait_name_service_available_)
+                {
+                    ROS_WARN_THROTTLE(5.0, "/humanoid_get_current_gait_name call failed, retry in 0.5s");
+                }
+                else
+                {
+                    ROS_DEBUG_THROTTLE(5.0, "/humanoid_get_current_gait_name is not available yet");
+                }
+                return "";
+            }
+
+            gait_name_retry_time_ = ros::Time(0);
+            gait_name_service_available_ = true;
+            if (srv.response.success)
+            {
+                return srv.response.gait_name;
+            }
+            ROS_WARN_THROTTLE(5.0, "Failed to get current gait name - service returned success: false");
+            return "";
         }
 
         void updateSingleStepTurning()
@@ -2175,6 +2226,7 @@ namespace ocs2
         ros::ServiceClient get_arm_mode_service_client_;
 
         ros::ServiceClient enable_wbc_arm_trajectory_control_client_;
+        ros::ServiceClient reset_arm_traj_to_stand_client_;
         ros::ServiceClient vr_waist_control_service_client_;  // VR腰部控制动态Q矩阵服务客户端
         ros::ServiceClient auto_gait_mode_service_client_;    // GaitReceiver自动步态模式服务客户端
         ros::ServiceClient control_mode_client_;              // MPC控制模式切换服务客户端
@@ -2287,6 +2339,8 @@ namespace ocs2
         
         ros::ServiceClient get_current_gait_service_client_;
         ros::ServiceClient get_current_gait_name_service_client_;
+        ros::Time gait_name_retry_time_;                 // 步态名服务失败后的下次重试时刻
+        bool gait_name_service_available_{false};        // 本次进程里是否成功调用过步态名服务
         
         // 控制器切换保护相关变量
         bool controller_switching_{false};              // 标志控制器是否正在切换

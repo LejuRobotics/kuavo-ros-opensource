@@ -12,6 +12,7 @@
 #include "../velocity_ik/channel_observation.h"
 #include "../velocity_ik/startup_readiness.h"
 #include "../velocity_ik/continuous_reference.h"
+#include "../velocity_ik/continuous_torso_orientation.h"
 #include "../velocity_ik/fixed_prepare_transaction.h"
 #include "../velocity_ik/manual_lower_body.h"
 #include <wheel_arm_abs_vel/ManualLowerBody.h>
@@ -26,6 +27,7 @@
 #include "../velocity_ik/optical_bounded_reference.h"
 #include "../velocity_ik/execution_governor.h"
 #include "../velocity_ik/teleop_continuity.h"
+#include "../velocity_ik/torso_heading.h"
 #include "../velocity_ik/unlock_joint_plan.h"
 #include <nlohmann/json.hpp>
 #include "wheel_arm_abs_vel/motion_capture_ik/runtime/E2eDeadline.h"
@@ -42,6 +44,26 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
+
+namespace velocity_ik {
+struct PrioInheritMutex {
+  pthread_mutex_t m_{};
+  PrioInheritMutex() noexcept {
+    pthread_mutexattr_t attr{};
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&m_, &attr);
+    pthread_mutexattr_destroy(&attr);
+  }
+  ~PrioInheritMutex() noexcept { pthread_mutex_destroy(&m_); }
+  PrioInheritMutex(const PrioInheritMutex&) = delete;
+  PrioInheritMutex& operator=(const PrioInheritMutex&) = delete;
+  void lock() noexcept { pthread_mutex_lock(&m_); }
+  void unlock() noexcept { pthread_mutex_unlock(&m_); }
+  bool try_lock() noexcept { return pthread_mutex_trylock(&m_) == 0; }
+};
+}  // namespace velocity_ik
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -154,13 +176,28 @@ double maxAbs(const Eigen::MatrixBase<Derived>& value) {
   return value.size() == 0 ? 0.0 : value.cwiseAbs().maxCoeff();
 }
 
-// Shared by the production constructor and the isolated recording test.
-void initializeAbsoluteRecording(ros::NodeHandle& nh, ros::Publisher& lower,
-                                 ros::Publisher& eef, ros::Publisher& input) {
-  lower = nh.advertise<sensor_msgs::JointState>("/whole_body_velocity_ik/record/lb_leg_traj", 2);
-  eef = nh.advertise<kuavo_msgs::twoArmHandPose>("/whole_body_velocity_ik/record/drake_ik/eef_pose", 2);
-  input = nh.advertise<kuavo_msgs::Float32MultiArrayStamped>("/whole_body_velocity_ik/record/drake_ik/input_pos", 2);
-}
+// Both recording names carry the same sample. Only serialize for connected recorders.
+template <typename Message>
+class RecordingPublisher {
+ public:
+  void advertise(ros::NodeHandle& nh, const std::string& topic) {
+    public_topic_ = nh.advertise<Message>(topic, 2);
+    record_topic_ = nh.advertise<Message>("/whole_body_velocity_ik/record" + topic, 2);
+  }
+
+  bool subscribed() const {
+    return public_topic_.getNumSubscribers() || record_topic_.getNumSubscribers();
+  }
+
+  void publish(const Message& message) const {
+    if (public_topic_.getNumSubscribers()) public_topic_.publish(message);
+    if (record_topic_.getNumSubscribers()) record_topic_.publish(message);
+  }
+
+ private:
+  ros::Publisher public_topic_;
+  ros::Publisher record_topic_;
+};
 
 }  // namespace
 
@@ -217,7 +254,7 @@ class PinocchioVelocityIk {
           {
             // Serialize the terminal latch with formal publication. A false
             // event or a later target cannot reactivate this process.
-            std::lock_guard<std::mutex> lock(terminal_publication_mutex_);
+            std::lock_guard<velocity_ik::PrioInheritMutex> lock(terminal_publication_mutex_);
             if (terminal_stop_requested_.exchange(true)) return;
             captured_ns = monotonicNs();
           }
@@ -315,14 +352,7 @@ class PinocchioVelocityIk {
       formal_reference_pub_ =
           nh_.advertise<wheel_arm_abs_vel::WholeBodyIkReference>(
               reference_transport_.shm()?formal_reference_topic_+"/shm_mirror":formal_reference_topic_, 2);
-      if (pnh_.param("publish_legacy_arm_traj", true)) {
-        legacy_arm_record_pub_ = nh_.advertise<sensor_msgs::JointState>("/whole_body_velocity_ik/record/kuavo_arm_traj", 2);
-      }
-      if (pnh_.param("publish_absolute_bag_topics",
-                     pnh_.param("publish_incremental_bag_topics", true))) {
-        initializeAbsoluteRecording(nh_, legacy_lower_record_pub_,
-                                    legacy_eef_record_pub_, legacy_input_record_pub_);
-      }
+      initializeRecording();
     }
     if (enable_takeover_ && reference_transport_.shm()) {
       const auto publisher = formal_reference_pub_;
@@ -370,17 +400,37 @@ class PinocchioVelocityIk {
     spinner.start();
     startFeasibilityWorker();
     velocity_ik::configureIkThread();
-    ros::WallRate rate(solver_rate_hz_);
+    const int64_t period_ns = std::max<int64_t>(
+        100000LL, static_cast<int64_t>(1.0e9 / std::max(solver_rate_hz_, 1.0)));
+    int64_t next_due_ns = 0;
     kuavo_e2e::Deadline deadline(0);
     uint64_t runtime_probe_serial=0;
     while (ros::ok()) {
       velocity_ik::runtime_probe::Scope runtime_scope(runtime_probe_,++runtime_probe_serial);
-      if (deadline.enabled()) deadline.wait();
+      if (deadline.enabled()) {
+        deadline.wait();
+      }
       velocity_ik::runtime_probe::point(2);
       publishOnce();
       velocity_ik::runtime_probe::point(94);
       runtime_scope.reference(reference_sequence_);
-      if (!deadline.enabled()) rate.sleep();
+      if (!deadline.enabled()) {
+        timespec now_ts{};
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        const int64_t now_ns = static_cast<int64_t>(now_ts.tv_sec) * 1000000000LL + now_ts.tv_nsec;
+        if (next_due_ns == 0) {
+          next_due_ns = now_ns + period_ns;
+        } else {
+          next_due_ns += period_ns;
+          // Skip expired releases instead of firing zero-sleep catch-up bursts
+          if (next_due_ns < now_ns) {
+            next_due_ns = now_ns + period_ns - ((now_ns - next_due_ns) % period_ns);
+          }
+        }
+        timespec due_ts{static_cast<time_t>(next_due_ns / 1000000000LL),
+                        static_cast<long>(next_due_ns % 1000000000LL)};
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &due_ts, nullptr) == EINTR) {}
+      }
       velocity_ik::runtime_probe::point(96);
     }
     stopFeasibilityWorker();
@@ -411,6 +461,7 @@ class PinocchioVelocityIk {
     Eigen::Quaterniond root_orientation{Eigen::Quaterniond::Identity()};
     Eigen::Vector3d chest_position{Eigen::Vector3d::Zero()};
     Eigen::Quaterniond chest_orientation{Eigen::Quaterniond::Identity()};
+    velocity_ik::ContinuousTorsoOrientation torso_orientation;
     Eigen::Vector3d head_position{Eigen::Vector3d::Zero()};
     Eigen::Vector3d left_shoulder_position{Eigen::Vector3d::Zero()};
     Eigen::Vector3d right_shoulder_position{Eigen::Vector3d::Zero()};
@@ -483,6 +534,7 @@ class PinocchioVelocityIk {
     bool valid{false};
     bool torso_control_enabled{false};  // explicit operator permission, default locked
     bool torso_position_hold{false};
+    bool knee_leg_hold{false};
     uint64_t torso_operation_seq{0};
     bool arm_hold{false};
     uint64_t arm_operation_seq{0};
@@ -493,6 +545,8 @@ class PinocchioVelocityIk {
     uint64_t unique_sequence{0};
     double receive_monotonic_ns=0;
     uint32_t source_frame_seq=0;
+
+    bool torsoHeightHeld() const { return torso_position_hold || knee_leg_hold; }
   };
 
   struct SessionBodyAnchor {
@@ -506,6 +560,7 @@ class PinocchioVelocityIk {
     Eigen::Vector4d accumulated_torso_delta{Eigen::Vector4d::Zero()};
     // Independent height/pitch clutch; yaw and hand alignment keep their anchors.
     Eigen::Vector2d position_resume_offset{Eigen::Vector2d::Zero()};
+    std::array<bool, 2> position_held{};  // Height and pitch at the last valid torso update.
     uint64_t session_id{0};
     uint64_t generation{0};
     uint64_t coordinate_epoch{0};
@@ -902,7 +957,7 @@ class PinocchioVelocityIk {
   bool manualLowerBodyService(wheel_arm_abs_vel::ManualLowerBody::Request& req,
                               wheel_arm_abs_vel::ManualLowerBody::Response& res) {
     using Request = wheel_arm_abs_vel::ManualLowerBody::Request;
-    std::lock_guard<std::mutex> lock(manual_lower_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(manual_lower_mutex_);
     std::string reason;
     if (req.command == Request::QUERY) res.accepted = true;
     else if (req.command == Request::SET_TARGET) {
@@ -959,7 +1014,7 @@ class PinocchioVelocityIk {
           position_limit_margin_, boundary_brake_guard_);
       snapshot.lower[j]=envelope.lower; snapshot.upper[j]=envelope.upper;
     }
-    std::lock_guard<std::mutex> lock(manual_lower_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(manual_lower_mutex_);
     const auto previous = manual_lower_.state;
     manual_lower_.update(snapshot, dt);
     moving = manual_lower_.state == velocity_ik::ManualLowerBody::Moving;
@@ -1338,6 +1393,10 @@ class PinocchioVelocityIk {
     pnh_.param("preparation_lower_measured_position_tolerance", preparation_lower_measured_position_tolerance_, 0.015);
     pnh_.param("preparation_velocity_tolerance",
                preparation_velocity_tolerance_, 0.030);
+    pnh_.param("preparation_measured_velocity_tolerance",
+               preparation_measured_velocity_tolerance_, 0.150);
+    pnh_.param("preparation_lower_measured_velocity_tolerance",
+               preparation_lower_measured_velocity_tolerance_, 0.100);
     pnh_.param("preparation_settle_cycles",
                preparation_settle_cycles_required_, 25);
     auto& startup = startup_readiness_.settings;
@@ -1868,6 +1927,18 @@ class PinocchioVelocityIk {
     }
     preparation_velocity_tolerance_ = std::max(
         1.0e-3, preparation_velocity_tolerance_);
+    if (!std::isfinite(preparation_measured_velocity_tolerance_)) {
+      preparation_measured_velocity_tolerance_ = 0.150;
+    }
+    if (!std::isfinite(preparation_lower_measured_velocity_tolerance_)) {
+      preparation_lower_measured_velocity_tolerance_ = 0.100;
+    }
+    // Raw joint_v is noisier than the stopped command. Never make a measured
+    // gate stricter than the reference stop threshold.
+    preparation_measured_velocity_tolerance_ = std::max(
+        preparation_velocity_tolerance_, preparation_measured_velocity_tolerance_);
+    preparation_lower_measured_velocity_tolerance_ = std::max(
+        preparation_velocity_tolerance_, preparation_lower_measured_velocity_tolerance_);
     preparation_settle_cycles_required_ = std::max(
         1, preparation_settle_cycles_required_);
     natural_hang_arm_threshold_ = std::max(
@@ -2350,7 +2421,7 @@ class PinocchioVelocityIk {
                          double packet_dt, double source_stamp_dt,
                          double unique_sample_dt, double feedforward_sample_age,
                          double max_position_delta, double max_orientation_delta,
-                         std::unique_lock<std::mutex>* data_lock) {
+                         std::unique_lock<velocity_ik::PrioInheritMutex>* data_lock) {
     if (!publish_input_debug_) {
       data_lock->unlock();
       return;
@@ -2448,6 +2519,7 @@ class PinocchioVelocityIk {
     next.control_state = message->control_state;
     next.torso_control_enabled = message->torso_control_enabled;
     next.torso_position_hold = message->torso_position_hold;
+    next.knee_leg_hold = message->knee_leg_hold;
     next.torso_operation_seq = message->torso_operation_seq;
     next.arm_hold = message->arm_hold;
     next.arm_operation_seq = message->arm_operation_seq;
@@ -2558,11 +2630,12 @@ class PinocchioVelocityIk {
     if (next.body.frame_id != body_tracking_frame_name_) {
       next.body.chest_valid = false;
     }
+    const bool chest_observation_valid = next.body.torsoValid();
 
     valid = valid && next.body.torsoValid() &&
         std::isfinite(next.source_relative_age) && next.source_relative_age <= target_timeout_;
     const bool source_allowed = sourceAllowed(message->source);
-    std::unique_lock<std::mutex> lock(data_mutex_);
+    std::unique_lock<velocity_ik::PrioInheritMutex> lock(data_mutex_);
     // Within one mapper session, an old operation cannot restore authority,
     // even if it repeats the last pose stamp (lifecycle-only publication).
     if (source_allowed && next.source == target_.source &&
@@ -2599,7 +2672,8 @@ class PinocchioVelocityIk {
     if (same_arm_contract && (next.torso_operation_seq < target_.torso_operation_seq ||
         (next.torso_operation_seq != 0 && next.torso_operation_seq == target_.torso_operation_seq &&
          (next.torso_control_enabled != target_.torso_control_enabled ||
-          next.torso_position_hold != target_.torso_position_hold)))) {
+          next.torso_position_hold != target_.torso_position_hold ||
+          next.knee_leg_hold != target_.knee_leg_hold)))) {
       ++rejected_invalid_count_;
       return;  // A delayed permission packet cannot unlock a newer torso hold.
     }
@@ -2730,6 +2804,14 @@ class PinocchioVelocityIk {
       return;
     }
 
+    // Retain only the angle representation across an invalid/lifecycle packet
+    // in the same coordinates. It renews neither pose freshness nor authority,
+    // and prevents losing an unwrapped yaw branch before the next valid frame.
+    if (next.source == target_.source &&
+        next.body.frame_id == target_.body.frame_id &&
+        next.body.coordinate_epoch == target_.body.coordinate_epoch) {
+      next.body.torso_orientation = target_.body.torso_orientation;
+    }
     if (!valid) {
       ++rejected_invalid_count_;
       target_source_active_ = false;
@@ -2888,6 +2970,19 @@ class PinocchioVelocityIk {
       next.body_feedforward_sample_receive_time=next.receive_time;
     }
 
+    // Preserve the orientation branch across X+B/session metadata changes in
+    // the same tracking coordinates. The fixed human anchor is independently
+    // retained/recaptured by the existing X+B/X+A lifecycle. A source or body
+    // coordinate change starts a fresh representation.
+    if ((new_observation && chest_observation_valid) ||
+        !next.body.torso_orientation.valid) {
+      const Eigen::Matrix3d chest_calibration =
+          rotationFromRpy(Eigen::Vector3d(M_PI / 2.0, 0.0, M_PI / 2.0));
+      next.body.torso_orientation.update(
+          next.body.chest_orientation.toRotationMatrix() * chest_calibration.transpose(),
+          next.source_stamp.toSec());
+    }
+
     next.valid = true;
     target_source_active_ = true;
     source_interrupted_ = false;
@@ -2940,7 +3035,7 @@ class PinocchioVelocityIk {
         return;
       }
     }
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
     if (!robot_measurement_freshness_.observe(message->header.stamp.toNSec(),
             ros::Time::now().toNSec(), static_cast<int64_t>(monotonicNs()), robot_state_timeout_)) {
       ROS_WARN_THROTTLE(2.0, "[VelocityIk] stale/repeated/future joint measurement rejected");
@@ -3004,7 +3099,7 @@ class PinocchioVelocityIk {
     const Eigen::Matrix3d rotation = orientation.toRotationMatrix();
     const double wrapped_yaw = std::atan2(rotation(1, 0), rotation(0, 0));
 
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
     if (!base_measurement_freshness_.observe(message->header.stamp.toNSec(),
             ros::Time::now().toNSec(), static_cast<int64_t>(monotonicNs()), base_state_timeout_)) {
       ROS_WARN_THROTTLE(2.0, "[VelocityIk] stale/repeated/future base measurement rejected");
@@ -3057,7 +3152,7 @@ class PinocchioVelocityIk {
     if (message->data.size() < 3) {
       return;
     }
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
     current_arm_mode_ = static_cast<int>(std::lround(message->data.at(0)));
     target_arm_mode_ = static_cast<int>(std::lround(message->data.at(1)));
     arm_mode_transitioning_ = std::lround(message->data.at(2)) != 0;
@@ -3198,11 +3293,12 @@ class PinocchioVelocityIk {
   }
 
   static std::array<double, kLowerBodyDof> torsoJointPermissions(
-      bool enabled, bool position_hold, bool preparing = false) {
+      bool enabled, bool position_hold, bool preparing, bool knee_leg_hold) {
     // PREPARE is an explicit full-body operation, independent of follow clutches.
     const double pitch = preparing || (enabled && !position_hold) ? 1.0 : 0.0;
     const double yaw = preparing || enabled ? 1.0 : 0.0;
-    return {{pitch, pitch, pitch, yaw}};
+    const double knee_leg = knee_leg_hold && !preparing ? 0.0 : pitch;
+    return {{knee_leg, knee_leg, pitch, yaw}};
   }
 
   bool calculateBodyTaskTerms(
@@ -3237,7 +3333,7 @@ class PinocchioVelocityIk {
       (*task_jacobian)(1, lowerBodyDecisionIndex(j)) = 1.0;
     }
     (*task_jacobian)(2, lowerBodyDecisionIndex(3)) = 1.0;
-    const Eigen::Vector3d error =
+    Eigen::Vector3d error =
         (request.target.body_intent.desired_torso_feature - current).tail<3>();
     const double ff_scale = 1.0;
     Eigen::Vector3d correction=torso_tracking_gain_.cwiseProduct(error);
@@ -3247,11 +3343,17 @@ class PinocchioVelocityIk {
         correction(axis)=std::clamp(correction(axis),-acquisition_angular_speed_,acquisition_angular_speed_);
     }
     *task_velocity = ff_scale * request.target.body_intent.desired_torso_velocity.tail<3>() + correction;
+    // Omit held tasks from both the QP and the published error. Joint braking
+    // remains the responsibility of calculatePositionVelocityBounds.
+    if (request.target.torsoHeightHeld()) {
+      task_jacobian->row(0).setZero();
+      (*task_velocity)(0) = 0.0;
+      error(0) = 0.0;
+    }
     if (request.target.torso_position_hold) {
-      // The locked pitch chain must not compete with yaw or arm objectives.
-      // Its exact brake/hold equalities live in calculatePositionVelocityBounds.
-      task_jacobian->topRows(2).setZero();
-      task_velocity->head(2).setZero();
+      task_jacobian->row(1).setZero();
+      (*task_velocity)(1) = 0.0;
+      error(1) = 0.0;
     }
     for (int axis=0;axis<3;++axis) {
       const double normal=std::abs((*task_velocity)(axis));
@@ -3519,6 +3621,7 @@ class PinocchioVelocityIk {
                   measured_q, capture_context_.get(), &capture_q_full_);
     if (preserve_resolved_intent && previous.valid &&
         last_body_intent_.torso_valid) {
+      next.position_held = previous.position_held;
       next.accumulated_root_translation =
           last_body_intent_.root_translation;
       next.accumulated_torso_delta =
@@ -3530,6 +3633,7 @@ class PinocchioVelocityIk {
           previous.robot_torso_pose_session;
       next.neutral_hand_position = previous.neutral_hand_position;
     } else {
+      next.position_held = {target.torsoHeightHeld(), target.torso_position_hold};
       next.accumulated_root_translation.setZero();
       next.accumulated_torso_delta.setZero();
       setPlantDecisionPositionsInContext(
@@ -3577,36 +3681,22 @@ class PinocchioVelocityIk {
       return intent;
     }
     const auto& anchor = session_body_anchor_.human;
-    // Anatomical chest axes, identical to Quest's fixed chest calibration.
-    // Never derive spatial axes from either wrist or from Root orientation.
-    const Eigen::Matrix3d chest_calibration =
-        rotationFromRpy(Eigen::Vector3d(M_PI / 2.0, 0.0, M_PI / 2.0));
-    const Eigen::Matrix3d rotation =
-        target.body.chest_orientation.toRotationMatrix() * chest_calibration.transpose();
-    const Eigen::Matrix3d anchor_rotation =
-        anchor.chest_orientation.toRotationMatrix() * chest_calibration.transpose();
-    const auto pitch = [](const Eigen::Matrix3d& r) {
-      return std::atan2(-r(2, 0), std::hypot(r(0, 0), r(1, 0)));
-    };
-    const double yaw = std::atan2(rotation(1, 0), rotation(0, 0));
-    const double anchor_yaw =
-        std::atan2(anchor_rotation(1, 0), anchor_rotation(0, 0));
+    // Both angles were resolved together once in targetCallback. In
+    // particular a pitch crossing 90 degrees must not invert waist heading.
+    const auto& orientation = target.body.torso_orientation;
+    const auto& anchor_orientation = anchor.torso_orientation;
     Eigen::Vector4d delta = session_body_anchor_.accumulated_torso_delta;
     // No horizontal locomotion or hand-error recruitment in fixed-base IK.
     delta(1) += torso_height_gain_ *
         (target.body.chest_position.z() - anchor.chest_position.z());
-    delta(2) += torso_pitch_gain_ * (pitch(rotation) - pitch(anchor_rotation));
-    delta(3) += torso_yaw_gain_ * shortestAngularDelta(anchor_yaw, yaw);
+    delta(2) += torso_pitch_gain_ * (orientation.rpy.y() - anchor_orientation.rpy.y());
+    delta(3) += torso_yaw_gain_ * (orientation.rpy.z() - anchor_orientation.rpy.z());
     intent.desired_torso_feature = session_body_anchor_.robot_torso_feature + delta;
     intent.desired_torso_feature.segment<2>(1) += session_body_anchor_.position_resume_offset;
-    const auto& omega = target.body.chest_angular_ff;
-    const double pitch_rate = -std::sin(yaw) * omega.x() + std::cos(yaw) * omega.y();
-    const double yaw_rate = omega.z() +
-        (std::cos(yaw) * omega.x() + std::sin(yaw) * omega.y()) *
-        std::tan(std::clamp(pitch(rotation), -1.45, 1.45));
     intent.desired_torso_velocity <<
         0.0, torso_height_gain_ * target.body.chest_linear_ff.z(),
-        torso_pitch_gain_ * pitch_rate, torso_yaw_gain_ * yaw_rate;
+        torso_pitch_gain_ * orientation.pitch_yaw_rate.x(),
+        torso_yaw_gain_ * orientation.pitch_yaw_rate.y();
     intent.desired_base_translation = session_anchor_.translation;
     intent.desired_base_velocity.setZero();
     intent.torso_valid = true;
@@ -4989,14 +5079,95 @@ class PinocchioVelocityIk {
     return bits;
   }
 
+  // X+B resume matches ik_ros_uni: solve once from a neutral arm seed so the
+  // elbow does not stay in the paused pose's inverted basin, then interpolate
+  // joints from the held posture to that solution.
+  bool solveResumeArmGoalFromNeutral(const TargetSnapshot& target, const DecisionVector& held,
+                                     DecisionVector* goal) {
+    if (!target.arm_target_torso_relative) return false;
+    const auto lower = [&](int i) {
+      return position_lower_[i] + position_limit_margin_ + boundary_brake_guard_;
+    };
+    const auto upper = [&](int i) {
+      return position_upper_[i] - position_limit_margin_ - boundary_brake_guard_;
+    };
+    DecisionVector q = held;
+    for (int a = 0; a < kArmCount; ++a) if (armIsControlled(a))
+      for (int k = 0; k < kJointsPerArm; ++k) {
+        const int i = armDecisionIndex(a, k);
+        q[i] = std::clamp(0.0, lower(i), upper(i));
+      }
+    const DecisionVector neutral = q;
+    constexpr int kIterations = 60;
+    constexpr double kPosture = 0.1;
+    for (int iter = 0; iter < kIterations; ++iter) {
+      setPlantDecisionPositions(q);
+      const auto& torso = plant_->GetFrameByName(torso_frame_name_);
+      std::array<Vector7d, kArmCount> steps;
+      double max_step = 0.;
+      bool finite = true;
+      for (int a = 0; a < kArmCount; ++a) {
+        steps[a].setZero();
+        if (!armIsControlled(a)) continue;
+        const auto& arm_goal = target.arm[a];
+        const auto& hand = hand_frame_names_[a];
+        const auto pose = plant_->GetFrameByName(hand).CalcPose(*plant_context_, torso);
+        const auto jp = selectArmColumns(frameTranslationJacobianRelative(hand, torso_frame_name_), a);
+        const auto jr = selectArmColumns(frameAngularJacobianRelative(hand, torso_frame_name_), a);
+        const Eigen::Vector3d ep = arm_goal.hand_position - pose.translation();
+        const Eigen::Vector3d er = rotationLog(
+            arm_goal.hand_orientation.toRotationMatrix() * pose.rotation().matrix().transpose());
+        const double wr = hand_orientation_weight_ * std::pow(feasibility_characteristic_length_, 2);
+        using M7 = Eigen::Matrix<double, kJointsPerArm, kJointsPerArm>;
+        M7 normal = hand_position_weight_ * jp.transpose() * jp + wr * jr.transpose() * jr;
+        Vector7d rhs = hand_position_weight_ * jp.transpose() * ep + wr * jr.transpose() * er;
+        if (arm_goal.elbow_valid) {
+          const auto& elbow = elbow_frame_names_[a];
+          const auto je = selectArmColumns(frameTranslationJacobianRelative(elbow, torso_frame_name_), a);
+          const Eigen::Vector3d ee = arm_goal.elbow_position -
+              plant_->GetFrameByName(elbow).CalcPose(*plant_context_, torso).translation();
+          const double we = elbowPositionWeight(target, a);
+          normal.noalias() += we * je.transpose() * je;
+          rhs.noalias() += we * je.transpose() * ee;
+        }
+        for (int k = 0; k < kJointsPerArm; ++k) {
+          const int i = armDecisionIndex(a, k);
+          normal(k, k) += kPosture;
+          rhs[k] += kPosture * (neutral[i] - q[i]);
+        }
+        normal.diagonal().array() += .001 * hand_position_weight_;
+        Vector7d step = normal.ldlt().solve(rhs);
+        if (!step.allFinite()) { finite = false; break; }
+        const double scale = std::min(1., .10 / std::max(1e-12, step.cwiseAbs().maxCoeff()));
+        steps[a] = scale * step;
+        max_step = std::max(max_step, steps[a].cwiseAbs().maxCoeff());
+      }
+      if (!finite) {
+        setPlantDecisionPositions(held);
+        return false;
+      }
+      for (int a = 0; a < kArmCount; ++a) if (armIsControlled(a))
+        for (int k = 0; k < kJointsPerArm; ++k) {
+          const int i = armDecisionIndex(a, k);
+          q[i] = std::clamp(q[i] + steps[a][k], lower(i), upper(i));
+        }
+      if (max_step < 1e-4) break;
+    }
+    *goal = q;
+    setPlantDecisionPositions(held);
+    return true;
+  }
+
   // Legacy mode-2 joint interpolation: start at the executing arm reference,
   // keep updating the endpoint, and use one progress value for both arms.
   // Only a new follow operation captures a start; ordinary VR frames do not.
+  // X+B captures the endpoint from a neutral seed instead of the held pose.
   bool beginOrContinueArmEntry(const TargetSnapshot& target, uint64_t base_epoch,
                                bool following, const DecisionVector& q) {
     if (!following) {
       if (entry_active_) entry_key_valid_ = false;
       entry_active_ = false;
+      entry_neutral_seed_ = false;
       return false;
     }
     const std::array<uint64_t,5> key{{target.session_id, target.generation,
@@ -5007,6 +5178,15 @@ class PinocchioVelocityIk {
       entry_active_ = true;
       entry_progress_ = entry_tail_time_ = 0.;
       entry_start_q_ = entry_goal_q_ = q;
+      entry_neutral_seed_ = false;
+      if (arm_only_join_) {
+        if (solveResumeArmGoalFromNeutral(target, q, &entry_goal_q_)) {
+          entry_neutral_seed_ = true;
+          ROS_INFO("[VelocityIk] X+B resume solved the arm target from a neutral seed");
+        } else {
+          ROS_WARN("[VelocityIk] X+B resume kept the held arm seed; neutral solve was rejected");
+        }
+      }
     }
     return entry_active_;
   }
@@ -5029,7 +5209,19 @@ class PinocchioVelocityIk {
     const auto& torso=plant_->GetFrameByName(torso_frame_name_);
     double largest=0.;
     int rows=0;
-    for (int a=0; a<kArmCount; ++a) {
+    // The neutral solution is already the interpolation endpoint. A filtered
+    // hand target still starts at the held pose and would walk that solution
+    // back into elbow flexion.
+    if (entry_neutral_seed_) {
+      for (int a=0; a<kArmCount; ++a) if (armIsControlled(a)) {
+        rows += kJointsPerArm;
+        for (int k=0; k<kJointsPerArm; ++k) {
+          const int i=armDecisionIndex(a,k);
+          largest=std::max(largest,std::abs(entry_goal_q_[i]-entry_start_q_[i]));
+        }
+      }
+    }
+    for (int a=0; a<kArmCount && !entry_neutral_seed_; ++a) {
       if (!armIsControlled(a)) continue;
       const auto& goal=request.target.arm[a];
       const auto& hand=hand_frame_names_[a];
@@ -5046,7 +5238,8 @@ class PinocchioVelocityIk {
         const auto& elbow=elbow_frame_names_[a];
         const auto je=selectArmColumns(frameTranslationJacobianRelative(elbow,torso_frame_name_),a);
         const Eigen::Vector3d ee=goal.elbow_position-plant_->GetFrameByName(elbow).CalcPose(*plant_context_,torso).translation();
-        const double we=elbowPositionWeight(request.target,a)*(1.-smoothStep01((ep.norm()-.05)/.15));
+        const double elbow_scale = 1.-smoothStep01((ep.norm()-.05)/.15);
+        const double we=elbowPositionWeight(request.target,a)*elbow_scale;
         normal.noalias()+=we*je.transpose()*je;
         rhs.noalias()+=we*je.transpose()*ee;
       }
@@ -6219,10 +6412,14 @@ class PinocchioVelocityIk {
           // Deliberately low-bandwidth execution, NOT the chest measurement
           // used for hand geometry. Raw body FF must not bypass this shaper.
           torso_reference_.step(p,Eigen::Vector3d::Zero(),cycle_dt,torso_reference_frequency_);
-          if (world_target.torso_position_hold) {
-            torso_reference_.p.head<2>() =
-                torsoFeatureInContext(reference_q_,plant_context_.get(),&q_full_).segment<2>(1);
-            torso_reference_.v.head<2>().setZero();
+          if (world_target.torsoHeightHeld()) {
+            const auto current = torsoFeatureInContext(reference_q_, plant_context_.get(), &q_full_);
+            torso_reference_.p(0) = current(1);
+            torso_reference_.v(0) = 0.0;
+            if (world_target.torso_position_hold) {
+              torso_reference_.p(1) = current(2);
+              torso_reference_.v(1) = 0.0;
+            }
           }
           body.desired_torso_feature.tail<3>()=torso_reference_.p;
           body.desired_torso_velocity.tail<3>()=torso_reference_.v;
@@ -6234,7 +6431,7 @@ class PinocchioVelocityIk {
           if (!msg || msg->producer_instance != execution_instance_ ||
               msg->q.size() != static_cast<std::size_t>(decisionDofCount()) ||
               msg->dq.size() != msg->q.size() || msg->ddq.size() != msg->q.size()) return;
-          std::lock_guard<std::mutex> lock(data_mutex_);
+          std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
           if (execution_feedback_freshness_.accept(msg->execution_clock_domain,
                   msg->execution_owner_instance, 0, 0, msg->owner_feedback_seq,
                   msg->generated_monotonic_ns, velocity_ik_execution::executionSteadyNs(),
@@ -6261,7 +6458,7 @@ class PinocchioVelocityIk {
         return;
       }
     }
-    std::lock_guard<std::mutex> lock(controller_startup_arm_pose_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> lock(controller_startup_arm_pose_mutex_);
     if (controller_startup_arm_pose_) {
       if (pose->position != controller_startup_arm_pose_->position)
         ROS_ERROR_THROTTLE(2.0, "[VelocityIk] Controller startup arm pose changed; restart IK to adopt a new endpoint");
@@ -6274,7 +6471,7 @@ class PinocchioVelocityIk {
     if (use_controller_startup_arm_pose_ && !controller_startup_arm_pose_applied_) {
       sensor_msgs::JointState::ConstPtr pose;
       {
-        std::lock_guard<std::mutex> lock(controller_startup_arm_pose_mutex_);
+        std::lock_guard<velocity_ik::PrioInheritMutex> lock(controller_startup_arm_pose_mutex_);
         pose = controller_startup_arm_pose_;
       }
       if (!pose) {
@@ -6328,9 +6525,10 @@ class PinocchioVelocityIk {
     double robot_measurement_age;
     double base_measurement_age;
     double sensor_stamp=0,sensor_receive_ns=0;uint32_t sensor_seq=0;
+    wheel_arm_abs_vel::WholeBodyIkReference::ConstPtr execution_feedback;
     velocity_ik::runtime_probe::point(20);
     {
-      std::lock_guard<std::mutex> lock(data_mutex_);
+      std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
       velocity_ik::runtime_probe::point(21);
       target = target_;
       fixed_prepare_transaction = fixed_prepare_transaction_;
@@ -6354,16 +6552,12 @@ class PinocchioVelocityIk {
           ? base_measurement_freshness_.age(measurement_now_ns)
           : 0.0;
       sensor_stamp=sensor_source_stamp_.toSec();sensor_seq=sensor_source_seq_;sensor_receive_ns=sensor_receive_ns_;
+      execution_feedback = execution_feedback_;
     }
 
     velocity_ik::runtime_probe::point(22);
-    wheel_arm_abs_vel::WholeBodyIkReference::ConstPtr execution_feedback;
     velocity_ik::runtime_probe::point(23);
-    {
-      std::lock_guard<std::mutex> lock(data_mutex_);
-      velocity_ik::runtime_probe::point(24);
-      execution_feedback = execution_feedback_;
-    }
+    velocity_ik::runtime_probe::point(24);
     velocity_ik::runtime_probe::point(25);
     if (enable_takeover_ && execution_feedback &&
         execution_feedback->owner_feedback_seq != execution_feedback_applied_seq_ &&
@@ -6550,7 +6744,7 @@ class PinocchioVelocityIk {
       }
       base_coordinate_jump = false;
       {
-        std::lock_guard<std::mutex> lock(data_mutex_);
+        std::lock_guard<velocity_ik::PrioInheritMutex> lock(data_mutex_);
         base_coordinate_jump_detected_ = false;
       }
       if (!retain_owned_reference) {
@@ -6978,26 +7172,29 @@ class PinocchioVelocityIk {
     }
     const bool torso_control_allowed = target.torso_control_enabled && torso_control_requested_;
     BodyIntent body_intent = torso_control_allowed ? calculateBodyIntent(target) : BodyIntent{};
-    if (torso_control_allowed && body_intent.torso_valid && source_target_fresh && contract_active) {
+    if (!torso_control_allowed) {
+      session_body_anchor_.position_held = {};
+    } else if (body_intent.torso_valid && source_target_fresh && contract_active) {
       const Eigen::Vector4d current_torso =
           torsoFeatureInContext(reference_q_, capture_context_.get(), &capture_q_full_);
-      if (torso_was_requested && torso_position_hold_requested_ && !target.torso_position_hold) {
-        // Discard only height/pitch motion accumulated while locked. Reusing
-        // captureSessionBodyAnchor here would also clutch the live yaw channel.
-        session_body_anchor_.position_resume_offset +=
-            current_torso.segment<2>(1) - body_intent.desired_torso_feature.segment<2>(1);
-        body_intent.desired_torso_feature.segment<2>(1) = current_torso.segment<2>(1);
-        body_intent.desired_torso_velocity.segment<2>(1).setZero();
-        if (torso_reference_.valid) {
-          torso_reference_.p.head<2>() = current_torso.segment<2>(1);
-          torso_reference_.v.head<2>().setZero();
+      const std::array<bool, 2> held{target.torsoHeightHeld(), target.torso_position_hold};
+      for (int axis = 0; axis < 2; ++axis) {
+        const int feature = axis + 1;  // z, pitch in [x, z, pitch, yaw]
+        const bool released = torso_was_requested && session_body_anchor_.position_held[axis] && !held[axis];
+        if (released) {
+          session_body_anchor_.position_resume_offset(axis) +=
+              current_torso(feature) - body_intent.desired_torso_feature(feature);
+          if (torso_reference_.valid) {
+            torso_reference_.p(axis) = current_torso(feature);
+            torso_reference_.v(axis) = 0.0;
+          }
+        }
+        if (held[axis] || released) {
+          body_intent.desired_torso_feature(feature) = current_torso(feature);
+          body_intent.desired_torso_velocity(feature) = 0.0;
         }
       }
-      if (target.torso_position_hold) {
-        body_intent.desired_torso_feature.segment<2>(1) = current_torso.segment<2>(1);
-        body_intent.desired_torso_velocity.segment<2>(1).setZero();
-      }
-      torso_position_hold_requested_ = target.torso_position_hold;
+      session_body_anchor_.position_held = held;
     }
     if (body_intent.torso_valid && source_target_fresh && contract_active &&
         !dynamic_fault_latched_ && !reference_tracking_fault_latched_) {
@@ -7014,7 +7211,7 @@ class PinocchioVelocityIk {
     const bool unlock_guarded = unlock_owns || unlock_phase_ == UnlockPhase::Joining;
     const bool allow_join_torso = torso_control_allowed && (!unlock_guarded || arm_only_join_);
     const bool direct_entry = ready_follow_guard_ && unlock_phase_ == UnlockPhase::Joining;
-    const bool arm_entry = beginOrContinueArmEntry(target, base_coordinate_epoch,
+    const bool arm_entry = beginOrContinueArmEntry(aligned_torso_target, base_coordinate_epoch,
         (!unlock_enabled_ || direct_entry) && tracking && !manual_override && !target.arm_hold, reference_q_);
     const double entry_progress_before_solve = entry_progress_;
     const double entry_tail_before_solve = entry_tail_time_;
@@ -7057,7 +7254,7 @@ class PinocchioVelocityIk {
           std::max(0.0, body_feedforward_age);
       request.lower_body_recruitment = allow_join_torso ? 1.0 : 0.0;
       request.lower_joint_recruitment = torsoJointPermissions(
-          allow_join_torso, target.torso_position_hold);
+          allow_join_torso, target.torso_position_hold, false, target.knee_leg_hold);
       request.base_recruitment = 0.0;
       populateBaseSessionBounds(&request);
       request.tracking = true;
@@ -7135,7 +7332,7 @@ class PinocchioVelocityIk {
     active_reach_assist_demand_ = 0.0;
     active_lower_body_recruitment_ = manual_moving || (tracking && torso_control_allowed) ? 1.0 : 0.0;
     active_lower_joint_recruitment_ = torsoJointPermissions(
-        tracking && torso_control_allowed, target.torso_position_hold, manual_moving);
+        tracking && torso_control_allowed, target.torso_position_hold, manual_moving, target.knee_leg_hold);
     active_base_recruitment_ = 0.0;
     // An admitted ready-pose operation owns all lower joints independently
     // of human torso-follow permission. The preparing predicate retains the
@@ -7158,7 +7355,7 @@ class PinocchioVelocityIk {
     safety_request.lower_body_recruitment =
         supervisor_lower_body_recruitment;
     safety_request.lower_joint_recruitment = torsoJointPermissions(
-        torso_control_allowed, target.torso_position_hold, preparing);
+        torso_control_allowed, target.torso_position_hold, preparing, target.knee_leg_hold);
     safety_request.base_recruitment =
         supervisor_base_recruitment;
     populateBaseSessionBounds(&safety_request);
@@ -7225,7 +7422,20 @@ class PinocchioVelocityIk {
       double measured_position_error = 0.0;
       double lower_reference_error = 0.0;
       double lower_measured_error = 0.0;
-      double selected_velocity = 0.0;
+      double reference_velocity = 0.0;
+      bool measured_velocity_settled = true;
+      const auto note_settle_velocity = [&](int index) {
+        reference_velocity = std::max(
+            reference_velocity, std::abs(reference_dq_(index)));
+        const double measured_velocity_limit = std::max(
+            preparation_velocity_tolerance_,
+            isDecisionGroup(index, DofGroup::kLowerBody)
+                ? preparation_lower_measured_velocity_tolerance_
+                : preparation_measured_velocity_tolerance_);
+        if (std::abs(measured_dq(index)) > measured_velocity_limit) {
+          measured_velocity_settled = false;
+        }
+      };
       // Measure convergence for both implementations. The direct X+A
       // return replaces the legacy fixed-step arm command below; lower-body
       // reset retains its existing proportional velocity limits.
@@ -7243,9 +7453,7 @@ class PinocchioVelocityIk {
           measured_position_error = std::max(
               measured_position_error,
               std::abs(preparation_target(index) - measured_q(index)));
-          selected_velocity = std::max(
-              selected_velocity, std::abs(reference_dq_(index)));
-          selected_velocity = std::max(selected_velocity, std::abs(measured_dq(index)));
+          note_settle_velocity(index);
         }
       }
       const double arm_total_distance = std::sqrt(arm_total_distance_sq);
@@ -7314,9 +7522,7 @@ class PinocchioVelocityIk {
           lower_measured_error = std::max(lower_measured_error,
               std::abs(preparation_target(index) - measured_q(index)));
         }
-        selected_velocity = std::max(
-            selected_velocity, std::abs(reference_dq_(index)));
-        selected_velocity = std::max(selected_velocity, std::abs(measured_dq(index)));
+        note_settle_velocity(index);
       };
       for (int joint = 0; joint < kLowerBodyDof; ++joint) {
         const int index = lowerBodyDecisionIndex(joint);
@@ -7361,7 +7567,8 @@ class PinocchioVelocityIk {
           reference_position_error <= preparation_position_tolerance_ &&
           measured_position_error <=
               preparation_measured_position_tolerance_ &&
-          selected_velocity <= preparation_velocity_tolerance_;
+          reference_velocity <= preparation_velocity_tolerance_ &&
+          measured_velocity_settled;
       preparation_settle_cycles_ = settled
           ? preparation_settle_cycles_ + 1
           : 0;
@@ -8023,7 +8230,7 @@ class PinocchioVelocityIk {
       const TargetSnapshot& target, double base_state_age, ShadowState state,
       bool reference_valid, bool emergency_dynamics_used, double task_scale,
       const DecisionVector& ddq) {
-    std::lock_guard<std::mutex> terminal_lock(terminal_publication_mutex_);
+    std::lock_guard<velocity_ik::PrioInheritMutex> terminal_lock(terminal_publication_mutex_);
     if (terminal_stop_requested_.load(std::memory_order_acquire) ||
         !enable_takeover_
 #ifndef VELOCITY_IK_OFFLINE_TEST
@@ -8112,8 +8319,8 @@ class PinocchioVelocityIk {
       wheel_arm_abs_vel::WholeBodyIkReference ros_message;
       if (kuavo_reference_shm::decode(message, ros_message)) formal_reference_pub_.publish(ros_message);
     }
-    const bool record_arm = legacy_arm_record_pub_.getNumSubscribers() > 0;
-    const bool record_lower = legacy_lower_record_pub_.getNumSubscribers() > 0;
+    const bool record_arm = legacy_arm_record_pub_.subscribed();
+    const bool record_lower = legacy_lower_record_pub_.subscribed();
     if ((record_arm || record_lower) && message.reference_seq % formal_reference_mirror_stride_ == 0) {
       diagnostics_.submit([this, message, record_arm, record_lower] {
         wheel_arm_abs_vel::WholeBodyIkReference ros_record;
@@ -8130,15 +8337,25 @@ class PinocchioVelocityIk {
   }
 
 
+  void initializeRecording() {
+    if (pnh_.param("publish_legacy_arm_traj", true))
+      legacy_arm_record_pub_.advertise(nh_, "/kuavo_arm_traj");
+    if (pnh_.param("publish_absolute_bag_topics", pnh_.param("publish_incremental_bag_topics", true))) {
+      legacy_lower_record_pub_.advertise(nh_, "/lb_leg_traj");
+      legacy_eef_record_pub_.advertise(nh_, "/drake_ik/eef_pose");
+      legacy_input_record_pub_.advertise(nh_, "/drake_ik/input_pos");
+    }
+  }
+
   bool absoluteRecordHasSubscribers() const {
-    return legacy_eef_record_pub_.getNumSubscribers() || legacy_input_record_pub_.getNumSubscribers();
+    return legacy_eef_record_pub_.subscribed() || legacy_input_record_pub_.subscribed();
   }
 
   // Diagnostic worker only: reuse its measured-state FK cache. The legacy absolute
   // TCP is end_frames_name_ik[1/2] + eef_z_offset, without velocity-only TCP overrides.
   void publishAbsoluteRecordInput(const std_msgs::Header& source_header,
       const TargetSnapshot& world_target) {
-    if (!world_target.valid || !legacy_input_record_pub_.getNumSubscribers()) return;
+    if (!world_target.valid || !legacy_input_record_pub_.subscribed()) return;
     const auto world_from_base = plant_->GetFrameByName(base_frame_name_).CalcPoseInWorld(*diagnostic_context_);
     const auto base_from_world = world_from_base.rotation().matrix().transpose().eval();
     kuavo_msgs::Float32MultiArrayStamped input;
@@ -8160,7 +8377,7 @@ class PinocchioVelocityIk {
 
   // Called after existing reference diagnostics set the reference-state context.
   void publishAbsoluteRecordEef(const std_msgs::Header& header, const DecisionVector& reference_q) {
-    if (!legacy_eef_record_pub_.getNumSubscribers()) return;
+    if (!legacy_eef_record_pub_.subscribed()) return;
     kuavo_msgs::twoArmHandPose eef;
     eef.header = header;
     eef.header.frame_id = base_frame_name_;
@@ -8653,7 +8870,7 @@ class PinocchioVelocityIk {
   velocity_ik::InputContinuity input_continuity_;
   velocity_ik::Acquisition acquisition_;
   std::array<uint64_t,5> entry_key_{};
-  bool entry_key_valid_{false}, entry_active_{false};
+  bool entry_key_valid_{false}, entry_active_{false}, entry_neutral_seed_{false};
   DecisionVector entry_start_q_, entry_goal_q_;
   double entry_progress_{1.}, entry_tail_time_{0.}, entry_duration_{.55}, entry_speed_{1.};
   double acquisition_joint_speed_=.80, acquisition_linear_speed_=.40;
@@ -8672,7 +8889,7 @@ class PinocchioVelocityIk {
   ros::Subscriber target_sub_;
   ros::Subscriber robot_state_sub_;
   ros::Subscriber controller_startup_arm_pose_sub_;
-  std::mutex controller_startup_arm_pose_mutex_;
+  velocity_ik::PrioInheritMutex controller_startup_arm_pose_mutex_;
   sensor_msgs::JointState::ConstPtr controller_startup_arm_pose_;
   bool use_controller_startup_arm_pose_{false};
   bool controller_startup_arm_pose_applied_{false};
@@ -8693,8 +8910,10 @@ class PinocchioVelocityIk {
   ros::Publisher reference_pub_;
   ros::Publisher mapper_status_pub_;
   ros::Publisher formal_reference_pub_;
-  ros::Publisher legacy_arm_record_pub_;
-  ros::Publisher legacy_lower_record_pub_, legacy_eef_record_pub_, legacy_input_record_pub_;
+  RecordingPublisher<sensor_msgs::JointState> legacy_arm_record_pub_;
+  RecordingPublisher<sensor_msgs::JointState> legacy_lower_record_pub_;
+  RecordingPublisher<kuavo_msgs::twoArmHandPose> legacy_eef_record_pub_;
+  RecordingPublisher<kuavo_msgs::Float32MultiArrayStamped> legacy_input_record_pub_;
   std::array<std::string, kArmCount> absolute_record_frame_names_;
   std::array<Eigen::Isometry3d, kArmCount> absolute_record_tcp_offsets_;
 
@@ -8754,10 +8973,10 @@ class PinocchioVelocityIk {
   double torso_pitch_half_range_{20.0 * M_PI / 180.0};
   double torso_yaw_half_range_{45.0 * M_PI / 180.0};
 
-  std::mutex data_mutex_;
+  velocity_ik::PrioInheritMutex data_mutex_;
   TargetSnapshot target_;
   velocity_ik::FixedPrepareTransaction fixed_prepare_transaction_;
-  std::mutex manual_lower_mutex_;
+  velocity_ik::PrioInheritMutex manual_lower_mutex_;
   velocity_ik::ManualLowerBody manual_lower_;
   ros::ServiceServer manual_lower_service_;
   uint64_t target_sequence_counter_{0};
@@ -8842,7 +9061,7 @@ class PinocchioVelocityIk {
   int candidate_hold_cycles_{0};
   ros::Subscriber terminal_stop_sub_;
   std::atomic<bool> terminal_stop_requested_{false};
-  std::mutex terminal_publication_mutex_;
+  velocity_ik::PrioInheritMutex terminal_publication_mutex_;
   kuavo_reference_shm::RosTransport reference_transport_;
   ros::Subscriber execution_owner_sub_;
   wheel_arm_abs_vel::WholeBodyIkReference::ConstPtr execution_feedback_;
@@ -9004,7 +9223,6 @@ class PinocchioVelocityIk {
   double ff_hold_time_{0.025};
   bool enable_body_mirroring_{true};
   bool torso_control_requested_{false};
-  bool torso_position_hold_requested_{false};
   bool enable_base_motion_{false};
   bool enable_root_translation_intent_{true};
   bool enable_root_yaw_intent_{false};
@@ -9095,6 +9313,8 @@ class PinocchioVelocityIk {
   double preparation_lower_position_tolerance_{0.008};
   double preparation_lower_measured_position_tolerance_{0.015};
   double preparation_velocity_tolerance_{0.030};
+  double preparation_measured_velocity_tolerance_{0.150};
+  double preparation_lower_measured_velocity_tolerance_{0.100};
   int preparation_settle_cycles_required_{25};
   int preparation_settle_cycles_{0};
   double cascade_lower_residual_start_{0.015};

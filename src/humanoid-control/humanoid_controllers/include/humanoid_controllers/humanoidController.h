@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <map>
 #include <humanoid_interface/HumanoidInterface.h>
@@ -81,6 +82,7 @@
 #include <sensor_msgs/JointState.h>
 #include "humanoid_controllers/rl/rl_switch_config.h"
 #include "humanoid_controllers/ControllerCmdBlend.h"
+#include "humanoid_controllers/LatestLocalizationBuffer.h"
 #include "humanoid_controllers/LowPassFilter5thOrder.h"
 #include "kuavo_solver/ankle/ankle_solver.h"
 #include "humanoid_interface/foot_planner/floatInterpolation.h"
@@ -264,7 +266,11 @@ namespace humanoid_controller
     bool preUpdateComplete() {return isPreUpdateComplete;}
     void update(const ros::Time &time, const ros::Duration &period);
     void starting(const ros::Time &time);
-    void stopping(const ros::Time & /*time*/) { mpcRunning_ = false; }
+    void stopping(const ros::Time & /*time*/) { haltArmCmdStream(); mpcRunning_ = false; }
+    // 离开插补时撤销发送权，并把最后实际下发的 q/v 记入交接缓存。不锁存停机。
+    void disarmArmCmdStream();
+    // 安全停机：同一互斥区内锁存禁止发送，并作废已经开始的这一拍。在途帧不能自行解除。
+    void haltArmCmdStream();
 
     /**
      * @brief 等待下一个控制周期（用于控制频率管理）
@@ -283,10 +289,15 @@ namespace humanoid_controller
     void applySensorDataRL(const SensorData &data);
     void updatakinematics(const SensorData &sensor_data, bool is_initialized_);
     void resetKinematicsEstimation();
+    // RL 期间暂停 /ekf_se 的预测，避免没有 imu/kinematic 输入时空转积 yaw。
+    void syncEkfFilterProcessing();
 
     // MPC-RL 插值系统函数
-    void startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose, const vector_t& target_arm_pos);
+    bool startMPCRLInterpolation(double current_time, const vector6_t& target_torso_pose,
+                                const vector_t& target_arm_pos, bool synchronize_posture = true);
     void updateMPCRLInterpolation(double current_time);
+    // RL→MPC 插值结束后，用当前测量状态重置 MPC，新策略到达前保持 RESET_BASE。
+    bool finishRlToMpcInterpolation(double current_time);
     void startTransportMPCInterpolation();
 
     //waao： RL-RL插值
@@ -329,6 +340,7 @@ namespace humanoid_controller
                                       kuavo_msgs::jointCmd& target_joint_cmd);
     void applyRLToRLInterpolation(double current_time, kuavo_msgs::jointCmd& joint_cmd);
     void stopRLToRLInterpolation();
+    void finishRLToRLBlendOwner(bool success);
     void publishRLToRLSwitchDebugState(double progress, const std::string& phase, double current_time);
 
     sensor_msgs::Joy oldJoyMsg_;
@@ -437,9 +449,17 @@ namespace humanoid_controller
     bool tryApplyPendingExternalArmControllerMode();
     bool shouldBlockWalkingCommandForExternalArmTarget() const;
     bool enableArmTrajectoryControlCallback(kuavo_msgs::changeArmCtrlMode::Request &req, kuavo_msgs::changeArmCtrlMode::Response &res);
+    bool resetArmTrajToStandCallback(std_srvs::Trigger::Request &req, std_srvs::Trigger::Response &res);
     bool enableArmTrajInterpCallback(std_srvs::SetBool::Request& req, std_srvs::SetBool::Response& res);
     bool applyArmTrajInterpolator(const ros::Time& time, double actual_dt, vector_t& qOut, vector_t& vOut);
     void resetArmTrajInterpolator();
+    void startArmCmdStream();
+    void stopArmCmdStream();
+    void armCmdStreamLoop();
+    void armCmdStreamSetActive(bool active);
+    void revokeArmCmdStreamLocked();
+    // 插补器在独立 2ms 线程里积分。WBC update() 只取最近一次输出，避免控制循环超时把关节指令一起卡住。
+    bool loadArmCmdStreamForWbc(const ros::Time& time, vector_t& qOut, vector_t& vOut);
     void seedArmCommandFiltersFromCurrentCmd();
     bool enableMmArmTrajectoryControlCallback(kuavo_msgs::changeArmCtrlMode::Request &req, kuavo_msgs::changeArmCtrlMode::Response &res);
     bool getMmArmCtrlCallback(kuavo_msgs::changeArmCtrlMode::Request &req, kuavo_msgs::changeArmCtrlMode::Response &res);
@@ -537,9 +557,9 @@ namespace humanoid_controller
     ros::Time last_sensor_data_time_;
     ros::Time current_time_;
     std::queue<SensorData> sensorDataQueue;
-    std::queue<nav_msgs::Odometry> robotlocalizationDataQueue;
+    LatestLocalizationBuffer localization_buffer_;
+    ros::Time last_localization_diagnostics_;
     std::mutex sensor_data_mutex_;
-    std::mutex robotlocalization_data_mutex_;
 
     std::thread keyboardThread_;
     int imuType_;
@@ -583,6 +603,8 @@ namespace humanoid_controller
     // 跨线程触发: service 回调/keyboard 置位, 主循环 update 消费。原子避免数据竞争。
     std::atomic<bool> reset_mpc_{false};
     ResettingMpcState resetting_mpc_state_{ResettingMpcState::NORMAL};
+    bool mpc_handoff_realign_pending_{false};
+    vector_t mpc_handoff_measured_arm_;
     bool disable_mpc_{false};
     bool disable_wbc_{false};
     int hardware_status_ = 0;
@@ -625,6 +647,8 @@ namespace humanoid_controller
     double transport_base_height_{0.7};  // 搬运躯干高度(m)，低于正常 MPC 站高以降低重心
     double standupTime_{0.0};
     double pull_up_trigger_time_{0.0};  // 拉起保护触发时间
+    bool pull_up_below_threshold_{false};  // 滤波支撑力是否持续低于拉起阈值
+    double pull_up_below_since_{0.0};  // 滤波支撑力开始低于阈值的时刻
     double arm_mode_sync_time_{0.0};  // 手臂模式同步完成的时间（当前模式切换到期望模式的时间）
     std::shared_ptr<WbcBase> standUpWbc_;
     std::shared_ptr<WbcBase> sitDownWbc_;
@@ -699,6 +723,7 @@ namespace humanoid_controller
     ros::Subscriber enable_wbc_sub_;
 
     ros::ServiceServer enableArmCtrlSrv_;
+    ros::ServiceServer resetArmTrajToStandSrv_;
     ros::ServiceServer enableArmTrajInterpSrv_;
     ros::ServiceServer enableMmArmCtrlSrv_;
     ros::ServiceServer getMmArmCtrlSrv_;
@@ -789,7 +814,12 @@ namespace humanoid_controller
     SensorData sensor_data_headRL_;
     SensorData sensor_data_waist_;
     Eigen::Quaterniond robot_quat_state_update_;
-    bool align_fused_yaw_to_imu_{false};  // resetKinematicsEstimation 后第一帧用当前 IMU yaw
+    bool align_fused_yaw_to_imu_{false};  // reset 后用 IMU yaw，直到定位 yaw 与 IMU 接近
+    // 与 /ekf_se/toggle 对齐。进入 RL 暂停预测，回到 MPC 再恢复。
+    std::atomic<bool> ekf_filter_processing_on_{true};
+    std::atomic<bool> ekf_filter_processing_desired_{true};
+    std::atomic<bool> ekf_toggle_inflight_{false};
+    ros::Time ekf_toggle_last_attempt_;
     vector_t desire_head_pos_ = vector_t::Zero(2);
     // 头部 vel/delta 缓冲（rad/s, rad）；desire_head_pos_ 为唯一开环终点
     // vel: sticky + 0.3s 超时清零；delta: oneshot 用后即清
@@ -877,6 +907,22 @@ namespace humanoid_controller
     vector_t last_wbc_arm_cmd_q_;
     vector_t last_wbc_arm_cmd_v_;
     bool was_interpolator_path_{false};
+    std::thread arm_cmd_stream_thread_;
+    std::atomic_bool arm_cmd_stream_running_{false};
+    std::mutex arm_cmd_stream_mutex_;
+    bool arm_cmd_stream_active_{false};
+    bool arm_cmd_stream_base_valid_{false};
+    bool arm_cmd_stream_output_valid_{false};
+    // 安全停机锁存。只有 starting() 或重新进入 ultra-fast 才清除，在途 update 不能清。
+    bool arm_cmd_stream_halted_{false};
+    // 每次安全停机加一。update 开头记下的代次对不上时，这一拍不能再取得发送权。
+    uint64_t arm_cmd_stream_epoch_{0};
+    kuavo_msgs::jointCmd arm_cmd_stream_base_;
+    vector_t arm_cmd_stream_q_;
+    vector_t arm_cmd_stream_v_;
+    // WBC 失败时两个发布入口共用。为真期间 2ms 线程只重发 joint_cmd_hold_cmd_，不再推进手臂插补。
+    bool joint_cmd_hold_last_{false};
+    kuavo_msgs::jointCmd joint_cmd_hold_cmd_;
 
     double sensor_frequency_{1000.0};   // 传感器数据频率
     double sensor_dt_{0.001};           // 传感器数据采样周期，用于滤波器和数据缓冲区
@@ -884,6 +930,9 @@ namespace humanoid_controller
 
 
     bool use_ros_arm_joint_trajectory_ = false;
+    // VR 节点退出后为 true：丢掉迟到的遥操帧，直到下一次打开手臂轨迹控制。
+    bool arm_traj_hold_stand_{false};
+    std::mutex arm_joint_trajectory_mutex_;
     bool use_mm_arm_joint_trajectory_ = false;
     int ultra_fast_mode_;
     bool last_ultra_fast_mode_ = false;
@@ -894,16 +943,16 @@ namespace humanoid_controller
     // 6D位姿插值的起点/目标/当前（xyz+rpy）
     vector6_t torso_interpolation_start_pose_;
     vector6_t torso_interpolation_target_pose_;
-    vector_t leg_interpolation_start_pose_;
-    vector_t leg_interpolation_target_pose_;
-    double torso_interpolation_start_time_;
+    vector_t joint_interpolation_start_pose_;
+    vector_t joint_interpolation_delta_;
+    TransitionClock torso_transition_clock_;
     double torso_interpolation_duration_; // 总期望插值时间 (s)
+    bool synchronize_mpc_rl_posture_{false};
+    vector_t joint_interpolation_velocity_;
     double torso_interpolation_max_velocity_ = 0.1; // 最大插值速度 (m/s)
     double arm_interpolation_max_velocity_ = 1.0; // 最大插值速度 (rad/s)
     vector3_t default_torso_position_; // 默认躯干位置
     vector_t default_state_; // 基准状态
-    vector6_t last_interpolated_pose_; // 上一次插值位姿
-    double last_interpolation_time_; // 上一次插值时间
     TargetTrajectories mpc_current_target_trajectories_;
     ArmJointTrajectory arm_joint_trajectory_;
     ArmJointTrajectory mm_arm_joint_trajectory_;
@@ -983,9 +1032,7 @@ namespace humanoid_controller
     bool emergency_stop_interpolation_ = false; // 紧急停止插值标志
     double interpolation_start_time_ = 0.0; // 插值开始时间
     double interpolation_duration_ = 1.0;   // 插值持续时间（秒）
-    Eigen::VectorXd arm_interpolation_start_pos_;  // 插值开始时的手臂位置
     Eigen::VectorXd arm_interpolation_start_vel_;  // 插值开始时的手臂速度
-    Eigen::VectorXd arm_interpolation_target_pos_; // 插值目标位置
     Eigen::VectorXd arm_interpolation_target_vel_; // 插值目标速度
     bool last_is_rl_controller_ = false;
 
@@ -994,6 +1041,8 @@ namespace humanoid_controller
     //waao： RL-RL插值
     // ==================== RL-RL插值系统成员变量 ====================
     bool is_rl_to_rl_interpolation_active_ = false;
+    RLControllerBase* rl_to_rl_blend_owner_ = nullptr;
+    bool rl_to_rl_skip_velocity_dip_for_pair_ = false;
     bool has_last_rl_joint_reference_ = false;
     bool has_last_rl_joint_cmd_ = false;
     double rl_to_rl_switch_start_time_ = 0.0;
@@ -1047,8 +1096,8 @@ namespace humanoid_controller
     double rl_to_rl_vmp_amp_target_warmup_duration_ = RL_TO_RL_VMP_AMP_TARGET_WARMUP_DURATION_DEFAULT;
 
     ControllerCmdBlend cmd_blend_;
-    // RL→MPC：cmd_blend 结束后再启动躯干插值（目标复用 torso/arm_interpolation_target_*）
-    bool pending_rl_to_mpc_torso_interp_{false};
+    kuavo_msgs::jointCmd last_published_joint_cmd_;
+    bool mpc_to_amp_blend_pending_{false};
 
     // ==================== 通用插值系统成员变量 ====================
     std::mutex interpolation_mutex_;                                      // 插值任务的线程安全锁

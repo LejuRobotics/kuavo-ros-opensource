@@ -62,7 +62,8 @@ float32[] right_hand_kd
 float32[] left_hand_torque_ff
 float32[] right_hand_torque_ff
 
-# Per-joint normalized output limit (0.0 ~ 1.0); driver maps it to SDK 0.0 ~ 10.0
+# Per-joint output limit (0..1). hardware_node: sg100_output_limit_units=normalized
+# scales by 10 (legacy default), sdk passes through. wheel_arm_abs_vel uses SDK units.
 float32[] left_hand_output_limit
 float32[] right_hand_output_limit
 

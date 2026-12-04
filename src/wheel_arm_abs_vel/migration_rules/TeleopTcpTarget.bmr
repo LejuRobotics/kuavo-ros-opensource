@@ -1,0 +1,98 @@
+# Absolute targets recorded before knee/leg locking used full torso permissions.
+class AddKneeLegHold(MessageUpdateRule):
+    old_type = new_type = "wheel_arm_abs_vel/TeleopTcpTarget"
+    fields = """uint8 SOURCE_UNKNOWN=0
+uint8 SOURCE_QUEST_CONTROLLER=1
+uint8 SOURCE_QUEST_HAND_TRACKING=2
+uint8 CONTROL_INACTIVE=0
+uint8 CONTROL_ARMED=1
+uint8 CONTROL_ACTIVE=2
+uint8 CONTROL_HOLD=3
+uint8 CONTROL_PREPARE=4
+std_msgs/Header header
+string left_controlled_frame
+string right_controlled_frame
+geometry_msgs/Pose left_tcp_pose
+geometry_msgs/Pose right_tcp_pose
+geometry_msgs/Point left_elbow_hint
+geometry_msgs/Point right_elbow_hint
+bool left_elbow_hint_valid
+bool right_elbow_hint_valid
+bool left_valid
+bool right_valid
+uint8 source
+string body_tracking_frame
+time mapper_receive_stamp
+time mapper_publish_stamp
+float64 mapper_processing_time
+float64 source_relative_age
+geometry_msgs/Pose root_pose
+geometry_msgs/Pose chest_pose
+geometry_msgs/Pose head_pose
+geometry_msgs/Pose left_shoulder_pose
+geometry_msgs/Pose right_shoulder_pose
+bool root_valid
+bool chest_valid
+bool head_valid
+bool left_shoulder_valid
+bool right_shoulder_valid
+bool body_high_confidence
+uint64 body_coordinate_epoch
+uint64 session_id
+uint64 generation
+uint8 absolute_state
+uint8 control_state
+bool control_valid
+bool torso_control_enabled
+bool torso_position_hold
+uint64 torso_operation_seq
+bool arm_hold
+uint64 arm_operation_seq
+bool estimated_twists_valid
+geometry_msgs/Twist left_tcp_twist
+geometry_msgs/Twist right_tcp_twist
+geometry_msgs/Vector3 left_elbow_velocity
+geometry_msgs/Vector3 right_elbow_velocity
+geometry_msgs/Twist chest_twist
+geometry_msgs/Vector3 root_velocity
+"""
+    dependencies = """================================================================================
+MSG: std_msgs/Header
+uint32 seq
+time stamp
+string frame_id
+================================================================================
+MSG: geometry_msgs/Pose
+Point position
+Quaternion orientation
+================================================================================
+MSG: geometry_msgs/Point
+float64 x
+float64 y
+float64 z
+================================================================================
+MSG: geometry_msgs/Quaternion
+float64 x
+float64 y
+float64 z
+float64 w
+================================================================================
+MSG: geometry_msgs/Twist
+Vector3 linear
+Vector3 angular
+================================================================================
+MSG: geometry_msgs/Vector3
+float64 x
+float64 y
+float64 z
+"""
+    old_full_text = fields + dependencies
+    new_full_text = fields + "bool knee_leg_hold\n" + dependencies
+    order = 0
+    valid = True
+    migrated_types = []
+
+    def update(self, old_msg, new_msg):
+        for name in old_msg.__slots__:
+            setattr(new_msg, name, getattr(old_msg, name))
+        new_msg.knee_leg_hold = False

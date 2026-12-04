@@ -100,7 +100,8 @@ find_package(Boost REQUIRED COMPONENTS
   # fkSrv.srv
 # )
 
-# generate_messages already handled by kuavo_msgs
+add_message_files(FILES DaggerArmSample.msg)
+generate_messages(DEPENDENCIES std_msgs)
 
 catkin_package(
   INCLUDE_DIRS include
@@ -108,6 +109,9 @@ catkin_package(
   CATKIN_DEPENDS rospy roscpp std_msgs std_srvs sensor_msgs geometry_msgs kuavo_msgs noitom_hi5_hand_udp_python message_runtime leju_utils ocs2_core ocs2_msgs humanoid_wheel_interface kuavo_common
   DEPENDS drake Eigen3
 )
+
+catkin_install_python(PROGRAMS scripts/dagger_quest_input_adapter.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 # Resolve for the package path at compile time.
 configure_file (
@@ -173,6 +177,12 @@ install(FILES ${PLANTIK_LIBRARY}
     DESTINATION lib
 )
 endif()
+
+install(FILES launch/sg100_hand_control.launch DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch)
+install(FILES config/sg100_left_gesture.yaml config/sg100_right_gesture.yaml config/sg100_gesture_formats.md
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config)
+install(DIRECTORY config/sg100_test
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config)
 
 install(DIRECTORY include/${PROJECT_NAME}/
   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}

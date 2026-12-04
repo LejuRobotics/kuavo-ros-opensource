@@ -17,6 +17,7 @@ _VERSION_REGISTRY=(
     "52|52|kuavo5|普通kuavo5"
     "53|53|kuavo5|手臂pitch电机改ruiwo"
     "55|55|kuavo5|手臂部分电机改ruiwoPA4310"
+    "57|57|kuavo5|55基础上2/8/13关节使用单圈编码器"
     "60|60|kuavo5w|悟时底盘轮臂"
     "61|61|kuavo5w|玖物底盘轮臂"
     "13|13|roban|roban2.0版本"
@@ -606,7 +607,7 @@ setup_arm_motor() {
     fi
 
     # Find config.yaml or long_arm_config.yaml in ruiwo_controller directory
-    src_config=$(find ~/kuavo-ros-opensource -type f -path "*/ruiwo_controller/long_arm_config.yaml" 2>/dev/null)
+    src_config=$(find "$HOME/kuavo-ros-opensource/installed/$(uname -m)" -type f -path "*/ruiwo_controller/long_arm_config.yaml" -print -quit 2>/dev/null || true)
 
     if [ -z "$src_config" ]; then
         print_error "未找到 ruiwo_controller/${config_file} 文件"
@@ -766,7 +767,7 @@ build_project() {
     
     # 配置并编译
     sudo -E su -c "catkin config -DCMAKE_ASM_COMPILER=/usr/bin/as -DCMAKE_BUILD_TYPE=Release"
-    sudo -E su -c "source installed/setup.bash && catkin build humanoid_controllers"
+    sudo -E su -c "export LD_LIBRARY_PATH=/opt/drake/lib && source installed/setup.bash && catkin build humanoid_controllers -j3 -p3"
     
     print_success "项目编译完成"
 }

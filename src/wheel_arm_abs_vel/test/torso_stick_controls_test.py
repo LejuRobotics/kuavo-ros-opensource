@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Quest torso selections, permission ordering and Mapper integration."""
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 from types import SimpleNamespace as NS
 from torso_controls_test import TorsoControls, joy
 import fixed_follow_operation_test as fixed
@@ -161,6 +164,81 @@ class TorsoStickTest(unittest.TestCase):
         seq = msg.torso_operation_seq
         n._fill_subsystem_permissions_locked(msg, fixed.clock.now)
         self.assertEqual(msg.torso_operation_seq, seq)
+
+    def test_knee_leg_setting_normalizes_to_bool(self):
+        for value, expected in ((2, True), (None, False)):
+            self.p.set_knee_leg_hold(value)
+            self.assertIs(self.p.knee_leg_hold, expected)
+
+    def test_knee_leg_service_orders_target_without_toggling_torso_or_arms(self):
+        fixture = fixed.FixedFollowTest()
+        fixture.setUp()
+        n = fixture.n
+        n._absolute_state = fixed.State.ACTIVE
+        n._torso_controls = self.p
+        fixture.ack()
+        self.p.last_time = fixed.clock.now
+        msg = NS()
+        n._fill_subsystem_permissions_locked(msg, fixed.clock.now)
+        self.assertFalse(msg.knee_leg_hold)
+        previous = msg.torso_operation_seq
+        ros = fixed.ns['rospy']
+        with patch.object(ros, 'loginfo') as log:
+            for value, lock, increment in ((2, True, 1), (True, True, 0), (0, False, 1)):
+                count = n._torso_state_pub.publish.call_count
+                self.assertTrue(n._set_knee_leg_lock(NS(data=value)).success)
+                # The callback updates the param, latched topics and log without another hand frame.
+                ros.set_param.assert_called_with('~lock_knee_leg', lock)
+                self.assertIs(ros.set_param.call_args[0][1], lock)
+                self.assertIs(self.p.knee_leg_hold, lock)
+                self.assertEqual(n._torso_last_published, (True, False, lock))
+                self.assertEqual(n._torso_state_pub.publish.call_count, count + increment)
+                self.assertTrue(n._torso_state_pub.publish.call_args[0][0].data)
+                self.assertFalse(n._torso_position_state_pub.publish.call_args[0][0].data)
+                self.assertEqual(log.call_args[0][1], 'knee/leg locked, waist pitch and yaw follow'
+                                 if lock else 'full torso follows')
+                n._fill_subsystem_permissions_locked(msg, fixed.clock.now)
+                self.assertEqual((msg.knee_leg_hold, msg.torso_operation_seq), (lock, previous + increment))
+                self.assertTrue(msg.torso_control_enabled)
+                self.assertFalse(msg.torso_position_hold or msg.arm_hold)
+                previous = msg.torso_operation_seq
+        n._set_knee_leg_lock(NS(data=True))
+        self.p.clear_operator_mode()
+        self.p.request_follow()
+        n._fill_subsystem_permissions_locked(msg, fixed.clock.now)
+        self.assertTrue(msg.knee_leg_hold)
+
+    def test_concurrent_service_calls_keep_param_order_and_leave_pose_lock_available(self):
+        fixture = fixed.FixedFollowTest()
+        fixture.setUp()
+        n = fixture.n
+        writing, release, unlocking = (threading.Event() for _ in range(3))
+        writes = []
+
+        def set_param(name, value):
+            if value:
+                writing.set()
+                self.assertTrue(release.wait(3.))
+            writes.append((name, value))
+
+        def unlock():
+            unlocking.set()
+            return n._set_knee_leg_lock(NS(data=False))
+
+        with patch.object(fixed.ns['rospy'], 'set_param', side_effect=set_param), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(n._set_knee_leg_lock, NS(data=True))
+            try:
+                self.assertTrue(writing.wait(2.))
+                self.assertTrue(n._absolute_lock.acquire(timeout=1.))
+                n._absolute_lock.release()
+                second = pool.submit(unlock)
+                self.assertTrue(unlocking.wait(2.))
+            finally:
+                release.set()
+            self.assertTrue(first.result(timeout=2.).success and second.result(timeout=2.).success)
+        self.assertEqual(writes, [('~lock_knee_leg', True), ('~lock_knee_leg', False)])
+        self.assertIs(n._torso_controls.knee_leg_hold, False)
+        self.assertIs(n._torso_last_published[2], False)
 
     def test_mapper_exports_all_modes_without_changing_arm_pause(self):
         for arm_hold in (False, True):

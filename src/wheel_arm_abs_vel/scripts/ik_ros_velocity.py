@@ -564,8 +564,12 @@ class IkRos:
                               and end_effector_type == "heiman")
         if self.sg100_enabled:
             self.sg100_gesture_client = Sg100VrGestureClient()
+            self._sg100_test_profile = self.sg100_gesture_client.gate.test_profile
             self.sg100_trigger_pub = rospy.Publisher(
                 "/sg100/mapper_triggers", Vector3Stamped, queue_size=1, tcp_nodelay=True)
+            self._sg100_finger_locked = False
+            self._sg100_y_pressed_last = False
+            self._sg100_frozen_trigger = (0.0, 0.0)
 
         # Callbacks may run immediately after Subscriber construction.  Resolve
         # the end-effector type before registering any callback that reads it.
@@ -622,11 +626,17 @@ class IkRos:
         self._torso_controls = TorsoControls(
             rospy.get_param('/vr_input_source', 'quest'),
             enable_on_first_follow=control_torso)
+        if self.enable_velocity_ik_takeover:
+            self._torso_controls.set_knee_leg_hold(rospy.get_param('~lock_knee_leg', False))
         rospy.loginfo('control_torso (initial follow): %s', self._torso_controls.selected_enabled)
         self._torso_state_pub = rospy.Publisher('/quest3/torso_control_enabled', Bool, queue_size=1, latch=True)
         self._torso_position_state_pub = rospy.Publisher('/quest3/torso_position_hold', Bool, queue_size=1, latch=True)
         self._torso_last_published = None
         self._publish_torso_control_state()
+        if self.enable_velocity_ik_takeover:
+            self._knee_lock_service_lock = threading.Lock()
+            self._knee_lock_service = rospy.Service(
+                '/quest3/set_lock_knee_leg', SetBool, self._set_knee_leg_lock)
         self._pico_thumb_input = None
         if rospy.get_param('/vr_input_source', 'quest') == 'pico':
             from pico_input.thumb_buttons import ThumbButtons
@@ -4368,10 +4378,23 @@ class IkRos:
             return (self._last_valid_tcp_receive, self.absolute_enable_max_vr_age)
         return None
 
+    def _set_knee_leg_lock(self, request):
+        locked = bool(request.data)
+        # Order concurrent service writes without blocking incoming poses on the parameter server.
+        with self._knee_lock_service_lock:
+            with self._absolute_lock:
+                self._torso_controls.set_knee_leg_hold(locked)
+            try:
+                rospy.set_param('~lock_knee_leg', locked)
+            finally:
+                self._publish_torso_control_state()
+        return SetBoolResponse(True, 'Knee/leg follow locked' if locked else 'Knee/leg follow unlocked')
+
     def _fill_subsystem_permissions_locked(self, msg, now):
         msg.torso_control_enabled = self._torso_controls.authorized(
             now, self._torso_session_ready_locked(), self._torso_optical_input_stream_locked())
         msg.torso_position_hold = not self._torso_controls.position_enabled
+        msg.knee_leg_hold = self._torso_controls.knee_leg_hold
         msg.torso_operation_seq = self._torso_controls.operation_seq
         msg.arm_hold = (self._absolute_state == AbsoluteEnableState.ACTIVE
                         and getattr(self, '_fixed_arm_hold', False))
@@ -4383,21 +4406,32 @@ class IkRos:
             enabled = self._torso_controls.authorized(
                 now, self._torso_session_ready_locked(), self._torso_optical_input_stream_locked())
             position_hold = not self._torso_controls.position_enabled
-            state = (enabled, position_hold)
+            knee_leg_hold = self._torso_controls.knee_leg_hold
+            state = (enabled, position_hold, knee_leg_hold)
             if state == self._torso_last_published:
                 return
             self._torso_last_published = state
         self._torso_state_pub.publish(Bool(data=enabled))
         self._torso_position_state_pub.publish(Bool(data=position_hold))
-        rospy.loginfo('[AbsoluteTorso] %s', 'all locked (brake and hold)' if not enabled
-                      else 'height/pitch locked, yaw follows' if position_hold else 'full torso follows')
+        if not enabled:
+            mode = 'all locked (brake and hold)'
+        elif position_hold:
+            mode = 'height/pitch locked, yaw follows'
+        elif knee_leg_hold:
+            mode = 'knee/leg locked, waist pitch and yaw follow'
+        else:
+            mode = 'full torso follows'
+        rospy.loginfo('[AbsoluteTorso] %s', mode)
 
     def _consume_torso_end_effector_edges(self, hand_msg):
         # Pico Y is resolved on release. Consume this event in the input callback
         # so a slower hand timer cannot miss it, then suppress duplicate handling.
         if self._torso_controls.source != 'pico':
             return
-        if (hand_msg.left_second_button_pressed and not self.sg100_enabled
+        # 黑漫手的 Y 锁定在同一回调的 _publish_sg100_triggers 里完成，保留这一帧按下沿。
+        if self.sg100_enabled:
+            return
+        if (hand_msg.left_second_button_pressed
                 and self.end_effector_type in (QIANGNAO, QIANGNAO_TOUCH, REVO2, LINKER_HAND, LEJUCLAW)):
             self.__freeze_finger = not self.__freeze_finger
         hand_msg.left_second_button_pressed = False
@@ -4725,14 +4759,38 @@ class IkRos:
                        and self.quest3_arm_info_transformer.left_finger_joints is not None
                        and self.quest3_arm_info_transformer.right_finger_joints is not None
                        and not self.quest3_arm_info_transformer.is_stop_gesture())
+        # 与 Drake 绝对式一致：左手 Y 按下沿锁定当前扳机，再按一次解除。
+        # 锁定期间持续发布按下瞬间的值，并不再切手势。
+        y_pressed = bool(getattr(msg, "left_second_button_pressed", False))
+        toggled = (not getattr(self, "_sg100_test_profile", False) and y_pressed
+                   and not getattr(self, "_sg100_y_pressed_last", False))
+        self._sg100_y_pressed_last = y_pressed
+        if toggled:
+            self._sg100_finger_locked = not getattr(self, "_sg100_finger_locked", False)
+            if self._sg100_finger_locked:
+                left = float(msg.left_trigger)
+                right = float(msg.right_trigger)
+                if math.isfinite(left) and math.isfinite(right):
+                    self._sg100_frozen_trigger = (
+                        min(1.0, max(0.0, left)), min(1.0, max(0.0, right)))
+            print("\033[91mButton Y is pressed. SG100 finger lock: {}\033[0m".format(
+                "ON" if self._sg100_finger_locked else "OFF"))
+        locked = getattr(self, "_sg100_finger_locked", False)
         values = (msg.left_trigger, msg.right_trigger)
-        if allowed and all(math.isfinite(value) for value in values):
+        if locked and allowed:
+            command.vector.x, command.vector.y = getattr(
+                self, "_sg100_frozen_trigger", (0.0, 0.0))
+            command.vector.z = 1.0
+        elif allowed and all(math.isfinite(value) for value in values):
             command.vector.x, command.vector.y = [min(1.0, max(0.0, v)) for v in values]
             command.vector.z = 1.0
         # Publish revocation as well, so an explicit stop need not await timeout.
         self.sg100_trigger_pub.publish(command)
         if hasattr(self, "sg100_gesture_client"):
-            self.sg100_gesture_client.update(msg, command.vector.z == 1.0)
+            if toggled:
+                self.sg100_gesture_client.update(msg, False)
+            elif not locked:
+                self.sg100_gesture_client.update(msg, command.vector.z == 1.0)
 
     def hand_finger_data_process(self, event):
         if getattr(getattr(self, '_optical_input_guard', None), 'latched', False):

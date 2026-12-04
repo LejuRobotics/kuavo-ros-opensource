@@ -985,7 +985,7 @@
     </visual>
   </link>
   <joint name="r_hand_camera_joint" type="fixed">
-    <origin xyz="0.12576 0.033035 -0.092883" rpy="-1.933 0.75188 2.8883" />
+    <origin xyz="0.12575832 -0.00753400 -0.10375298" rpy="1.208592654 0.75188 2.8883" />
     <parent link="zarm_r7_link" />
     <child link="camera_r_base" />
   </joint>
@@ -1117,7 +1117,7 @@
     </visual>
   </link>
   <joint name="r_d405_camera_joint" type="fixed">
-    <origin xyz="0.01085 -0.009 0.021" rpy="0 0 0" />
+    <origin xyz="0.01085 0.009 0.021" rpy="0 0 0" />
     <parent link="camera_r_base" />
     <child link="r_d405_camera" />
   </joint>

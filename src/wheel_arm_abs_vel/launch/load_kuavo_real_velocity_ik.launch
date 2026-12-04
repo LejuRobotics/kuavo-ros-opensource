@@ -60,6 +60,10 @@
     <arg name="robot_version" value="$(arg robot_version)" />
     <arg name="rviz" value="$(arg rviz)" />
   </include>
+  <!-- Re-apply explicit contract parameters after version manager and nested configs. -->
+  <param name="/robot_version" value="$(arg robot_version)" />
+  <param name="/urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/taskFile" value="$(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info" />
   <arg name="urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
   <arg name="taskFile" value="$(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info" />
   <arg name="libFolder" value="/var/ocs2/kuavo_s$(arg robot_version)" />
@@ -214,7 +218,7 @@
       <arg name="led_for_state" value="$(arg led_for_state)" />
     </include>
   </group>
-  <group if="$(eval arg('robot_version') in [61, 62, 210062, 310062, 400062])">
+  <group if="$(eval int(arg('robot_version')) in (61, 62, 210062, 310062, 400062, 410062))">
     <node pkg="humanoid_controllers" type="restart_urobot_service.sh" name="restart_urobot_service" output="screen" required="false" />
   </group>
   <param name="/vr_ik/use_velocity_ik_reference" value="true" type="bool" />
@@ -228,6 +232,13 @@
   <param name="/pinocchio_deployment/LEGACY_NORMAL_QUICK_SWITCH" value="DISABLED" type="str" />
   <param name="/pinocchio_deployment/IK_PIPELINE" value="PINOCCHIO_VELOCITY" type="str" />
   <arg name="ee_type" default="auto" />
+  <arg name="sg100_test_profile" default="false" />
+  <arg name="sg100_left_port" default="$(eval '/dev/lefthand' if arg('sg100_test_profile') else '/dev/LJ485A')" />
+  <arg name="sg100_right_port" default="$(eval '/dev/righthand' if arg('sg100_test_profile') else '/dev/LJ485B')" />
+  <arg name="sg100_baudrate" default="1000000" />
+  <arg name="sg100_startup_grip" default="$(eval not arg('sg100_test_profile'))" />
+  <arg name="sg100_init_retry" default="true" />
+  <arg name="sg100_init_retry_interval" default="5.0" />
   <arg name="sg100_kp" default="10" />
   <arg name="sg100_kd" default="0.2" />
   <arg name="sg100_output_limit" default="0.6" />
@@ -241,16 +252,19 @@
   <group if="$(arg use_custom_arm_prepare)">
     <rosparam command="load" file="$(find humanoid_controllers)/config/arm_prepare_pose.yaml" ns="arm_prepare" />
   </group>
-  <param name="sg100_left_port" value="/dev/lefthand" />
-  <param name="sg100_right_port" value="/dev/righthand" />
-  <param name="sg100_baudrate" value="1000000" />
+  <param name="sg100_startup_grip" value="$(arg sg100_startup_grip)" />
+  <param name="sg100_init_retry" value="$(arg sg100_init_retry)" />
+  <param name="sg100_init_retry_interval" value="$(arg sg100_init_retry_interval)" />
+  <param name="sg100_left_port" value="$(arg sg100_left_port)" />
+  <param name="sg100_right_port" value="$(arg sg100_right_port)" />
+  <param name="sg100_baudrate" value="$(arg sg100_baudrate)" />
   <param name="sg100_control_rate" value="100.0" />
   <param name="sg100_publish_joint_states" value="true" />
   <param name="sg100_cmd_filter_alpha" value="$(arg sg100_cmd_filter_alpha)" />
   <param name="sg100_debug_state" value="false" />
   <param name="sg100_output_limit" value="$(arg sg100_output_limit)" />
   <node pkg="humanoid_controllers" type="collect_launch_info.sh" name="collect_launch_info" />
-  <node pkg="wheel_arm_abs_vel" type="physical_estop_bridge_node.py" name="physical_estop_bridge" output="screen" />
+  <node pkg="humanoid_controllers" type="physical_estop_bridge_node.py" name="physical_estop_bridge" output="screen" launch-prefix="$(find humanoid_controllers)/scripts/start_node.sh $(arg with_coredump)" />
   <include file="$(find wheel_arm_abs_vel)/launch/absolute_arm_trajectory.launch">
     <arg name="robot_version" value="$(arg robot_version)" />
   </include>
@@ -278,4 +292,14 @@
     <arg name="head_control_mode" value="track_hand" />
     <arg name="head_track_target" value="$(arg head_track_target)" />
   </include>
+  <!-- Final version-scoped assets must win over parameters from nested legacy launches. -->
+  <param name="/robot_version" value="$(arg robot_version)" type="int" />
+  <param name="/urdfFile" value="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/taskFile" value="$(find humanoid_wheel_interface)/config/kuavo_s$(arg robot_version)/task.info" />
+  <param name="/robot_description" textfile="$(find kuavo_assets)/models/biped_s$(arg robot_version)/urdf/biped_s$(arg robot_version).urdf" />
+  <param name="/kuavo_configuration" textfile="$(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json" />
+  <param name="/referenceFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/reference.info" />
+  <param name="/gaitCommandFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/command/gait.info" />
+  <param name="/dynamicQrFile" value="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/mpc/dynamic_qr.info" />
+    <param name="/sg100/test_profile" type="bool" value="$(arg sg100_test_profile)" />
 </launch>

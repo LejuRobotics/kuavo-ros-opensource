@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "motion_capture_ik/json.hpp"
 
@@ -137,10 +138,20 @@ class Quest3IkIncrementalROS final : public ArmControlBaseROS {
   bool processDataRightArm();
 
   // #4746: 连续跟踪用轮臂同款自然肘圆导引，替代仅锁 ElbowFixedPoint 的刚性参考。
-  void applyNaturalElbowTrackingRefs(bool isLeft,
+  // 返回 false 表示实测肘还没有可靠弯曲平面，调用方要把求解器钉在导引肘上。
+  bool applyNaturalElbowTrackingRefs(bool isLeft,
                                      const Eigen::Vector3d& handTarget,
                                      const Eigen::Vector3d& currentElbowFk);
+  std::pair<Eigen::Vector3d, Eigen::Vector3d> solveArmPoint(bool isLeft,
+                                                            bool planeTrusted,
+                                                            const Eigen::Vector3d& p1Ref,
+                                                            const Eigen::Vector3d& p1Fixed,
+                                                            const Eigen::Vector3d& p2Ref,
+                                                            bool* success);
   void resetNaturalElbowGuides();
+  // 握把刚按下时，把关节逆解和滤波器拉回当前正在保持的姿态。
+  // 模式切换期间的最后一次求解可能已经朝外翻支路迈了一步，不能留到抬手后才发布。
+  void holdIncrementalArmAtCommandedPose(bool isLeft);
 
 
   void solveIk();
@@ -255,6 +266,7 @@ class Quest3IkIncrementalROS final : public ArmControlBaseROS {
 
   std::unique_ptr<DrakeVelocityIKSolver> leftVelocityIkSolverPtr_;
   std::unique_ptr<DrakeVelocityIKSolver> rightVelocityIkSolverPtr_;
+  DrakeVelocityIKWeightConfig drakeVelocityWeights_{"HandPriority", 0.5, 0.5, 500.0, 0.05, 0.001};
 
   // Drake diagram and context for plant
   std::unique_ptr<drake::systems::Diagram<double>> diagram_;

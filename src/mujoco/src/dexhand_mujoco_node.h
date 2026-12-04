@@ -1,6 +1,9 @@
 #ifndef TOUCH_DEXHAND_ROS1_H
 #define TOUCH_DEXHAND_ROS1_H
 #include <ros/ros.h>
+#include <kuavo_msgs/VrHandCommand.h>
+#include <kuavo_msgs/SetVrHandSession.h>
+#include <kuavo_msgs/vr_hand_session_gate.h>
 #include <thread>
 #include <string>
 #include "joint_address.hpp"
@@ -71,9 +74,6 @@ private:
     // 兼容原来的 control_robot_hand_position 接口（强脑手使用，范围0-100）
     void controlHandCallback(const kuavo_msgs::robotHandPosition::ConstPtr& msg);
 
-    // LinkerO6手使用的control_robot_hand_position接口（范围0-100）
-    void linkerO6ControlHandCallback(const kuavo_msgs::robotHandPosition::ConstPtr& msg);
-
     // Linker系列灵巧手的控制指令回调
     void linkerLeftHandCommandCallback(const sensor_msgs::JointState::ConstPtr& msg);
     void linkerRightHandCommandCallback(const sensor_msgs::JointState::ConstPtr& msg);
@@ -120,6 +120,13 @@ private:
     std::atomic<bool> enable_control_{true};
     
     // 兼容原来的 control_robot_hand_position 接口
+    kuavo::VrHandSessionGate vr_hand_gate_;
+    ros::Subscriber vr_hand_sub_;
+    ros::ServiceServer vr_hand_session_srv_;
+    void vrHandCallback(const kuavo_msgs::VrHandCommand::ConstPtr& msg);
+    bool setVrHandSession(kuavo_msgs::SetVrHandSession::Request& req,
+                          kuavo_msgs::SetVrHandSession::Response& res);
+    void applyHandCommand(const kuavo_msgs::robotHandPosition::ConstPtr& msg);
     ros::Subscriber hand_sub_;  
     
     // 兼容原来的手势接口

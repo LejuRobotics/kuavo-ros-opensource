@@ -24,6 +24,7 @@ from tf2_msgs.msg import TFMessage
 from geometry_msgs.msg import TransformStamped
 from std_msgs.msg import Float64MultiArray, String, Empty, Float64
 from std_srvs.srv import Trigger
+from kuavo_msgs.vr_hand_session import SessionClient
 # Add the parent directory to the system path to allow relative imports
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../')))
 
@@ -45,6 +46,10 @@ class Quest3BoneFramePublisher:
 
     def __init__(self):
         rospy.init_node('Quest3_bone_frame_publisher', anonymous=True)
+        self._vr_hand_session = str(rospy.get_param("~vr_hand_session_id", ""))
+        self._vr_hand_client = SessionClient()
+        self._vr_hand_close_pub = rospy.Publisher(
+            "/quest3/close_hand_session", String, queue_size=1, latch=True)
         # Dual-VR support: every resource this node owns is selectable, so a second
         # monitor instance can run beside this one without colliding on a name.
         # Defaults keep the single-VR behaviour byte-for-byte identical.
@@ -361,7 +366,23 @@ class Quest3BoneFramePublisher:
         rospy.loginfo(f"Head control manager initialized: mode={mode_str}, fixed_hand={fixed_hand}, "
                      f"yaw_limit={yaw_limit}, pitch_limit={pitch_limit}")
 
+    def revoke_vr_hand_session(self):
+        if not self._vr_hand_session:
+            return
+        try:
+            # Release the driver input gate first so a G12 action can take over
+            # immediately; then synchronously stop the session's IK publisher.
+            self._vr_hand_client.set(self._vr_hand_session, False, 1.0)
+        except Exception as error:
+            rospy.logwarn("VR hand session %s revoke failed: %s", self._vr_hand_session, error)
+        try:
+            self._vr_hand_client.close_publisher(self._vr_hand_session, 0.25)
+        except Exception as error:
+            rospy.logwarn("IK hand publisher stop was not acknowledged: %s", error)
+        self._vr_hand_close_pub.publish(String(data=self._vr_hand_session))
+
     def signal_handler(self, sig, frame):
+        self.revoke_vr_hand_session()
         print('Exiting gracefully...')
         self.exit_listen_thread_for_quest3_broadcast = True
         self.receiver_stop_event.set()
@@ -382,6 +403,7 @@ class Quest3BoneFramePublisher:
                 return
             self.shutdown_started = True
 
+        self.revoke_vr_hand_session()
         self.exit_listen_thread_for_quest3_broadcast = True
         self.publish_neutral_joystick("Quest3 monitor shutting down")
         self._set_connected_state(False)
@@ -1491,7 +1513,7 @@ if __name__ == "__main__":
     else:
         kuavo_assests_path = get_package_path("kuavo_assets")
         robot_version = os.environ.get('ROBOT_VERSION', '40')
-        config_file = kuavo_assests_path + f"/config/kuavo_v{'55' if robot_version == '57' else robot_version}/kuavo.json"
+        config_file = kuavo_assests_path + f"/config/kuavo_v{robot_version}/kuavo.json"
         import json
         with open(config_file, 'r') as f:
             config = json.load(f)
