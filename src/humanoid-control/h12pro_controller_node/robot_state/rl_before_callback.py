@@ -8,6 +8,10 @@ from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveC
 from kuavo_msgs.srv import changeArmCtrlMode
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
 from utils.h12_log_serial import get_h12_log_channel_error
+from utils.h12_vr_launch_config import (
+    H12VrLaunchConfigError,
+    ensure_scheme_supports_ik_backend,
+)
 import time
 import signal
 import datetime
@@ -565,7 +569,12 @@ def print_state_transition(trigger, source, target) -> None:
 
 
 def launch_humanoid_robot(real_robot=True,calibrate=False):
-    
+    try:
+        ensure_scheme_supports_ik_backend("rl")
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
+
     robot_version = os.getenv('ROBOT_VERSION')
     print(f"current robot version: {robot_version}")
     subprocess.run(["tmux", "kill-session", "-t", HUMANOID_ROBOT_SESSION_NAME], 
@@ -649,6 +658,11 @@ def _cleanup_vr_hand_process():
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
+    try:
+        ensure_scheme_supports_ik_backend("rl")
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
     launch_cmd = _vr_hand_handover.prepare(LAUNCH_VR_REMOTE_CONTROL_CMD)
     print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [

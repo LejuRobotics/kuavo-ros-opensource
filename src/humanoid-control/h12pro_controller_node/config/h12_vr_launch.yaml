@@ -1,11 +1,25 @@
-# H12/G12 启动 VR 遥操时传给 launch_quest3_ik.launch 的可配置参数。
+# H12/G12 启动 VR 遥操时读取的参数。
 # 包内此文件为默认值；如需现场覆盖，在 ~/.config/lejuconfig/h12_vr_launch.yaml
 # 写同名字段即可（缺省字段沿用本默认）。可用交互脚本 h12_vr_launch_config_editor.py 编辑。
+# deploy_autostart.sh 会把所选 IK 后端写入用户覆盖文件的 ik_backend。
+
+# 遥操 IK 后端。启动轮臂控制器和进入 VR 时都读这个字段。
+#   drake    — Drake IK（launch_quest3_ik）。轮臂控制器仍是 load_kuavo_real_wheel.launch
+#   velocity — 全身速度 IK（wheel_arm_abs_vel/quest_velocity_ik.launch）。
+#              轮臂控制器改为 wheel_arm_abs_vel/load_kuavo_real_velocity_ik.launch
+# 下面的 use_cpp_incremental_ik / use_incremental_hand_orientation 只对 drake 生效。
+# teleop_mode 只对 velocity 生效，会原样传给 quest_velocity_ik.launch。
+ik_backend: drake
+
+# 全身速度 IK 的遥操模式，对应 launch 参数 teleop_mode。
+#   absolute    — 绝对式（launch 默认）
+#   incremental — 增量式，启动时传入 teleop_mode:=incremental
+teleop_mode: absolute
 
 # VR 设备 IP，留空则不注入、走 launch 文件默认
 ip_address: ""
 
-# 遥操形式：位置 / 姿态是否使用增量模式
+# 遥操形式：位置 / 姿态是否使用增量模式（仅 drake）
 # (use_cpp_incremental_ik=false, use_incremental_hand_orientation=true) 为无效组合，加载时拒绝
 use_cpp_incremental_ik: false
 use_incremental_hand_orientation: false
