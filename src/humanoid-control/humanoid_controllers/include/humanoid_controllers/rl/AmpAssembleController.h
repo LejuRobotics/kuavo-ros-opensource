@@ -141,6 +141,10 @@ class AmpAssembleController final : public RLControllerBase {
   std::atomic<bool> walking_allowed_{false}, external_allowed_{false};
   geometry_msgs::Twist command_;
   ros::Time command_stamp_, gait_stamp_, external_stamp_, action_stamp_;
+  // Protected by input_mutex_. A paused MPC may stop publishing arm modes.
+  bool arm_follow_session_ = false;
+  ros::SteadyTime arm_reset_until_;
+  bool armBlocksWalkingLocked() const;
   bool gait_walk_ = false, action_active_ = false;
   // 待消费的行走请求：受 input_mutex_ 保护，由下一次 MANIPULATE->WALK 切换带给 WALK 成员。
   bool walk_request_pending_ = false;
