@@ -93,6 +93,7 @@
   <arg name="operating_envelope_enabled" default="true" />
   <arg name="temporal_cost_enabled" default="true" />
   <arg name="operating_diagnostics_enabled" default="true" />
+  <arg name="velocity_target_geometry_mode" default="LEGACY_PALM_6D" />
   <arg name="velocity_tcp_geometry_file" default="" />
   <arg name="enable_vr_ik_debug" default="false" />
   <arg name="wheel_ik" default="true" />
@@ -390,7 +391,9 @@
     <param name="torso_control_side" value="$(arg torso_control_side)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="teleop_mode" value="$(arg teleop_mode)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="vr_kalman_enabled" value="$(arg vr_kalman_enabled)" if="$(eval arg('teleop_mode') == 'incremental')" />
-    <param name="velocity_tcp_forearm_length" value="0.45" type="double" if="$(eval arg('teleop_mode') == 'incremental')" />
+    <param name="velocity_target_geometry_mode" value="$(arg velocity_target_geometry_mode)" type="str" if="$(eval arg('teleop_mode') == 'absolute')" />
+    <param name="velocity_tcp_forearm_length" value="0.45" type="double" />
+    <param name="velocity_tcp_geometry_id" value="V$(arg robot_version)_CONFIGURED_FULL_FOREARM_0450_UNCALIBRATED_V1" type="str" />
     <param name="use_incremental_hand_orientation" value="$(arg use_incremental_hand_orientation)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="hand_orientation_cutoff_hz" value="$(arg hand_orientation_cutoff_hz)" type="double" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="sphere_radius_limit" value="$(arg sphere_radius_limit)" if="$(eval arg('teleop_mode') == 'incremental')" />
@@ -457,7 +460,6 @@
     <param name="optical_input_guard/orientation_slack" value="0.15" type="double" />
     <param name="optical_input_guard/max_gap" value="0.10" type="double" />
     <param name="optical_input_guard/latch_on_jump" value="$(eval arg('optical_input_guard_latch_on_jump') if arg('optical_bounded_reference_enabled') else True)" type="bool" />
-    <param name="velocity_tcp_geometry_id" value="V$(arg robot_version)_CONFIGURED_FULL_FOREARM_0450_UNCALIBRATED_V1" type="str" />
     <env name="ROBOT_VERSION" value="$(arg robot_version)" />
   </node>
   <node pkg="wheel_arm_abs_vel" type="humanoid_quest_absolute_control" name="humanoid_quest_control_with_arm" output="screen" if="$(eval (wheel_ik or arg('use_arm_only_ik')) and not arg('dagger_candidate_only'))" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background bash -o pipefail $(find humanoid_controllers)/scripts/start_node.sh" respawn="false" required="true">

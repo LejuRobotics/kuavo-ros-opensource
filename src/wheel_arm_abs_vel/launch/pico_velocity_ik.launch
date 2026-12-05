@@ -50,6 +50,7 @@
   <arg name="operating_envelope_enabled" default="true" />
   <arg name="temporal_cost_enabled" default="true" />
   <arg name="operating_diagnostics_enabled" default="true" />
+  <arg name="velocity_target_geometry_mode" default="LEGACY_PALM_6D" />
   <arg name="velocity_tcp_geometry_file" default="" />
   <arg name="enable_vr_ik_debug" default="false" />
   <arg name="wheel_ik" default="true" />
@@ -210,6 +211,7 @@
     <arg name="operating_envelope_enabled" value="$(arg operating_envelope_enabled)" />
     <arg name="temporal_cost_enabled" value="$(arg temporal_cost_enabled)" />
     <arg name="operating_diagnostics_enabled" value="$(arg operating_diagnostics_enabled)" />
+    <arg name="velocity_target_geometry_mode" value="$(arg velocity_target_geometry_mode)" />
     <arg name="velocity_tcp_geometry_file" value="$(arg velocity_tcp_geometry_file)" />
     <arg name="enable_vr_ik_debug" value="$(arg enable_vr_ik_debug)" />
     <arg name="wheel_ik" value="$(arg wheel_ik)" />

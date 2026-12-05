@@ -99,17 +99,27 @@ class LaunchModelTest(unittest.TestCase):
             'acquisition/linear_speed': .4, 'acquisition/angular_speed': 1.2,
             'joint_jerk/limits/zarm_l4_joint': 25000.,
             'joint_jerk/limits/zarm_r4_joint': 25000.}
-        for version in (62, 63, 400062):
+        for version in (62, 63, 400062, 400063, 410062, 410063):
             for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
                 config = self.load(entry, ['robot_version:=' + str(version)])
                 for key, value in expected.items():
                     self.assertEqual(config.params['/absolute_velocity_ik/' + key].value,
                                      value, (version, entry, key))
                 self.assertNotIn('/absolute_velocity_ik/hand_prediction_horizon', config.params)
+                self.assertEqual(config.params['/ik_ros_uni/velocity_target_geometry_mode'].value,
+                                 'LEGACY_PALM_6D')
+                self.assertEqual(config.params['/ik_ros_uni/velocity_tcp_forearm_length'].value, .45)
+                self.assertIn('UNCALIBRATED',
+                              config.params['/ik_ros_uni/velocity_tcp_geometry_id'].value)
                 for key, value in {'position_sigma': .001, 'position_q': .63,
                                    'rotation_sigma': .003, 'rotation_q': 5.7,
                                    'hand_rotation_q': 1.42}.items():
                     self.assertEqual(config.params['/ik_ros_uni/vr_kalman_' + key].value, value)
+                override = self.load(entry, [
+                    'robot_version:=' + str(version),
+                    'velocity_target_geometry_mode:=MODEL_FOREARM_DIRECTION_6D'])
+                self.assertEqual(override.params['/ik_ros_uni/velocity_target_geometry_mode'].value,
+                                 'MODEL_FOREARM_DIRECTION_6D')
 
     def test_quest_sample_hold_is_opt_in_and_pico_retains_original_updates(self):
         for entry, extra, expected in (

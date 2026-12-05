@@ -345,7 +345,7 @@ roslaunch noitom_hi5_hand_udp_python test_head_midpoint_arm_traj.launch
 
 Quest 无手柄跟随适用于所有通过完整轮臂模型校验的机型，不受 S62 映射范围限制。状态机按显式机型配置及 14 臂关节、4 躯干关节布局校验，沿用该机型的 URDF、reference/gait 文件和关节限制。启动与光学来源参数回归覆盖 60、61、62、63、200062、210062、300062、310062、400062、400063；裸手 OK/停止与无手柄心跳跟随走公共入口。当前 Pico 协议仍没有裸手追踪字段。详细操作及验证边界见 `docs/pico_quest_controls.md`。
 
-62 / 400062 等末两位为 62 的机型默认使用 `MODEL_FOREARM_DIRECTION_6D`：肘到 J7 的长度和旋转工具偏置从当前 URDF 推导，不再把固定 0.45 m 当前臂长度。其他机型保留原映射。显式设置 `velocity_target_geometry_mode` 可覆盖默认；模型映射下遗留的 `velocity_tcp_forearm_length` 参数只记录、不参与计算。
+62 / 63 / 400062 / 400063 等全轮臂机型默认使用 `LEGACY_PALM_6D`（`velocity_tcp_forearm_length = 0.45` m，沿人体肘到手掌方向重映射）以保证双手合拢可达性。显式设置 `velocity_target_geometry_mode:=MODEL_FOREARM_DIRECTION_6D`（或通过 `velocity_tcp_geometry_file`）可切换为从当前 URDF 推导肘到 J7 长度与旋转工具偏置的模型前臂映射；模型映射下遗留的 `velocity_tcp_forearm_length` 参数只记录、不参与计算。
 
 AGX 沿用 beta 的 EtherCAT SDK 3.3.3.01，运行包装器优先加载同版本的 `EC_Master_arm64/Bin/Linux/aarch64` 驱动。
 

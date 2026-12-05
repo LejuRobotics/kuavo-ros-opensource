@@ -5412,6 +5412,9 @@ if __name__ == "__main__":
         raise ValueError('Absolute Mapper/model contract robot_version mismatch')
     overlay = {key: value for key, value in contract.items() if key.startswith('velocity_ik_')}
     model_config.update(overlay)
+    for key in ('teleop_tcp_forearm_length', 'teleop_tcp_geometry_id'):
+        if key in contract and key not in model_config:
+            model_config[key] = contract[key]
     model_file = str(require_full_model(robot_version, kuavo_assests_path, overlay))
     if int(rospy.get_param("/robot_version", int(robot_version))) != int(robot_version):
         raise ValueError("Absolute Mapper/controller robot_version mismatch")
@@ -5474,13 +5477,13 @@ if __name__ == "__main__":
         # created an unnecessary second kinematic owner.
         from tools.velocity_tcp_geometry import resolve_velocity_tcp_geometry
         from tools.target_geometry_contract import model_geometry, LEGACY, WRIST, MODEL_FOREARM
-        geometry_mode = rospy.get_param("~velocity_target_geometry_mode", MODEL_FOREARM)
+        geometry_mode = rospy.get_param("~velocity_target_geometry_mode", LEGACY)
         if geometry_mode not in (LEGACY, WRIST, MODEL_FOREARM):
             raise ValueError("Unknown velocity target geometry mode")
         velocity_geometry = {"robot_version": str(robot_version), "operation_mode": geometry_mode}
-        # Every full wheel model uses its own URDF forearm/tool geometry by
-        # default. Resolve the old scalar only for an explicitly selected mode
-        # that uses it; missing legacy calibration must not block URDF mapping.
+        # Default all wheel models to LEGACY_PALM_6D (0.45 m along elbow->palm)
+        # for consistent bimanual hand closing; MODEL_FOREARM_DIRECTION_6D
+        # remains available via explicit ~velocity_target_geometry_mode override.
         if geometry_mode != MODEL_FOREARM:
             velocity_geometry.update(resolve_velocity_tcp_geometry(
                 model_config, robot_version,
