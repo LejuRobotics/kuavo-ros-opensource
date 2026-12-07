@@ -216,8 +216,14 @@ class PicoParityTest(unittest.TestCase):
             def controls(cfg):
                 return {k:v.value for k,v in cfg.params.items()
                         if not k.startswith(('/monitor_quest3/', '/monitor_pico/', '/vr_input_source'))
+                        and k not in ('/absolute_velocity_ik/continuity/hold_on_timeout',
+                                      '/ik_ros_uni/vr_trunk_sync_enabled')
                         and '/optical_' not in k}
             self.assertEqual(controls(configs[0]), controls(configs[1]))
+            self.assertFalse(configs[0].params['/absolute_velocity_ik/continuity/hold_on_timeout'].value)
+            self.assertTrue(configs[1].params['/absolute_velocity_ik/continuity/hold_on_timeout'].value)
+            self.assertTrue(configs[0].params['/ik_ros_uni/vr_trunk_sync_enabled'].value)
+            self.assertFalse(configs[1].params['/ik_ros_uni/vr_trunk_sync_enabled'].value)
             self.assertEqual(configs[1].params['/absolute_velocity_ik/preparation_arm_velocity_limit'].value, 1.1)
             self.assertEqual(configs[1].params['/absolute_velocity_ik/preparation_gain'].value, 3.2)
             self.assertFalse(any(n.name=='absolute_terminal_start' for n in configs[1].nodes))
@@ -234,22 +240,18 @@ class PicoParityTest(unittest.TestCase):
 
     def test_shared_controller_options_cannot_silently_disappear(self):
         import xml.etree.ElementTree as ET
-        quest=ET.parse(PACKAGE/'launch/quest_velocity_ik.launch').getroot()
         pico=ET.parse(PACKAGE/'launch/pico_velocity_ik.launch').getroot()
-        # Pico's wire format has controllers, not optical hand tracking or touch.
-        shared={a.get('name'):a for a in quest.findall('arg')
-                if a.get('default') is not None and not a.get('name').startswith('optical_')}
+        inc=pico.find('include')
+        self.assertIsNotNone(inc)
+        self.assertEqual(inc.get('pass_all_args'), 'true')
+        self.assertTrue(inc.get('file').endswith('/launch/quest_velocity_ik.launch'))
+        # Verify pass_all_args prevents duplicated defaults while forwarding arbitrary Quest args.
         declared={a.get('name'):a for a in pico.findall('arg')}
-        forwarded={a.get('name'):a for a in pico.find('include').findall('arg')}
-        transport={'input_source','tracking_source_mode','pico_peer_ip',
-                   'pico_advertise_ip','pico_broadcast_ip'}
-        for name,arg in shared.items():
-            with self.subTest(argument=name):
-                self.assertIn(name,declared)
-                self.assertIn(name,forwarded)
-                if name not in transport:
-                    self.assertEqual(declared[name].get('default'),arg.get('default'))
-                    self.assertEqual(forwarded[name].get('value'),'$(arg '+name+')')
+        self.assertEqual(declared['input_source'].get('value'), 'pico')
+        cfg = roslaunch.config.load_config_default([(str(PACKAGE/'launch/pico_velocity_ik.launch'),
+              ['robot_version:=62', 'waist_limit_mode:=extended', 'use_d4_profile:=false'])], None, verbose=False)
+        self.assertEqual(cfg.params['/absolute_velocity_ik/waist_limit_mode'].value, 'extended')
+        self.assertEqual(cfg.params['/absolute_velocity_ik/s6_motion_profile/j3/velocity'].value, 2.2)
 
     def test_quest_optical_default_and_explicit_source_locks_reach_both_nodes(self):
         for version in (60, 61, 62, 63, 200062, 210062, 300062, 310062, 400062, 400063):

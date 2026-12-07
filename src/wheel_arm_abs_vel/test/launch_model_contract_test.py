@@ -92,10 +92,17 @@ class LaunchModelTest(unittest.TestCase):
 
     def test_standard_quest_and_pico_use_test_control_defaults(self):
         expected = {
-            'hand_position_cutoff_hz': 5., 'hand_orientation_cutoff_hz': 4.,
+            'hand_position_cutoff_hz': 5., 'hand_orientation_cutoff_hz': 4.1,
             'hand_position_gain': 12., 'hand_position_weight': 12.,
             'hand_orientation_gain': 8., 'hand_orientation_weight': 6.,
-            'elbow_position_weight': .15, 'torso_reference_frequency': 2.5,
+            'elbow_position_weight': .6, 'elbow_reference_frequency': 5.8,
+            'arm_boundary_execution_delay_wrist': .01,
+            'forearm_roll_decoupling/enabled': True,
+            's6_motion_profile/supersede_j3_overshoot_limits': True,
+            's6_motion_profile/j3/velocity': 4.,
+            's6_motion_profile/j5/velocity': 7.5,
+            'wrist_envelope/enabled': False,
+            'torso_reference_frequency': 2.5,
             'acquisition/linear_speed': .4, 'acquisition/angular_speed': 1.2,
             'joint_jerk/limits/zarm_l4_joint': 25000.,
             'joint_jerk/limits/zarm_r4_joint': 25000.}
@@ -112,14 +119,34 @@ class LaunchModelTest(unittest.TestCase):
                 self.assertIn('UNCALIBRATED',
                               config.params['/ik_ros_uni/velocity_tcp_geometry_id'].value)
                 for key, value in {'position_sigma': .001, 'position_q': .63,
-                                   'rotation_sigma': .003, 'rotation_q': 5.7,
-                                   'hand_rotation_q': 1.42}.items():
+                                   'rotation_sigma': .003, 'chest_rotation_sigma': .012,
+                                   'rotation_q': 1.8, 'hand_rotation_q': 1.42}.items():
                     self.assertEqual(config.params['/ik_ros_uni/vr_kalman_' + key].value, value)
+                self.assertEqual(config.params['/ik_ros_uni/vr_trunk_sync_enabled'].value,
+                                 entry == 'quest_velocity_ik.launch')
+                self.assertEqual(config.params['/ik_ros_uni/vr_trunk_sync_window'].value, 4)
+                self.assertEqual(config.params['/ik_ros_uni/vr_trunk_chest_max_rate_rad_s'].value, 3.5)
+                self.assertEqual(config.params['/absolute_velocity_ik/continuity/hold_on_timeout'].value,
+                                 entry == 'pico_velocity_ik.launch')
                 override = self.load(entry, [
                     'robot_version:=' + str(version),
                     'velocity_target_geometry_mode:=MODEL_FOREARM_DIRECTION_6D'])
                 self.assertEqual(override.params['/ik_ros_uni/velocity_target_geometry_mode'].value,
                                  'MODEL_FOREARM_DIRECTION_6D')
+                import tempfile
+                with tempfile.NamedTemporaryFile('w', suffix='.yaml') as tf:
+                    tf.write('velocity_target_geometry_mode: MODEL_FOREARM_DIRECTION_6D\n'
+                             'velocity_tcp_forearm_length: 0.412\n'
+                             'velocity_tcp_geometry_id: CUSTOM_FILE_GEOMETRY_V1\n')
+                    tf.flush()
+                    file_cfg = self.load(entry, [
+                        'robot_version:=' + str(version),
+                        'velocity_tcp_geometry_file:=' + tf.name])
+                    self.assertEqual(file_cfg.params['/ik_ros_uni/velocity_target_geometry_mode'].value,
+                                     'MODEL_FOREARM_DIRECTION_6D')
+                    self.assertEqual(file_cfg.params['/ik_ros_uni/velocity_tcp_forearm_length'].value, .412)
+                    self.assertEqual(file_cfg.params['/ik_ros_uni/velocity_tcp_geometry_id'].value,
+                                     'CUSTOM_FILE_GEOMETRY_V1')
 
     def test_quest_sample_hold_is_opt_in_and_pico_retains_original_updates(self):
         for entry, extra, expected in (
@@ -384,9 +411,25 @@ class LaunchModelTest(unittest.TestCase):
             self.assertEqual(dynamics.params["/dynamics/rnea/jerk_limit_arm"].value, 500.)
             self.assertNotIn("/dynamics/rnea/jerk_limit", dynamics.params)
             for name in ("quest_velocity_ik.launch", "pico_velocity_ik.launch"):
-                cfg = self.load(name, args + ["vr_kalman_flattening_enabled:=true"])
+                cfg_d4 = self.load(name, args + ["vr_kalman_flattening_enabled:=true"])
+                self.assertFalse(cfg_d4.params["/absolute_velocity_ik/wrist_envelope/enabled"].value)
+                self.assertEqual(cfg_d4.params["/ik_ros_uni/vr_kalman_flattening/enabled"].value, tuned)
+                cfg = self.load(name, args + ["use_d4_profile:=false", "vr_kalman_flattening_enabled:=true"])
                 self.assertEqual(cfg.params["/absolute_velocity_ik/wrist_envelope/enabled"].value, tuned)
-                self.assertEqual(cfg.params["/ik_ros_uni/vr_kalman_flattening/enabled"].value, tuned)
+                self.assertEqual(cfg.params["/absolute_velocity_ik/s6_motion_profile/j3/velocity"].value, 2.2)
+                self.assertEqual(cfg.params["/absolute_velocity_ik/s6_motion_profile/j5/velocity"].value, 4.5)
+                self.assertEqual(cfg.params["/absolute_velocity_ik/hand_orientation_cutoff_hz"].value, 4.)
+
+    def test_prediction_config_overrides_wrist_profile_and_cli_wins(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as pred:
+            pred.write("hand_orientation_cutoff_hz: 3.0\n")
+            pred.flush()
+            for entry in ("quest_velocity_ik.launch", "pico_velocity_ik.launch"):
+                pred_cfg = self.load(entry, ["robot_version:=62", "hand_prediction_config:=" + pred.name])
+                self.assertEqual(pred_cfg.params["/absolute_velocity_ik/hand_orientation_cutoff_hz"].value, 3.0)
+                cli_cfg = self.load(entry, ["robot_version:=62", "hand_prediction_config:=" + pred.name, "hand_orientation_cutoff_hz:=3.6"])
+                self.assertEqual(cli_cfg.params["/absolute_velocity_ik/hand_orientation_cutoff_hz"].value, 3.6)
 
     def test_quest3_launches_publish_ik_thread_cpus_only_from_partition(self):
         """绑核核列表只能来自分区策略，未经包装入口启动时不得凭空写参数。"""

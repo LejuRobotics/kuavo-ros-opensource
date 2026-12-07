@@ -128,6 +128,10 @@ class Quest3ArmInfoTransformer:
         if self.arm_shoulder_reference:
             rospy.loginfo("[Quest3 TCP] Using horizontal shoulder line for both arm targets")
         self.arm_chest_for_frame = None
+        trunk_sync_enabled = bool(rospy.get_param("~vr_trunk_sync_enabled", True))
+        trunk_sync_window = int(rospy.get_param("~vr_trunk_sync_window", 4)) if trunk_sync_enabled else 1
+        chest_max_rate = float(rospy.get_param("~vr_trunk_chest_max_rate_rad_s", 3.5))
+        chest_sigma_r = rospy.get_param("~vr_kalman_chest_rotation_sigma", 0.012) if trunk_sync_enabled else None
         self.skeleton_filter = SkeletonCV(
             rospy.get_param("~vr_kalman_position_sigma", .001),
             rospy.get_param("~vr_kalman_position_q", .2),
@@ -135,7 +139,10 @@ class Quest3ArmInfoTransformer:
             rospy.get_param("~vr_kalman_rotation_q", 1.8),
             hand_q_r=rospy.get_param("~vr_kalman_hand_rotation_q", .45),
             chest_sample_hold_seconds=rospy.get_param("~vr_kalman_chest_sample_hold_seconds", 0.),
-            position_sample_hold_seconds=rospy.get_param("~vr_kalman_position_sample_hold_seconds", 0.))
+            position_sample_hold_seconds=rospy.get_param("~vr_kalman_position_sample_hold_seconds", 0.),
+            trunk_sync_window=trunk_sync_window,
+            chest_max_rate_rad_s=chest_max_rate,
+            chest_sigma_r=chest_sigma_r)
         self.quest_skeleton_jump = (QuestSkeletonJumpCorrection()
                                     if rospy.get_param("~quest_skeleton_jump_correction_enabled", False) else None)
         self.skeleton_contract = None
@@ -867,7 +874,8 @@ class Quest3ArmInfoTransformer:
                             if index not in transforms:
                                 transforms[index] = self.pose_info2_transform(msg.poses[index])
                         if chest_frame is None:
-                            chest_frame = self._chest_frame_geometry(transforms[23])
+                            chest_T = self.estimated_bones[23][0] if 23 in self.estimated_bones else transforms[23]
+                            chest_frame = self._chest_frame_geometry(chest_T)
                         self.compute_hand_pose(side, transforms, chest_frame)
                     runtime_probe.point(105 if side == "Left" else 106)
             except UndefinedArmScale:

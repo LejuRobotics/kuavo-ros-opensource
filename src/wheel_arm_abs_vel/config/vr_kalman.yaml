@@ -1,12 +1,14 @@
-# Fixed-noise, variable-dt skeleton CV. No static-intent detector.
+# Fixed-noise, variable-dt skeleton CV with 30 Hz trunk rate synchronization.
 # q: continuous white-acceleration spectral density, NOT acceleration caps.
-# Light input profile: Q x approximately (1 / 0.75)^4. This shortens the
-# locally linear CV observer pole-decay time by about 25% at 72/120 Hz.
-# Pose and velocity remain one joint estimate; R, resets, and downstream
-# reference / feedforward filters and all control limits are unchanged.
+# TrunkRateSync removes the 30 Hz Quest3 IOBT chest/shoulder staircase and
+# missed-tick catchup jumps while matching 120 Hz hand/elbow group delay (12.5 ms).
 vr_kalman_enabled: true
 vr_kalman_position_sigma: 0.001  # m
-vr_kalman_position_q: 0.63      # m^2/s^3; previous 0.2
-vr_kalman_rotation_sigma: 0.003 # rad
-vr_kalman_rotation_q: 5.7       # rad^2/s^3; chest; previous 1.8
-vr_kalman_hand_rotation_q: 1.42 # palms only; both arms; previous 0.45
+vr_kalman_position_q: 0.63      # m^2/s^3
+vr_kalman_rotation_sigma: 0.003 # rad (palms)
+vr_kalman_chest_rotation_sigma: 0.012 # rad (30 Hz IOBT chest)
+vr_kalman_rotation_q: 1.8       # rad^2/s^3; chest (restored from 5.7 to avoid 30 Hz step tracking)
+vr_kalman_hand_rotation_q: 1.42 # palms only; both arms
+vr_trunk_sync_enabled: true
+vr_trunk_sync_window: 4         # 4 frames @ 120 Hz = exact 30 Hz & 60 Hz notch
+vr_trunk_chest_max_rate_rad_s: 3.5 # ~200 deg/s causal teleport clamp on raw Chest

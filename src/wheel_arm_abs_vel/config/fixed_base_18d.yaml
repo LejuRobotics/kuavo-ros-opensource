@@ -11,13 +11,18 @@ body_tracking_frame: quest_tracking_robot_axes
 # Test-aligned production path: skeleton CV -> geometry -> fixed bandwidth.
 hand_position_cutoff_hz: 5.0
 hand_orientation_cutoff_hz: 4.0
+# Restore solver defaults when relaunching without a wrist profile on the same ROS master.
+elbow_reference_frequency: 0.0
+forearm_roll_decoupling:
+  enabled: false
+arm_joint_regularization_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 torso_reference_frequency: 2.5
 hand_position_gain: 12.0
 hand_orientation_gain: 8.0
 feedforward_filter_time_constant: 0.010
 hand_position_weight: 12.0
 hand_orientation_weight: 6.0
-elbow_position_weight: 0.15
+elbow_position_weight: 0.6
 primary_regularization_weight: 0.0001
 primary_regularization_max_weight: 0.002
 torso_height_gain: 0.50
@@ -58,8 +63,14 @@ startup_readiness:
   extreme_speed: 0.300
 # [x,z,pitch,yaw] offsets from FK of low ready q; m,m,rad,rad.
 # Bending may lower Chest below ready height. Not a certified hardware envelope.
+waist_limit_mode: default
 torso_workspace_lower_offset: [-0.18, -0.22, -0.5235987755982988, -1.5707963267948966]
 torso_workspace_upper_offset: [0.40, 0.34, 0.8726646259971648, 1.5707963267948966]
+# Absolute-only extended envelope for deep forward bending (waist_limit_mode:=extended).
+# mechanical mode omits the coupled torso workspace rows and keeps only URDF joint
+# limits, safety margins and stopping-distance bounds.
+torso_workspace_extended_lower_offset: [-0.25, -0.45, -0.5235987755982988, -1.5707963267948966]
+torso_workspace_extended_upper_offset: [0.60, 0.45, 1.5707963267948966, 1.5707963267948966]
 
 # Optional absolute-only wrist commissioning profile. Disabling restores the
 # joint_* limits loaded above; stopping and outward bounds stay consistent.
