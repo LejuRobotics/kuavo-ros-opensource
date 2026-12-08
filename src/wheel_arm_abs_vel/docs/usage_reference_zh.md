@@ -774,8 +774,11 @@ startup_readiness:
   extreme_speed: 0.300
 # [x,z,pitch,yaw] offsets from FK of low ready q; m,m,rad,rad.
 # Bending may lower Chest below ready height. Not a certified hardware envelope.
+waist_limit_mode: default
 torso_workspace_lower_offset: [-0.18, -0.22, -0.5235987755982988, -1.5707963267948966]
 torso_workspace_upper_offset: [0.40, 0.34, 0.8726646259971648, 1.5707963267948966]
+torso_workspace_extended_lower_offset: [-0.25, -0.45, -0.5235987755982988, -1.5707963267948966]
+torso_workspace_extended_upper_offset: [0.60, 0.45, 1.5707963267948966, 1.5707963267948966]
 
 # Optional absolute-only wrist commissioning profile. Disabling restores the
 # joint_* limits loaded above; stopping and outward bounds stay consistent.

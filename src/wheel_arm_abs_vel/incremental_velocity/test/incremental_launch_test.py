@@ -21,6 +21,78 @@ class IncrementalLaunchTest(unittest.TestCase):
      self.assertEqual(cfg.params['/ik_ros_uni/teleop_mode'].value,'incremental')
      self.assertEqual(cfg.params['/ik_ros_uni/velocity_tcp_forearm_length'].value,.45)
      self.assertIn('UNCALIBRATED',cfg.params['/ik_ros_uni/velocity_tcp_geometry_id'].value)
+     self.assertAlmostEqual(cfg.params['/absolute_velocity_ik/torso_workspace_x_upper_offset'].value, .53)
+     self.assertAlmostEqual(cfg.params['/absolute_velocity_ik/torso_workspace_pitch_upper_offset'].value, 1.1344640137963142)
+     self.assertEqual(cfg.params['/absolute_velocity_ik/elbow_position_weight'].value, .6)
+ def test_knee_leg_lock_reaches_each_mapper(self):
+  for source in ('quest', 'pico'):
+   for mode, key in (('absolute', '/ik_ros_uni/lock_knee_leg'),
+                     ('incremental', '/ik_ros_uni_cpp_node/quest3/lock_knee_leg')):
+    for enabled in (False, True):
+     with self.subTest(source=source, mode=mode, enabled=enabled):
+      args = ['teleop_mode:=' + mode] + (['lock_knee_leg:=true'] if enabled else [])
+      cfg = self.load(source + '_velocity_ik.launch', args)
+      locks = {k: v.value for k, v in cfg.params.items() if k.endswith('/lock_knee_leg')}
+      self.assertEqual(locks, {key: enabled})
+
+ def test_waist_limit_mode_forwarding_and_contract(self):
+  for source in ('quest', 'pico'):
+   for mode in (None, 'default', 'extended', 'mechanical'):
+    with self.subTest(source=source, mode=mode):
+     args = ['teleop_mode:=absolute'] + (['waist_limit_mode:=' + mode] if mode else [])
+     cfg = self.load(source + '_velocity_ik.launch', args)
+     self.assertEqual(cfg.params['/absolute_velocity_ik/waist_limit_mode'].value, mode or 'default')
+   inc_default = self.load(source + '_velocity_ik.launch', ['teleop_mode:=incremental'])
+   self.assertNotIn('/absolute_velocity_ik/waist_limit_mode', inc_default.params)
+   for rejected in ('extended', 'mechanical', 'bogus'):
+    with self.subTest(source=source, rejected_inc=rejected):
+     with self.assertRaises(Exception):
+      self.load(source + '_velocity_ik.launch', ['teleop_mode:=incremental', 'waist_limit_mode:=' + rejected])
+   with self.subTest(source=source, rejected_abs='bogus'):
+    with self.assertRaises(Exception):
+     self.load(source + '_velocity_ik.launch', ['teleop_mode:=absolute', 'waist_limit_mode:=bogus'])
+
+ def test_wrist_profile_and_rollback(self):
+  for entry in ('quest_velocity_ik.launch','pico_velocity_ik.launch'):
+   for args,cutoff,delay,j3,j5 in (([],4.10,.010,4.,7.5),
+       (['incremental_wrist_ik_profile:=none'],4.,.020,2.2,4.5),
+       (['use_d4_profile:=false'],4.,.020,2.2,4.5),
+       (['hand_orientation_cutoff_hz:=3.6'],3.6,.010,4.,7.5)):
+    with self.subTest(entry=entry,args=args):
+     params=self.load(entry,['teleop_mode:=incremental']+args).params
+     ik='/absolute_velocity_ik/'
+     self.assertEqual(params[ik+'hand_orientation_cutoff_hz'].value,cutoff)
+     self.assertEqual(params['/ik_ros_uni/hand_orientation_cutoff_hz'].value,cutoff)
+     self.assertEqual(params[ik+'arm_boundary_execution_delay_wrist'].value,delay)
+     self.assertEqual(params[ik+'s6_motion_profile/j3/velocity'].value,j3)
+     self.assertEqual(params[ik+'s6_motion_profile/j5/velocity'].value,j5)
+     self.assertTrue(params['/j3_overshoot_profile/enabled'].value)
+     if j3==4.:
+      self.assertTrue(params[ik+'s6_motion_profile/supersede_j3_overshoot_limits'].value)
+      self.assertTrue(params[ik+'forearm_roll_decoupling/enabled'].value)
+     else:
+      self.assertNotIn(ik+'s6_motion_profile/supersede_j3_overshoot_limits',params)
+      self.assertNotIn(ik+'forearm_roll_decoupling/enabled',params)
+ def test_prediction_config_overrides_wrist_profile_and_cli_wins(self):
+  import tempfile
+  with tempfile.NamedTemporaryFile('w', suffix='.yaml') as pred, tempfile.NamedTemporaryFile('w', suffix='.yaml') as pred_other:
+   pred.write('hand_orientation_cutoff_hz: 3.0\n')
+   pred.flush()
+   pred_other.write('hand_position_cutoff_hz: 6.0\n')
+   pred_other.flush()
+   for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
+    for extra, expected in (
+        (['hand_prediction_config:=' + pred.name], 3.0),
+        (['use_d4_profile:=false', 'hand_prediction_config:=' + pred.name], 3.0),
+        (['incremental_wrist_ik_profile:=none', 'hand_prediction_config:=' + pred.name], 3.0),
+        (['hand_prediction_config:=' + pred.name, 'hand_orientation_cutoff_hz:=3.6'], 3.6),
+        (['hand_prediction_config:=' + pred_other.name], 4.10),
+        (['use_d4_profile:=false', 'hand_prediction_config:=' + pred_other.name], 4.0),
+    ):
+     with self.subTest(entry=entry, extra=extra):
+      params = self.load(entry, ['teleop_mode:=incremental'] + extra).params
+      self.assertEqual(params['/absolute_velocity_ik/hand_orientation_cutoff_hz'].value, expected)
+      self.assertEqual(params['/ik_ros_uni/hand_orientation_cutoff_hz'].value, expected)
  def test_single_quest_incremental_enables_chest_sample_hold(self):
   for extra, expected in (([], .05), (['vr_kalman_sample_hold_seconds:=0.0'], 0.)):
    cfg=self.load('quest_velocity_ik.launch',['teleop_mode:=incremental','ee_type:=heiman']+extra)

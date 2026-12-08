@@ -25,7 +25,7 @@ def rpy_to_matrix(rpy):
     roll, pitch, yaw = rpy
     return exp_so3([0., 0., yaw]) @ exp_so3([0., pitch, 0.]) @ exp_so3([roll, 0., 0.])
 
-VERSIONS = ('60', '61', '62', '63', '200062', '210062', '300062', '310062', '400062', '400063')
+VERSIONS = ('60', '61', '62', '63', '200062', '210062', '300062', '310062', '400062', '400063', '410062', '410063')
 
 
 class MappingTest(unittest.TestCase):
@@ -53,7 +53,7 @@ class MappingTest(unittest.TestCase):
                 self.assertLessEqual(np.linalg.norm(wrist), arm["shoulder_to_joint7_necessary_upper_m"])
             self.assertLess(arm["neutral_elbow_to_joint7_m"], .30)
 
-    def startup(self, version, params=None):
+    def startup(self, version, params=None, include_contract_forearm=True):
         # Run both complete production geometry blocks, including the resolver
         # that used to fail before the old test's mode-selection slice began.
         tree = ast.parse((PACKAGE / 'scripts/ik_ros_velocity.py').read_text())
@@ -79,6 +79,10 @@ class MappingTest(unittest.TestCase):
         contract = resolve_model(version, assets, wheel, overlay)
         config = json.loads((assets / ('config/kuavo_v' + version) / 'kuavo.json').read_text())
         config.update({k: v for k, v in contract.items() if k.startswith('velocity_ik_')})
+        if include_contract_forearm:
+            for key in ('teleop_tcp_forearm_length', 'teleop_tcp_geometry_id'):
+                if key in contract and key not in config:
+                    config[key] = contract[key]
         ros = Params(params or {})
         ns = dict(rospy=ros, robot_version=version, model_config=config,
                   velocity_ik_takeover_requested=True, neutral_robot_geometry=None,
@@ -90,27 +94,32 @@ class MappingTest(unittest.TestCase):
             exec(code, ns)
         return ros.p['/quest3/teleop_tcp/geometry_binding'], ros.p
 
-    def test_all_model_startups_without_legacy_scalar(self):
+    def test_all_model_startups_default_to_legacy_palm_045(self):
         for version in VERSIONS:
             with self.subTest(version=version):
                 geometry, params = self.startup(version)
-                self.assertEqual(geometry['operation_mode'], MODEL_FOREARM)
-                self.assertFalse(geometry['forearm_retarget_length_applied'])
-                self.assertNotIn('/quest3/teleop_tcp/forearm_retarget_length', params)
+                self.assertEqual(geometry['operation_mode'], LEGACY)
+                self.assertEqual(geometry['forearm_retarget_length'], .45)
+                self.assertEqual(params['/quest3/teleop_tcp/forearm_retarget_length'], .45)
                 self.assertEqual(geometry['robot_version'], version)
                 self.assertIn('biped_s' + version + '/', geometry['ik_model']['model_path'])
+                self.assertNotIn('/drake/', geometry['ik_model']['model_path'])
                 self.assertGreater(geometry['neutral_robot_geometry']['upper_arm_length'], 0.)
-                for side, arm in geometry['ik_model']['arms'].items():
-                    self.assertEqual(geometry['forearm_to_joint7_m'][side],
-                                     arm['neutral_elbow_to_joint7_m'])
                 self.assertEqual([geometry['ik_model']['arms'][s]['elbow_frame']
                                   for s in ('Left', 'Right')], geometry['robot_elbow_frames'])
 
-    def test_old_scalar_does_not_change_any_model_geometry(self):
+    def test_explicit_model_forearm_mode_and_old_scalar_isolation(self):
         for version in VERSIONS:
             with self.subTest(version=version):
-                clean, _ = self.startup(version)
+                clean, clean_params = self.startup(version, {'~velocity_target_geometry_mode': MODEL_FOREARM})
+                self.assertEqual(clean['operation_mode'], MODEL_FOREARM)
+                self.assertFalse(clean['forearm_retarget_length_applied'])
+                self.assertNotIn('/quest3/teleop_tcp/forearm_retarget_length', clean_params)
+                for side, arm in clean['ik_model']['arms'].items():
+                    self.assertEqual(clean['forearm_to_joint7_m'][side],
+                                     arm['neutral_elbow_to_joint7_m'])
                 stale, _ = self.startup(version, {
+                    '~velocity_target_geometry_mode': MODEL_FOREARM,
                     '~velocity_tcp_forearm_length': .45,
                     '~velocity_tcp_geometry_id': 'OLD_CONFIGURED_FOREARM',
                     '/quest3/teleop_tcp/forearm_retarget_length': .45})
@@ -125,15 +134,15 @@ class MappingTest(unittest.TestCase):
                 with self.subTest(version=version, mode=mode):
                     params = {'~velocity_target_geometry_mode': mode}
                     with self.assertRaisesRegex(ValueError, 'explicit forearm'):
-                        self.startup(version, params)
+                        self.startup(version, params, include_contract_forearm=False)
                     params.update({'~velocity_tcp_forearm_length': .45,
                                    '~velocity_tcp_geometry_id': 'EXPLICIT_TEST_GEOMETRY'})
-                    geometry, result = self.startup(version, params)
+                    geometry, result = self.startup(version, params, include_contract_forearm=False)
                     self.assertEqual(geometry['operation_mode'], mode)
                     self.assertEqual(result['/quest3/teleop_tcp/forearm_retarget_length'], .45)
                     params['~velocity_tcp_forearm_length'] = float('nan')
                     with self.assertRaisesRegex(ValueError, 'finite and positive'):
-                        self.startup(version, params)
+                        self.startup(version, params, include_contract_forearm=False)
 
     def test_unknown_mode_is_rejected_before_scalar_resolution(self):
         with self.assertRaisesRegex(ValueError, 'Unknown velocity target geometry mode'):

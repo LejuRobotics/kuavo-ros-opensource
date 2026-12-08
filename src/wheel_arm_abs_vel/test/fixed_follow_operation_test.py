@@ -7,18 +7,20 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import threading
 import unittest
+from unittest.mock import Mock
 import importlib.util
 class Clock:
     now=10.
     def monotonic(self): return self.now
 clock=Clock()
 ns=dict(IntEnum=IntEnum,time=clock,math=math,
-    rospy=NS(loginfo=lambda *a:None,logwarn=lambda *a:None,loginfo_throttle=lambda *a:None),
+    rospy=NS(loginfo=lambda *a:None,logwarn=lambda *a:None,loginfo_throttle=lambda *a:None, set_param=Mock()),
     changeArmCtrlModeResponse=lambda ok,mode,message:NS(result=ok,mode=mode,message=message),
     TeleopTcpTarget=NS(CONTROL_ACTIVE=2, CONTROL_PREPARE=4, SOURCE_UNKNOWN=0,
                       SOURCE_QUEST_CONTROLLER=1, SOURCE_QUEST_HAND_TRACKING=2),
     WholeBodyIkReference=NS(AUTHORITY_ACTIVE=2),
-    Int32=lambda **kw:NS(**kw))
+    SetBoolResponse=lambda ok, message:NS(success=ok, message=message),
+    Int32=lambda **kw:NS(**kw), Bool=NS)
 source=Path(__file__).resolve().parents[1]/'scripts/ik_ros_velocity.py'
 torso_spec=importlib.util.spec_from_file_location('torso',source.parent/'tools/torso_controls.py')
 torso_module=importlib.util.module_from_spec(torso_spec);torso_spec.loader.exec_module(torso_module)
@@ -30,7 +32,7 @@ methods={'arm_mode_callback','_admit_velocity_gesture_locked','fixed_arm_operati
     '_fixed_consumer_ack_locked','_fixed_owner_callback','_fixed_enable_callback', '_fixed_arm_controller_ready', '_wheel_mpc_stable_for_mm_cmd', 'wheel_mpc_observation_callback',
     '_publish_wheel_base_command', '_torso_input_ready_locked',
     '_torso_pose_fresh_locked', '_torso_session_ready_locked',
-    '_fill_subsystem_permissions_locked', '_torso_optical_input_stream_locked', '_bump_absolute_generation_locked',
+    '_set_knee_leg_lock', '_publish_torso_control_state', '_fill_subsystem_permissions_locked', '_torso_optical_input_stream_locked', '_bump_absolute_generation_locked',
     '_latch_tracking_fault_locked', '_pause_absolute_session', '_finish_absolute_session'}
 selected=[]
 for item in tree.body:
@@ -71,6 +73,10 @@ class FixedFollowTest(unittest.TestCase):
         n._controller_start_acquired=True
         n._controller_start_completed=True
         n._torso_controls=torso_module.TorsoControls("quest")
+        n._knee_lock_service_lock = threading.Lock()
+        n._torso_last_published = None
+        n._torso_state_pub, n._torso_position_state_pub = Mock(), Mock()
+        ns['rospy'].set_param.reset_mock()
         for name in ('_absolute_gesture_running','_fixed_operation_block','_fixed_prepare_bootstrap',
              '_fixed_operation_error','_absolute_fault_hold_pending','_tracking_source_hold_latched',
              '_absolute_stop_pending','_absolute_pause_pending','_absolute_external_mode_reset_pending',

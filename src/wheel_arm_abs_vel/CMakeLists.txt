@@ -31,7 +31,7 @@ generate_messages(DEPENDENCIES geometry_msgs std_msgs noitom_hi5_hand_udp_python
 catkin_package(INCLUDE_DIRS include
   LIBRARIES wheel_absolute_controllers wheel_absolute_dynamics
   CATKIN_DEPENDS message_runtime roscpp rospy roslib std_msgs std_srvs sensor_msgs geometry_msgs nav_msgs visualization_msgs nodelet pluginlib kuavo_msgs kuavo_assets kuavo_common leju_utils humanoid_controllers humanoid_interface humanoid_interface_drake humanoid_interface_ros humanoid_wheel_interface humanoid_wheel_interface_ros humanoid_wheel_wbc motion_capture_ik noitom_hi5_hand_udp_python leju_mobile_base_msgs ocs2_core ocs2_msgs)
-include_directories(include ../manipulation_nodes/motion_capture_ik/include ../kuavo_common/include ${catkin_INCLUDE_DIRS} ${JSONCPP_INCLUDE_DIRS})
+include_directories(include "${CATKIN_DEVEL_PREFIX}/include" ../manipulation_nodes/motion_capture_ik/include ../kuavo_common/include ${catkin_INCLUDE_DIRS} ${JSONCPP_INCLUDE_DIRS})
 # Pinocchio exports MPL arity 30; Boost's preprocessed headers assume 20.
 # Set this before all ROS/OCS2 headers, independent of include order.
 add_compile_definitions(KUAVO_HAS_DRAKE HUMANOID_CONTROLLERS_HAS_DRAKE
@@ -84,7 +84,7 @@ install(TARGETS wheel_absolute_dynamics wheel_absolute_controllers nodelet_wheel
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(FILES README.md DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 install(DIRECTORY include/ DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
-install(DIRECTORY config launch plugins docs scripts DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+install(DIRECTORY config launch plugins docs scripts migration_rules DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
   USE_SOURCE_PERMISSIONS PATTERN "__pycache__" EXCLUDE)
 file(GLOB runtime_scripts scripts/*.py scripts/*.sh)
 install(PROGRAMS ${runtime_scripts} DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
@@ -116,7 +116,7 @@ if(CATKIN_ENABLE_TESTING)
   add_test(NAME tail_filter_frequency_test COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/tail_filter_frequency_test.py)
   enable_testing()
   find_package(PythonInterp 3 REQUIRED)
-  foreach(name runtime_library_path control_clock_step model_forearm_mapping skeleton_filter_alignment startup_gesture_order torso_stick_controls pose_velocity_kalman shared_model_resolution arm_hold_base pico_receive_isolation fixed_pipeline_hold startup_arm_action pico_head_follow arm_torso_hold torso_controls absolute_control_mechanism fixed_follow_operation absolute_sim_source pico_discovery pico_input_parity terminal_initial_start runtime_partition runtime_topology x86_topology model_platform_matrix absolute_robot_version absolute_end_effector wheel_base_command velocity_ik_base_command)
+  foreach(name runtime_library_path control_clock_step model_forearm_mapping skeleton_filter_alignment startup_gesture_order torso_stick_controls pose_velocity_kalman trunk_rate_sync shared_model_resolution arm_hold_base pico_receive_isolation fixed_pipeline_hold startup_arm_action pico_head_follow arm_torso_hold torso_controls absolute_control_mechanism fixed_follow_operation absolute_sim_source pico_discovery pico_input_parity terminal_initial_start runtime_partition runtime_topology x86_topology model_platform_matrix absolute_robot_version absolute_end_effector wheel_base_command velocity_ik_base_command)
     add_test(NAME ${name}_test COMMAND ${PYTHON_EXECUTABLE}
       -B ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}_test.py)
   endforeach()

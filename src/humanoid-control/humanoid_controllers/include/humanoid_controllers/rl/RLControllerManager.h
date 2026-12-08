@@ -259,6 +259,9 @@ namespace humanoid_controller
      */
     void setMpcStanceState(bool is_stance, const std::string& gait_name);
 
+    // AMP→MPC 归位终点。空向量表示仍用手臂控制器自己的默认位。
+    void setMpcStandArmPos(const Eigen::VectorXd& arm_pos);
+
     /**
      * @brief 获取WALK_CONTROLLER类型的控制器列表（包括BASE控制器）
      * @return WALK_CONTROLLER类型的控制器名称列表
@@ -714,6 +717,7 @@ namespace humanoid_controller
 
     bool mpc_is_stance_mode_ = false;               ///< MPC控制器是否处于stance模式
     bool pending_mpc_switch_ = false;               ///< 手臂归位后自动触发MPC切换
+    Eigen::VectorXd mpc_stand_arm_pos_;             ///< WBC 站立手臂，AMP→MPC 归位终点
     bool pending_amp_family_exit_ = false;         ///< Includes an empty target for MPC.
     bool pending_direct_mpc_exit_ = false;          ///< Explicit stationary MANIPULATE -> MPC only.
     bool completing_amp_family_exit_ = false;      ///< Only the control cycle commits a queued exit.

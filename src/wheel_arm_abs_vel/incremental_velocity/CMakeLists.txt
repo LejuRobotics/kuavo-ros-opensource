@@ -7,6 +7,13 @@ add_dependencies(pinocchio_incremental_velocity_ik_node ${VELOCITY_IK_MESSAGE_TA
 install(TARGETS pinocchio_incremental_velocity_ik_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 catkin_install_python(PROGRAMS scripts/run_incremental_velocity.py scripts/run_incremental_dual_quest.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 if(CATKIN_ENABLE_TESTING)
+  add_executable(velocity_ik_forearm_roll_test ../velocity_ik/forearm_roll_test.cpp)
+  target_link_libraries(velocity_ik_forearm_roll_test PRIVATE velocity_ik_qp)
+  target_compile_options(velocity_ik_forearm_roll_test PRIVATE -UNDEBUG)
+  add_test(NAME velocity_ik_forearm_roll_test COMMAND velocity_ik_forearm_roll_test)
+  foreach(scenario level ratchet stationary)
+    add_test(NAME velocity_ik_forearm_roll_${scenario} COMMAND velocity_ik_forearm_roll_test ${scenario})
+  endforeach()
   add_executable(incremental_velocity_kernel_test velocity_ik/incremental_kernel_test.cpp)
   target_include_directories(incremental_velocity_kernel_test PRIVATE ../include ../velocity_ik
     ${VELOCITY_IK_MESSAGE_INCLUDE} ${catkin_INCLUDE_DIRS})

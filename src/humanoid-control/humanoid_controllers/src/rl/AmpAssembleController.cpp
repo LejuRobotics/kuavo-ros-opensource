@@ -84,6 +84,7 @@ bool AmpAssembleController::initialize() {
     subscribers_.push_back(nh_.subscribe<geometry_msgs::Twist>("/cmd_vel", 10,
       [this](const geometry_msgs::Twist::ConstPtr& msg) {
         std::lock_guard<std::mutex> lock(input_mutex_);
+        if (armBlocksWalkingLocked()) return;
         if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
           command_ = geometry_msgs::Twist(); command_stamp_ = ros::Time(); return;
         }
@@ -95,7 +96,10 @@ bool AmpAssembleController::initialize() {
         std::lock_guard<std::mutex> dispatch_lock(gait_dispatch_mutex_);
         {
           std::lock_guard<std::mutex> lock(input_mutex_);
-          gait_walk_ = msg->data == "walk" || msg->data == "trot";
+          const bool walk = msg->data == "walk" || msg->data == "trot";
+          // Drop blocked requests before either the family or a member can queue them.
+          if (walk && armBlocksWalkingLocked()) return;
+          gait_walk_ = walk;
           if (gait_walk_) {
             walking_gait_name_ = msg->data;
             // 一次性请求：由下一次 MANIPULATE->WALK 切换消费（见 advance()）
@@ -111,8 +115,21 @@ bool AmpAssembleController::initialize() {
       }));
     subscribers_.push_back(nh_.subscribe<std_msgs::Float64MultiArray>("/humanoid/mpc/arm_control_mode", 10,
       [this](const std_msgs::Float64MultiArray::ConstPtr& msg) {
-        if (!msg->data.empty() && (msg->data.front() == 2.0 || (msg->data.size() > 1 && msg->data[1] == 2.0)))
-          notifyExternalControl();
+        if (msg->data.empty() || !member(Role::Manipulate)) return;
+        // [current, desired]: current can remain stale while MPC is paused.
+        const double desired = msg->data.size() > 1 ? msg->data[1] : msg->data.front();
+        std::lock_guard<std::mutex> lock(input_mutex_);
+        if (desired == 2.0 && isActive()) {
+          arm_follow_session_ = true;
+          gait_walk_ = walk_request_pending_ = false;
+          command_ = geometry_msgs::Twist();
+          command_stamp_ = ros::Time();
+        } else if (desired == 1.0 && arm_follow_session_) {
+          // X+B (KEEP) retains the session. Only reset starts the protection
+          // window, once per session, independently of ROS clock adjustments.
+          arm_follow_session_ = false;
+          arm_reset_until_ = ros::SteadyTime::now() + ros::WallDuration(3.0);
+        }
       }));
     subscribers_.push_back(nh_.subscribe<kuavo_msgs::robotWaistControl>("/robot_waist_motion_data", 10,
       [this](const kuavo_msgs::robotWaistControl::ConstPtr&) { notifyExternalControl(); }));
@@ -196,7 +213,12 @@ void AmpAssembleController::pause() {
   soft_exit_arm_mode_.reset();
   state_ = ControllerState::PAUSED;
   walking_allowed_ = external_allowed_ = false;
-  { std::lock_guard<std::mutex> lock(input_mutex_); elbow_sample_time_ = elbow_received_time_ = 0.0; }
+  {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    elbow_sample_time_ = elbow_received_time_ = 0.0;
+    arm_follow_session_ = false;
+    arm_reset_until_ = ros::SteadyTime();
+  }
   for (auto& m : members_) if (m) m->pause();
   {
     std::lock_guard<std::mutex> lock(policy_mutex_);
@@ -259,6 +281,9 @@ void AmpAssembleController::resumeWarm() {
   state_ = ControllerState::RUNNING;
   publishStatus(inputSnapshot(), nullptr, true);
 }
+bool AmpAssembleController::armBlocksWalkingLocked() const {
+  return arm_follow_session_ || ros::SteadyTime::now() < arm_reset_until_;
+}
 AmpFamilyPolicy::Input AmpAssembleController::inputSnapshot() const {
   AmpFamilyPolicy::Input in;
   const auto now = ros::Time::now(); in.now = now.toSec();
@@ -270,7 +295,7 @@ AmpFamilyPolicy::Input AmpAssembleController::inputSnapshot() const {
     in.walking_intent = gait_walk_ && !action; // Gait requests are latched until an explicit stance request.
     in.elbow_sample_time = elbow_sample_time_; in.elbow_received_time = elbow_received_time_;
     in.elbow_position = elbow_position_;
-    in.external_control = recent(external_stamp_, now, external_timeout_) || action ||
+    in.external_control = armBlocksWalkingLocked() || recent(external_stamp_, now, external_timeout_) || action ||
                           pending_external_mode_.load() || external_handoff_pending_.load();
   }
   in.command_limits = static_cast<const AmpFamilyMemberController*>(child())->getFamilyCommandLimits();
@@ -314,7 +339,7 @@ bool AmpAssembleController::requestMember(const std::string& name) {
     std::lock_guard<std::mutex> input_lock(input_mutex_);
     const auto now = ros::Time::now();
     const bool action = member(Role::Manipulate) && action_active_ && recent(action_stamp_, now, external_timeout_);
-    const bool external = recent(external_stamp_, now, external_timeout_) || action ||
+    const bool external = armBlocksWalkingLocked() || recent(external_stamp_, now, external_timeout_) || action ||
         pending_external_mode_.load() || external_handoff_pending_.load();
     // SOFT ignores background operation intent: allow its explicit exit to
     // discard that latch, but never cancel a real action or manipulation handoff.

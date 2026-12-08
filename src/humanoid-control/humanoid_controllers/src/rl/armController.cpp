@@ -704,10 +704,19 @@ void ArmController::update(const ros::Time& time,
   current_arm_pos_ = joint_pos.segment(arm_start_idx_, joint_arm_num_);
   current_arm_vel_ = joint_vel.segment(arm_start_idx_, joint_arm_num_);
 
-  DefaultPoseReturnState expected_return_state = DefaultPoseReturnState::kRequested;
-  if (default_pose_return_for_switch_state_.compare_exchange_strong(
-          expected_return_state, DefaultPoseReturnState::kStarted,
-          std::memory_order_acq_rel))
+  bool start_default_pose_return = false;
+  {
+    // 与 requestDefaultPoseReturnForSwitch 用同一把锁发布/消费，避免先看到 kRequested、后看到目标。
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (default_pose_return_for_switch_state_.load(std::memory_order_relaxed) ==
+        DefaultPoseReturnState::kRequested)
+    {
+      default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kStarted,
+                                                   std::memory_order_release);
+      start_default_pose_return = true;
+    }
+  }
+  if (start_default_pose_return)
   {
     default_pose_return_settled_cycles_ = 0;
     external_control_pause_requested_.store(false);
@@ -792,15 +801,16 @@ void ArmController::update(const ros::Time& time,
 
     if (force_default_pose_output)
     {
+      const Eigen::VectorXd return_target = switchReturnOrDefaultArmPos();
       const bool dimensions_valid =
-          desire_arm_q_.size() == default_arm_pos_.size() &&
-          current_arm_pos_.size() == default_arm_pos_.size() &&
-          current_arm_vel_.size() == default_arm_pos_.size();
+          desire_arm_q_.size() == return_target.size() &&
+          current_arm_pos_.size() == return_target.size() &&
+          current_arm_vel_.size() == return_target.size();
       const double desired_error = dimensions_valid
-                                       ? (desire_arm_q_ - default_arm_pos_).lpNorm<Eigen::Infinity>()
+                                       ? (desire_arm_q_ - return_target).lpNorm<Eigen::Infinity>()
                                        : std::numeric_limits<double>::infinity();
       const double measured_error = dimensions_valid
-                                        ? (current_arm_pos_ - default_arm_pos_).lpNorm<Eigen::Infinity>()
+                                        ? (current_arm_pos_ - return_target).lpNorm<Eigen::Infinity>()
                                         : std::numeric_limits<double>::infinity();
       const double measured_velocity = dimensions_valid
                                            ? current_arm_vel_.lpNorm<Eigen::Infinity>()
@@ -973,25 +983,49 @@ void ArmController::fillJointCmdMessage(kuavo_msgs::jointCmd& joint_cmd_msg,
   }
 }
 
-bool ArmController::requestDefaultPoseReturnForSwitch()
+bool ArmController::requestDefaultPoseReturnForSwitch(const Eigen::VectorXd& target)
 {
-  auto expected = DefaultPoseReturnState::kIdle;
-  if (!default_pose_return_for_switch_state_.compare_exchange_strong(
-          expected, DefaultPoseReturnState::kRequested, std::memory_order_acq_rel))
   {
-    return true;
-  }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (default_pose_return_for_switch_state_.load(std::memory_order_relaxed) !=
+        DefaultPoseReturnState::kIdle)
+    {
+      return true;
+    }
 
-  // A paused teleoperation stream must not keep the arm latched at its last VR pose.
-  external_control_pause_requested_.store(false);
+    if (target.size() == static_cast<Eigen::Index>(joint_arm_num_) && target.allFinite())
+      switch_return_arm_pos_ = target;
+    else
+      switch_return_arm_pos_.resize(0);
+
+    // A paused teleoperation stream must not keep the arm latched at its last VR pose.
+    external_control_pause_requested_.store(false, std::memory_order_relaxed);
+    // 目标写完再发布请求。控制线程持同一把锁看到 kRequested 时，终点已经可见。
+    default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kRequested,
+                                                 std::memory_order_release);
+  }
   ROS_INFO("[ArmController] Queued control-thread arm return to default pose for controller switch");
   return true;
 }
 
+Eigen::VectorXd ArmController::switchReturnOrDefaultArmPos() const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const auto return_state = default_pose_return_for_switch_state_.load(std::memory_order_acquire);
+  if (return_state != DefaultPoseReturnState::kIdle &&
+      switch_return_arm_pos_.size() == static_cast<Eigen::Index>(joint_arm_num_))
+  {
+    return switch_return_arm_pos_;
+  }
+  return default_arm_pos_;
+}
+
 void ArmController::cancelDefaultPoseReturnForSwitch()
 {
+  std::lock_guard<std::mutex> lock(state_mutex_);
   default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kIdle,
                                                std::memory_order_release);
+  switch_return_arm_pos_.resize(0);
 }
 
 bool ArmController::changeMode(int target_mode)
@@ -1286,15 +1320,16 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
   {
    
     
-    // 使用当前手臂位置作为插值起点，插值到默认位置
+    // 使用当前手臂位置作为插值起点。切换归位期间终点是调用方给出的站立位。
+    const Eigen::VectorXd return_target = switchReturnOrDefaultArmPos();
     desire_arm_q_ = current_arm_pos_;
     desire_arm_v_ = current_arm_vel_;
     
     // 初始化平滑插值状态
-    resetInterpolationState(ros::Time::now(), current_arm_pos_, default_arm_pos_);
+    resetInterpolationState(ros::Time::now(), current_arm_pos_, return_target);
     
     // 检查当前位置和默认位置的差异
-    Eigen::VectorXd error = default_arm_pos_ - current_arm_pos_;
+    Eigen::VectorXd error = return_target - current_arm_pos_;
     double error_norm = error.norm();
 
     const bool needs_interpolation = force_interpolation_to_default
@@ -1311,7 +1346,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
     else
     {
       // 偏差小：直接置为默认位置，回到摆臂（站立时下一帧会由 updateMode1 重新发起回家，与基线一致）
-      desire_arm_q_ = default_arm_pos_;
+      desire_arm_q_ = return_target;
       desire_arm_v_ = Eigen::VectorXd::Zero(joint_arm_num_);
       is_interpolating_ = false;
       auto_swing_state_ = AutoSwingState::kSwing;
@@ -1326,7 +1361,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
       arm_control_mode_ = ControlMode::kAutoSwing;
     }
      arm_vr_enabled_ = false;
-     accept_distant_fresh_external_target_ = false;
+    accept_distant_fresh_external_target_ = false;
   }
   else if (target_mode == 2)
   {
@@ -1370,7 +1405,7 @@ void ArmController::applyModeChange(int target_mode, bool force_interpolation_to
     
     // 3. 标记开始插值阶段
     is_interpolating_ = true;
-    
+
     if (mid_reset_resume_follow)
     {
       ROS_INFO("[ArmController] Switching to External Control: mid-reset resume, waiting for the live target and rate-limit interpolating toward it even if farther than %.2f rad (v_interp=%.2f)",
@@ -1738,7 +1773,7 @@ void ArmController::updateAutoSwing(const ros::Time& time, double dt, int cmd_st
         // 站立：发起回家
         desire_arm_q_ = current_arm_pos_;
         desire_arm_v_ = current_arm_vel_;
-        resetInterpolationState(time, current_arm_pos_, default_arm_pos_);
+        resetInterpolationState(time, current_arm_pos_, switchReturnOrDefaultArmPos());
         is_interpolating_ = true;
         auto_swing_state_ = AutoSwingState::kHoming;
       }
@@ -1746,7 +1781,7 @@ void ArmController::updateAutoSwing(const ros::Time& time, double dt, int cmd_st
 
     case AutoSwingState::kHoming:
       // 回家中：跑曲线（站立或行走都跑完，不在中途打断）
-      applySmoothInterpolation(time, default_arm_pos_, Eigen::VectorXd::Zero(joint_arm_num_));
+      applySmoothInterpolation(time, switchReturnOrDefaultArmPos(), Eigen::VectorXd::Zero(joint_arm_num_));
       if (!is_interpolating_)
       {
         // 曲线跑完：站立按住 / 行走交还
@@ -1759,7 +1794,7 @@ void ArmController::updateAutoSwing(const ros::Time& time, double dt, int cmd_st
 
     case AutoSwingState::kHolding:
       // 按住默认位：tau>=1 后 applySmoothInterpolation 每帧把期望钉在默认位
-      applySmoothInterpolation(time, default_arm_pos_, Eigen::VectorXd::Zero(joint_arm_num_));
+      applySmoothInterpolation(time, switchReturnOrDefaultArmPos(), Eigen::VectorXd::Zero(joint_arm_num_));
       if (cmd_stance == 0)
         auto_swing_state_ = AutoSwingState::kSwing;
       break;

@@ -64,6 +64,48 @@ struct VelocityIkOfflineTest {
     std::cout<<"PASS production lower-body re-grip bridge: first frame, 1 s curve, yaw, generations, re-grip, absolute isolation\n";
   }
 
+  static void wristRotationOnlyCosts(Node& node) {
+    const auto q = node.preparation_position_;
+    const int n = q.size();
+    node.setPlantDecisionPositions(q);
+    const auto& torso = node.plant_->GetFrameByName(node.torso_frame_name_);
+    Node::TargetSnapshot target;
+    target.arm_target_torso_relative = true;
+    for (int arm = 0; arm < 2; ++arm) {
+      auto& goal = target.arm[arm];
+      const auto tcp = node.plant_->GetFrameByName(node.hand_frame_names_[arm])
+          .CalcPose(*node.plant_context_, torso);
+      goal.hand_position = tcp.translation();
+      goal.hand_orientation = Eigen::Quaterniond(tcp.rotation().matrix());
+      goal.link6_position = node.plant_->GetFrameByName(arm == 0 ? "zarm_l6_link" : "zarm_r6_link")
+          .CalcPose(*node.plant_context_, torso).translation();
+      const auto jr = node.frameAngularJacobianRelative(node.hand_frame_names_[arm], node.torso_frame_name_);
+      goal.hand_angular_ff = 6. * jr.col(node.armDecisionIndex(arm, 4));
+    }
+    const bool enabled = node.roll_settings_.enabled;
+    auto terms = [&](bool decouple) {
+      node.roll_settings_.enabled = decouple;
+      DecisionMatrix h = DecisionMatrix::Zero(n, n), jac;
+      DecisionVector g = DecisionVector::Zero(n), command;
+      std::array<double, 6> errors{};
+      std::array<double, 2> sigma{}, translation_sigma{};
+      check(node.calculateFullPoseTaskTerms(target, q, 1., 1., 1., false, DecisionVector::Zero(n),
+          DecisionVector::Constant(n, -.1), DecisionVector::Constant(n, .1), true,
+          &h, &g, &jac, &command, &errors, &sigma, &translation_sigma), "invalid wrist task");
+      // Compare every QP coefficient and the command sent to the solver.
+      DecisionVector result(h.size() + g.size() + command.size());
+      result << Eigen::Map<DecisionVector>(h.data(), h.size()), g, command;
+      return result;
+    };
+    const auto normal = terms(false);
+    check(!normal.isApprox(terms(true)), "normal tracking did not activate roll decoupling");
+    for (auto& goal : target.arm) goal.wrist_rotation_only = true;
+    const auto regrip = terms(false);
+    check(regrip == terms(true), "roll decoupling changed the link6 re-grip objective");
+    node.roll_settings_.enabled = enabled;
+    std::cout << "PASS D4 changes normal tracking and preserves the complete rotation-only objective\n";
+  }
+
   static void reachableRetraction(Node& node) {
     auto start = node.preparation_position_.eval();
     auto goal_q = start;
@@ -170,6 +212,7 @@ struct VelocityIkOfflineTest {
       }
     }
     std::cout<<"PASS incremental retraction: full-model secant, inward direction, tool lever, Jacobian finite differences, absolute isolation\n";
+    wristRotationOnlyCosts(node);
     reachableRetraction(node);
     const std::string topic = "/incremental_replay/reference";
     node.nh_.setParam(topic + "/transport", "shm");

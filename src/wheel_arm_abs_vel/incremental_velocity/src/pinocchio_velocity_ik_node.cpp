@@ -16,12 +16,14 @@
 #include "../../velocity_ik/continuous_reference.h"
 #include "../../velocity_ik/fixed_prepare_transaction.h"
 #include "../../velocity_ik/manual_lower_body.h"
+#include "../../velocity_ik/torso_workspace_braking.h"
 #include <wheel_arm_abs_vel/ManualLowerBody.h>
 #include "../../velocity_ik/sample_freshness.h"
 #include "../../velocity_ik/stop_reserve.h"
 #include "../../velocity_ik/exact_stop.h"
 #include "../../velocity_ik/operating_envelope.h"
 #include "../../velocity_ik/temporal_cost.h"
+#include "../../velocity_ik/forearm_roll_task.h"
 #include "../../velocity_ik/joint_jerk.h"
 #include "../velocity_ik/fixed_bandwidth_reference.h"
 #include "../velocity_ik/incremental_fk_record.h"
@@ -1252,6 +1254,51 @@ class PinocchioVelocityIk {
     // The elbow is a redundancy preference only.  A low default prevents the
     // human elbow hint from pulling the primary 6-D TCP task away from target.
     pnh_.param("elbow_position_weight", elbow_position_weight_, 0.15);
+    const auto read_optional = [this](const std::string& name, auto& destination) {
+      if (pnh_.hasParam(name) && !pnh_.getParam(name, destination))
+        throw std::runtime_error("Invalid parameter type for ~" + name);
+    };
+    read_optional("elbow_reference_frequency", elbow_reference_frequency_);
+    read_optional("forearm_roll_decoupling/enabled", roll_settings_.enabled);
+    read_optional("forearm_roll_decoupling/roll_pivot_radius_extension_m", roll_settings_.roll_pivot_radius_extension_m);
+    read_optional("forearm_roll_decoupling/roll_catchup_j2_weight", roll_settings_.roll_catchup_j2_weight);
+    read_optional("forearm_roll_decoupling/roll_catchup_onset_rad_s", roll_settings_.roll_catchup_onset_rad_s);
+    read_optional("forearm_roll_decoupling/wrist_pivot_proximal_weight", roll_settings_.wrist_pivot_proximal_weight);
+    read_optional("forearm_roll_decoupling/wrist_pivot_radius_m", roll_settings_.wrist_pivot_radius_m);
+    read_optional("forearm_roll_decoupling/wrist_pivot_onset_rad_s", roll_settings_.wrist_pivot_onset_rad_s);
+    read_optional("forearm_roll_decoupling/elbow_quiet_speed_onset_m_s", roll_settings_.elbow_quiet_speed_onset_m_s);
+    read_optional("forearm_roll_decoupling/elbow_quiet_speed_full_m_s", roll_settings_.elbow_quiet_speed_full_m_s);
+    read_optional("forearm_roll_decoupling/elbow_quiet_error_onset_m", roll_settings_.elbow_quiet_error_onset_m);
+    read_optional("forearm_roll_decoupling/elbow_quiet_error_full_m", roll_settings_.elbow_quiet_error_full_m);
+    read_optional("forearm_roll_decoupling/excess_deadband_rad_s", roll_settings_.excess_deadband_rad_s);
+    read_optional("forearm_roll_decoupling/max_shoulder_roll_assist_rad_s", roll_settings_.max_shoulder_roll_assist_rad_s);
+    read_optional("forearm_roll_decoupling/saturated_roll_weight_scale", roll_settings_.saturated_roll_weight_scale);
+    read_optional("forearm_roll_decoupling/position_limit_roll_assist_scale", roll_settings_.position_limit_roll_assist_scale);
+    read_optional("forearm_roll_decoupling/weight_transition_rad_s", roll_settings_.weight_transition_rad_s);
+    read_optional("forearm_roll_decoupling/j5_allocation_weight", roll_settings_.j5_allocation_weight);
+    read_optional("arm_joint_regularization_scale", arm_joint_regularization_scale_);
+    const auto unit = [](double x) { return x >= 0. && x <= 1.; };
+    if (!std::isfinite(elbow_reference_frequency_) ||
+        elbow_reference_frequency_ > 20. ||
+        !unit(roll_settings_.saturated_roll_weight_scale) || !unit(roll_settings_.position_limit_roll_assist_scale) ||
+        !std::isfinite(roll_settings_.max_shoulder_roll_assist_rad_s) || roll_settings_.max_shoulder_roll_assist_rad_s < 0. ||
+        !std::isfinite(roll_settings_.weight_transition_rad_s) || roll_settings_.weight_transition_rad_s <= 0. ||
+        !std::isfinite(roll_settings_.roll_pivot_radius_extension_m) || roll_settings_.roll_pivot_radius_extension_m < 0. ||
+        !std::isfinite(roll_settings_.roll_catchup_j2_weight) || roll_settings_.roll_catchup_j2_weight < 0. ||
+        !std::isfinite(roll_settings_.roll_catchup_onset_rad_s) || roll_settings_.roll_catchup_onset_rad_s <= 0. ||
+        !std::isfinite(roll_settings_.wrist_pivot_proximal_weight) || roll_settings_.wrist_pivot_proximal_weight < 0. ||
+        !std::isfinite(roll_settings_.wrist_pivot_radius_m) || roll_settings_.wrist_pivot_radius_m <= 0. ||
+        !std::isfinite(roll_settings_.wrist_pivot_onset_rad_s) || roll_settings_.wrist_pivot_onset_rad_s <= 0. ||
+        !std::isfinite(roll_settings_.elbow_quiet_speed_onset_m_s) || roll_settings_.elbow_quiet_speed_onset_m_s < 0. ||
+        !std::isfinite(roll_settings_.elbow_quiet_speed_full_m_s) || roll_settings_.elbow_quiet_speed_full_m_s < 0. ||
+        !std::isfinite(roll_settings_.elbow_quiet_error_onset_m) || roll_settings_.elbow_quiet_error_onset_m < 0. ||
+        !std::isfinite(roll_settings_.elbow_quiet_error_full_m) || roll_settings_.elbow_quiet_error_full_m < 0. ||
+        !std::isfinite(roll_settings_.excess_deadband_rad_s) || roll_settings_.excess_deadband_rad_s < 0. ||
+        !std::isfinite(roll_settings_.j5_allocation_weight) || roll_settings_.j5_allocation_weight < 0. ||
+        arm_joint_regularization_scale_.size() != kJointsPerArm ||
+        !std::all_of(arm_joint_regularization_scale_.begin(), arm_joint_regularization_scale_.end(),
+            [](double x) { return std::isfinite(x) && x > 0.; }))
+      throw std::runtime_error("Invalid elbow reference, forearm roll or arm regularization configuration");
     pnh_.param("posture_weight", posture_weight_, 0.010);
     pnh_.param("posture_gain", posture_gain_, 0.20);
     pnh_.param("lower_body_posture_weight",
@@ -1382,6 +1429,8 @@ class PinocchioVelocityIk {
     load_lower_array("preparation_lower_position", &preparation_lower_position_requested_);
     load_lower_array("torso_workspace_lower_offset", &torso_workspace_lower_offset_);
     load_lower_array("torso_workspace_upper_offset", &torso_workspace_upper_offset_);
+    pnh_.getParam("torso_workspace_x_upper_offset", torso_workspace_upper_offset_[0]);
+    pnh_.getParam("torso_workspace_pitch_upper_offset", torso_workspace_upper_offset_[2]);
     load_lower_array("lower_joint_velocity_cap", &lower_joint_velocity_cap_);
     load_lower_array("lower_joint_acceleration_cap",
                      &lower_joint_acceleration_cap_);
@@ -1517,20 +1566,30 @@ class PinocchioVelocityIk {
     if(pnh_.hasParam("joint_jerk/enabled") && !pnh_.getParam("joint_jerk/enabled",joint_jerk_enabled_))
       throw std::runtime_error("joint_jerk/enabled must be a boolean");
     joint_jerk_limits_=DecisionVector::Zero(decisionDofCount());
+    const auto hardware_jerk = [](int joint) { return joint < 4 ? 25000. : 50000.; };
     for(int arm=0;arm<kArmCount;++arm)for(int joint=0;joint<kJointsPerArm;++joint) {
       const std::string name="zarm_"+std::string(arm==0?"l":"r")+std::to_string(joint+1)+"_joint";
       const int i=dof_layout_.decisionIndexByName(name);
       if(i!=armDecisionIndex(arm,joint))throw std::runtime_error("joint jerk arm layout mismatch");
-      double limit=joint<4?25000.:50000.;
+      double limit = hardware_jerk(joint);
       const std::string key="joint_jerk/limits/"+name;
       if(pnh_.hasParam(key) && !pnh_.getParam(key,limit))
         throw std::runtime_error("joint jerk limit must be numeric: "+key);
       if(!std::isfinite(limit)||limit<=0.)throw std::runtime_error("joint jerk limits must be finite and positive");
       joint_jerk_limits_(i)=limit;
     }
+    bool s6_profile_enabled = false;
+    const bool paired = pnh_.param("dagger_candidate_only", false) &&
+        nh_.hasParam("/vr_ik/s6_motion_profile/enabled");
+    const ros::NodeHandle profile_node(paired ? "/vr_ik/s6_motion_profile" :
+                                       pnh_.resolveName("s6_motion_profile"));
+    profile_node.param("enabled", s6_profile_enabled, false);
+    bool supersede_j3_limits = false;
+    profile_node.param("supersede_j3_overshoot_limits", supersede_j3_limits, false);
+    const bool use_s6_limits = s6_profile_enabled && supersede_j3_limits;
     bool j3_profile = false;
     nh_.param("/j3_overshoot_profile/enabled", j3_profile, false);
-    if (j3_profile) {
+    if (j3_profile && !use_s6_limits) {
       // Resolve by canonical names. An invalid/partial profile fails at startup.
       for (const std::string name : {"zarm_l3_joint", "zarm_r3_joint"}) {
         const int i = dof_layout_.decisionIndexByName(name);
@@ -1568,6 +1627,16 @@ class PinocchioVelocityIk {
         const int i = dof_layout_.decisionIndexByName("zarm_" + std::string(arm==0?"l":"r") +
                                                      std::to_string(joint+1) + "_joint");
         if (i != armDecisionIndex(arm,joint)) throw std::runtime_error("Wrist layout mismatch");
+        if (use_s6_limits) {
+          // Only explicit wrist caps constrain S6; the older J5 fallback is 4.5 rad/s.
+          velocity_limit_(i) = std::min(velocity_limit_(i), read("velocity", velocity_default[i]));
+          const double a = read("acceleration", acceleration_default[i]);
+          acceleration_limit_(i) = std::min(acceleration_limit_(i), a);
+          braking_limit_(i) = std::min(braking_limit_(i), a);
+          outward_acceleration_limit_(i) = std::min(outward_acceleration_limit_(i), a);
+          joint_jerk_limits_(i) = std::min(joint_jerk_limits_(i), read("jerk", hardware_jerk(joint)));
+          continue;
+        }
         velocity_limit_(i) = read("velocity", joint==4 ? 4.5 : 5.5);
         acceleration_limit_(i) = read("acceleration", joint==4 ? 45. : 55.);
         // Stopping certificates and command bounds must use the SAME limit.
@@ -1575,14 +1644,19 @@ class PinocchioVelocityIk {
         joint_jerk_limits_(i) = read("jerk", joint==4 ? 4000. : 6000.);
       }
     }
-    bool s6_profile_enabled = false;
-    const bool paired = pnh_.param("dagger_candidate_only", false) &&
-        nh_.hasParam("/vr_ik/s6_motion_profile/enabled");
-    const ros::NodeHandle profile_node(paired ? "/vr_ik/s6_motion_profile" :
-                                       pnh_.resolveName("s6_motion_profile"));
-    profile_node.param("enabled", s6_profile_enabled, false);
     if (s6_profile_enabled) {
-      const auto profile = velocity_ik::readS6MotionProfile(profile_node, robot_version_);
+      auto profile = velocity_ik::readS6MotionProfile(profile_node, robot_version_);
+      if (use_s6_limits) {
+        // Bound custom profiles even when their explicit joint limits exceed hardware.
+        constexpr std::array<int, 4> joints{2, 4, 5, 6};
+        for (size_t k = 0; k < joints.size(); ++k) {
+          const int i = armDecisionIndex(0, joints[k]);
+          auto& limit = profile.limits[k];
+          limit.velocity = std::min(limit.velocity, velocity_default[i]);
+          limit.acceleration = std::min(limit.acceleration, acceleration_default[i]);
+          limit.jerk = std::min(limit.jerk, hardware_jerk(joints[k]));
+        }
+      }
       profile.applyDynamics(velocity_limit_, acceleration_limit_, braking_limit_,
                             outward_acceleration_limit_, joint_jerk_limits_,
           [&](const std::string& name) { return dof_layout_.decisionIndexByName(name); });
@@ -1845,7 +1919,9 @@ class PinocchioVelocityIk {
       motion_capture_ik::whole_body_ik::driveRegularization(
           lower_joint_effort_multiplier_.at(joint),
           lower_joint_cost_velocity_scale_.at(joint));
-      if (torso_workspace_lower_offset_.at(joint) > 0.0 ||
+      if (!std::isfinite(torso_workspace_lower_offset_.at(joint)) ||
+          !std::isfinite(torso_workspace_upper_offset_.at(joint)) ||
+          torso_workspace_lower_offset_.at(joint) > 0.0 ||
           torso_workspace_upper_offset_.at(joint) < 0.0 ||
           torso_workspace_lower_offset_.at(joint) >= torso_workspace_upper_offset_.at(joint)) {
         throw std::runtime_error("torso workspace must contain the explicit ready pose");
@@ -2147,6 +2223,14 @@ class PinocchioVelocityIk {
     base_frame_name_ = frame_names.at(0);
     plant_->Finalize();
     plant_context_ = plant_->CreateDefaultContext();
+    if (roll_settings_.enabled && roll_settings_.wrist_pivot_proximal_weight > 0.) {
+      for (int arm = 0; arm < kArmCount; ++arm) {
+        const auto& joint_name = dof_layout_.decisionSpec(armDecisionIndex(arm, 6)).model_joint_name;
+        const auto tcp_in_j7 = plant_->GetFrameByName(hand_frame_names_[arm]).CalcPose(
+            *plant_context_, plant_->GetFrameByName(joint_name));
+        wrist_to_tcp_local_[arm] = tcp_in_j7.rotation().matrix().transpose() * tcp_in_j7.translation();
+      }
+    }
     feasibility_context_ = plant_->CreateDefaultContext();
     safety_context_ = plant_->CreateDefaultContext();
     supervisor_context_ = plant_->CreateDefaultContext();
@@ -3432,6 +3516,33 @@ class PinocchioVelocityIk {
         return result;
       }
     }
+    // Reserve stopping distance before the upper pitch boundary. With several
+    // recruited joints the slowest planar joint sets a common braking horizon,
+    // including when knee and leg rates have opposite signs.
+    double min_accel = std::numeric_limits<double>::infinity();
+    double max_stop_time = 0.;
+    double pitch_speed_limit = 0.;
+    int recruited = 0;
+    for (int j = 0; j < 3; ++j) {
+      const int index = lowerBodyDecisionIndex(j);
+      if (request.lower_joint_recruitment[j] < 0.5) continue;
+      const double accel = request.manual_lower
+          ? std::min(acceleration_limit_(index), velocity_ik::ManualLowerBody::kMaxAcceleration)
+          : acceleration_limit_(index);
+      const double speed = request.manual_lower
+          ? std::min(velocity_limit_(index), velocity_ik::ManualLowerBody::kMaxVelocity)
+          : velocity_limit_(index);
+      min_accel = std::min(min_accel, accel);
+      max_stop_time = std::max(max_stop_time, speed / accel);
+      pitch_speed_limit += speed;
+      ++recruited;
+    }
+    if (recruited > 0) {
+      const double stopping_bound = velocity_ik::exactScalarStopVelocityUpper(
+          result.value[2], current_rate(2), torso_workspace_upper_[2], min_accel,
+          request.cycle_dt, pitch_speed_limit + 1., recruited > 1 ? max_stop_time : 0.);
+      result.upper(2) = std::min(result.upper(2), stopping_bound);
+    }
     result.valid = result.matrix.array().isFinite().all();
     return result;
   }
@@ -4262,6 +4373,8 @@ class PinocchioVelocityIk {
         torso_pose.translation(),
         Eigen::Quaterniond(torso_pose.rotation().matrix()));
     message.torso_constraints_valid = torso_constraints.valid;
+    message.waist_limit_mode = "default";
+    message.torso_workspace_enabled = true;
     for (int constraint = 0; constraint < kTorsoConstraintCount;
          ++constraint) {
       message.torso_constraint_value.at(constraint) =
@@ -4348,7 +4461,8 @@ class PinocchioVelocityIk {
   bool calculateFullPoseTaskTerms(
       const TargetSnapshot& target, const DecisionVector& q, double ff_scale,
       double acquisition_blend, double input_budget,
-      bool catchup_correction,
+      bool catchup_correction, const DecisionVector& reference_dq,
+      const DecisionVector& lower, const DecisionVector& upper, bool box_valid,
       DecisionMatrix* hessian, DecisionVector* gradient,
       DecisionMatrix* jacobian, DecisionVector* command,
       std::array<double, 6>* task_error,
@@ -4402,12 +4516,63 @@ class PinocchioVelocityIk {
       jacobian->block(row, 0, 3, decisionDofCount()) = jp;
       jacobian->block(row + 3, 0, 3, decisionDofCount()) = jr;
       command->segment<3>(row) = vp;
-      command->segment<3>(row + 3) = vr;
+      const bool elbow_tracking = goal.elbow_valid && !goal.wrist_rotation_only;
+      Eigen::Vector3d elbow_err = Eigen::Vector3d::Zero();
+      if (elbow_tracking) {
+        elbow_err = goal.elbow_position - plant_->GetFrameByName(elbow_frame_names_[arm])
+            .CalcPose(*plant_context_, torso).translation();
+      }
+      const bool decouple_roll = roll_settings_.enabled && !goal.wrist_rotation_only;
+      velocity_ik::ForearmRollTask roll{vr};
+      if (decouple_roll && box_valid) {
+        const int j5 = armDecisionIndex(arm, 4);
+        roll = velocity_ik::forearmRollTask(vr, jr.col(j5), lower(j5), upper(j5),
+            lowerOutwardVelocityScale(q(j5), j5), upperOutwardVelocityScale(q(j5), j5),
+            roll_settings_, jr * reference_dq, reference_dq(j5));
+      }
+      if (decouple_roll && (roll_settings_.wrist_pivot_proximal_weight > 0. ||
+                            roll_settings_.roll_catchup_j2_weight > 0.)) {
+        const auto column = jr.col(armDecisionIndex(arm, 4));
+        const double norm = column.norm();
+        if (norm > 1e-6) {
+          const Eigen::Vector3d axis = column / norm;
+          const double source_scale = ff_scale * input_budget * acquisition_blend;
+          const Eigen::Vector3d elbow_ff = goal.elbow_valid
+              ? Eigen::Vector3d(source_scale * goal.elbow_linear_ff)
+              : Eigen::Vector3d::Zero().eval();
+          const auto weights = velocity_ik::proximalRollWeights(source_scale * goal.hand_linear_ff,
+              source_scale * goal.hand_angular_ff, goal.hand_orientation * wrist_to_tcp_local_[arm],
+              axis, hand_orientation_gain_ * axis.dot(er), roll_settings_, elbow_ff, elbow_err);
+          for (int joint = 0; joint < 4; ++joint) {
+            const int index = armDecisionIndex(arm, joint);
+            const double projection = axis.dot(jr.col(index));
+            const double cost = std::max(weights.pivot, weights.axial_pivot * projection * projection);
+            (*hessian)(index, index) += 2. * cost;
+          }
+          const int shoulder_roll = armDecisionIndex(arm, 1);
+          (*hessian)(shoulder_roll, shoulder_roll) += 2. * weights.shoulder_catchup;
+        }
+      }
+      command->segment<3>(row + 3) = roll.velocity;
       addLeastSquaresCost(jp, vp, hand_position_weight_, hessian, gradient);
-      addLeastSquaresCost(
-          feasibility_characteristic_length_ * jr,
-          feasibility_characteristic_length_ * vr,
-          hand_orientation_weight_, hessian, gradient);
+      if (roll.saturated) {
+        if (roll_settings_.j5_allocation_weight > 0.) {
+          // Clipping the whole-arm twist alone can starve J5 of acceleration:
+          // its narrow one-step interval then stays near zero on the next tick.
+          // Allocate the feasible part to J5; keep the unmet part out of the shoulder.
+          const int j5 = armDecisionIndex(arm, 4);
+          const double weight = roll_settings_.j5_allocation_weight * roll.activation *
+              hand_orientation_weight_ * feasibility_characteristic_length_ * feasibility_characteristic_length_;
+          (*hessian)(j5, j5) += 2. * weight;
+          (*gradient)(j5) -= 2. * weight * roll.feasible_joint_speed;
+        }
+        addLeastSquaresCost(feasibility_characteristic_length_ * (roll.sqrt_weight * jr),
+            feasibility_characteristic_length_ * (roll.sqrt_weight * roll.velocity),
+            hand_orientation_weight_, hessian, gradient);
+      } else {
+        addLeastSquaresCost(feasibility_characteristic_length_ * jr,
+            feasibility_characteristic_length_ * vr, hand_orientation_weight_, hessian, gradient);
+      }
       if (goal.wrist_rotation_only) {
         for (int joint = 0; joint < 4; ++joint) {
           const int index = armDecisionIndex(arm, joint);
@@ -4425,14 +4590,11 @@ class PinocchioVelocityIk {
           .singularValues().minCoeff();
       translation_sigma->at(arm) = Eigen::JacobiSVD<Matrix3x7d>(
           selectArmColumns(jp, arm)).singularValues().minCoeff();
-      if (goal.elbow_valid && !goal.wrist_rotation_only) {
-        const Eigen::Vector3d ee = goal.elbow_position -
-            plant_->GetFrameByName(elbow_frame_names_.at(arm))
-                .CalcPose(*plant_context_, torso).translation();
-        task_error->at(arm * 3 + 2) = ee.norm();
+      if (elbow_tracking) {
+        task_error->at(arm * 3 + 2) = elbow_err.norm();
         addLeastSquaresCost(
             frameTranslationJacobianRelative(elbow_frame_names_.at(arm), torso_frame_name_),
-            budget_twist(ff_scale * goal.elbow_linear_ff + bounded_correction(elbow_position_gain_ * ee,acquisition_linear_speed_),acquisition_linear_speed_),
+            budget_twist(ff_scale * goal.elbow_linear_ff + bounded_correction(elbow_position_gain_ * elbow_err,acquisition_linear_speed_),acquisition_linear_speed_),
             elbow_position_weight_, hessian, gradient);
       }
       DecisionJacobian3d bend_jacobian;
@@ -5202,49 +5364,8 @@ class PinocchioVelocityIk {
       DecisionMatrix hands_j, body_j;
       DecisionVector hands_v, body_v;
       const double ff_scale = 1.0;
-      // FK, constraints, integration and WBC all use ONE command trajectory.
-      const bool tasks_valid = calculateFullPoseTaskTerms(
-          request.target, request.reference_q, ff_scale,
-          request.acquisition_blend, request.input_budget,
-          request.catchup_correction,
-          &h, &g, &hands_j, &hands_v, &candidate.task_error,
-          &candidate.sigma_min, &candidate.translation_sigma) &&
-          calculateBodyTaskTerms(
-              request, request.reference_q, &body_j, &body_v, &h, &g,
-              &candidate.torso_task_error, &candidate.base_intent_error,
-              &candidate.root_translation_intent_active);
-      for (int i = 0; i < n; ++i) {
-        const int arm = dof_layout_.armForDecisionIndex(i);
-        double weight = 1.0e-6;
-        double preferred_velocity = 0.0;
-        if (arm >= 0) {
-          weight = primaryRegularizationForArm(candidate.sigma_min, arm);
-          candidate.primary_regularization.at(arm) = weight;
-          // Local soft avoidance only; never mute an entire hand task.
-          const double barrier = jointLimitBarrierDirection(request.reference_q, i);
-          g(i) -= 2.0e-4 * barrier;
-        } else if (isDecisionGroup(i, DofGroup::kLowerBody)) {
-          const int joint = lowerBodyJointForDecisionIndex(i);
-          weight = motion_capture_ik::whole_body_ik::driveRegularization(
-              lower_joint_effort_multiplier_.at(joint),
-              lower_joint_cost_velocity_scale_.at(joint));
-          // Minimum-effort redundancy resolution, not a ready-pose spring.
-        }
-        h(i, i) += 2.0 * weight;
-        g(i) -= 2.0 * weight * preferred_velocity;
-      }
-      bool temporal_valid = true;
-      if (temporal_cost_enabled_) {
-        for (int i = 0; i < n; ++i) {
-          if (isDecisionGroup(i, DofGroup::kBase)) continue;
-          temporal_valid &= velocity_ik::addTemporalCost(temporal_cost_[i], request.cycle_dt,
-              request.reference_dq(i), request.reference_ddq(i), &h(i, i), &g(i));
-        }
-      }
-      last_task_us_=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
-      velocity_ik::runtime_probe::point(42);
       const auto bounds_begin=std::chrono::steady_clock::now();
-        velocity_ik::runtime_probe::point(43);
+      velocity_ik::runtime_probe::point(43);
       const HardBounds bounds = calculateHardBounds(request);
       candidate.emergency_acceleration_used = bounds.emergency_acceleration_used;
       DecisionVector effective_lower = bounds.lower, effective_upper = bounds.upper;
@@ -5313,6 +5434,50 @@ class PinocchioVelocityIk {
         // Initial offset correction is bounded in the task; each joint keeps
         // its own feasible velocity/acceleration budget and all hard guards.
       }
+      const auto task_begin = std::chrono::steady_clock::now();
+      // FK, constraints, integration and WBC all use ONE command trajectory.
+      const bool tasks_valid = calculateFullPoseTaskTerms(
+          request.target, request.reference_q, ff_scale,
+          request.acquisition_blend, request.input_budget,
+          request.catchup_correction, request.reference_dq, effective_lower, effective_upper,
+          bounds.valid && operating_valid,
+          &h, &g, &hands_j, &hands_v, &candidate.task_error,
+          &candidate.sigma_min, &candidate.translation_sigma) &&
+          calculateBodyTaskTerms(
+              request, request.reference_q, &body_j, &body_v, &h, &g,
+              &candidate.torso_task_error, &candidate.base_intent_error,
+              &candidate.root_translation_intent_active);
+      for (int i = 0; i < n; ++i) {
+        const int arm = dof_layout_.armForDecisionIndex(i);
+        double weight = 1.0e-6;
+        double preferred_velocity = 0.0;
+        if (arm >= 0) {
+          weight = primaryRegularizationForArm(candidate.sigma_min, arm);
+          candidate.primary_regularization.at(arm) = weight;
+          weight *= arm_joint_regularization_scale_.at(i - armDecisionIndex(arm, 0));
+          // Local soft avoidance only; never mute an entire hand task.
+          const double barrier = jointLimitBarrierDirection(request.reference_q, i);
+          g(i) -= 2.0e-4 * barrier;
+        } else if (isDecisionGroup(i, DofGroup::kLowerBody)) {
+          const int joint = lowerBodyJointForDecisionIndex(i);
+          weight = motion_capture_ik::whole_body_ik::driveRegularization(
+              lower_joint_effort_multiplier_.at(joint),
+              lower_joint_cost_velocity_scale_.at(joint));
+          // Minimum-effort redundancy resolution, not a ready-pose spring.
+        }
+        h(i, i) += 2.0 * weight;
+        g(i) -= 2.0 * weight * preferred_velocity;
+      }
+      bool temporal_valid = true;
+      if (temporal_cost_enabled_) {
+        for (int i = 0; i < n; ++i) {
+          if (isDecisionGroup(i, DofGroup::kBase)) continue;
+          temporal_valid &= velocity_ik::addTemporalCost(temporal_cost_[i], request.cycle_dt,
+              request.reference_dq(i), request.reference_ddq(i), &h(i, i), &g(i));
+        }
+      }
+      last_task_us_=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-task_begin).count();
+      velocity_ik::runtime_probe::point(42);
       if (tasks_valid && bounds.valid && temporal_valid && operating_valid) {
         // Comfort budgets preserve the closest-to-zero point of the hard
         // AND jerk domain. Torso preferences admit that same reachable
@@ -5321,7 +5486,7 @@ class PinocchioVelocityIk {
             calculateTorsoVelocityConstraintsInContext(
                 request, plant_context_.get(), &q_full_),
             effective_lower, effective_upper, &candidate.torso_viability_relaxation);
-        last_bounds_us_=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-bounds_begin).count();
+        last_bounds_us_=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-bounds_begin).count() - last_task_us_;
         velocity_ik::runtime_probe::point(44);
         if (torso.valid) {
           // Eliminate the three fixed base variables: the actual QP is 18-D,
@@ -6011,7 +6176,8 @@ class PinocchioVelocityIk {
                       .CalcPose(*plant_context_, frame).translation());
               elbow_resume_pending_[arm] = false;
             }
-            velocity_ik::stepFixedVector(elbow_reference_[arm],a.elbow_position,cycle_dt,hand_position_cutoff_hz_);
+            velocity_ik::stepFixedVector(elbow_reference_[arm], a.elbow_position, cycle_dt,
+                elbow_reference_frequency_ > 0. ? elbow_reference_frequency_ : hand_position_cutoff_hz_);
             a.elbow_position=elbow_reference_[arm].p;
             a.elbow_linear_ff=elbow_reference_[arm].v;
           } else {
@@ -8299,6 +8465,8 @@ class PinocchioVelocityIk {
     message.task_scaling_qp_valid = task_scaling_qp_valid;
     message.torso_viability_relaxed = torso_viability_relaxation > 1.0e-10;
     message.torso_viability_relaxation = torso_viability_relaxation;
+    message.waist_limit_mode = "default";
+    message.torso_workspace_enabled = true;
     message.task_scaling_residual = task_scaling_residual;
     const DecisionVector achieved_task_velocity =
         primary_task_jacobian.cols() == dq.size()
@@ -8623,6 +8791,7 @@ class PinocchioVelocityIk {
   std::array<int, kBaseDof> base_decision_indices_{};
   std::array<int, kLowerBodyDof> lower_body_decision_indices_{};
   std::array<std::string, kArmCount> hand_frame_names_;
+  std::array<Eigen::Vector3d, kArmCount> wrist_to_tcp_local_{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
   std::array<std::string, kArmCount> elbow_frame_names_;
   std::array<std::string, kArmCount> shoulder_frame_names_;
   std::string base_frame_name_;
@@ -8890,6 +9059,9 @@ class PinocchioVelocityIk {
   double hand_position_weight_{12.0};
   double hand_orientation_weight_{6.0};
   double wrist_rotation_only_proximal_weight_{0.60};
+  velocity_ik::ForearmRollSettings roll_settings_;
+  std::vector<double> arm_joint_regularization_scale_ = std::vector<double>(kJointsPerArm, 1.);
+  double elbow_reference_frequency_{0.};
   double elbow_position_weight_{0.15};
   double posture_weight_{0.010};
   double posture_gain_{0.20};

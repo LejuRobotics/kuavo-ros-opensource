@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory(prefix='filter-regression-') as tmp:
                   ['robot_version:='+model])], None, verbose=False)
             for key, param in config.params.items():
                 rosparam.set_param_raw(key.replace("/absolute_velocity_ik/", "/manual_lower_body_test/"), param.value)
+            rosparam.set_param_raw("/manual_lower_body_test/use_controller_startup_arm_pose", False)
             subprocess.run([binary, model, scenario], check=True, timeout=90)
         finally:
             if master.poll() is None: os.killpg(master.pid, signal.SIGINT)

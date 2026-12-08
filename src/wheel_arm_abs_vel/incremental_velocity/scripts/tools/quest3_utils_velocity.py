@@ -117,13 +117,20 @@ class Quest3ArmInfoTransformer:
         if self.velocity_ik_takeover and _NATIVE is None:
             raise ImportError("Velocity takeover requires the native Mapper; Python is an offline oracle only")
         self.skeleton_filter_enabled = bool(rospy.get_param("~vr_kalman_enabled", True)) and bool(rospy.get_param("~enable_velocity_ik_takeover", False))
+        trunk_sync_enabled = bool(rospy.get_param("~vr_trunk_sync_enabled", True))
+        trunk_sync_window = int(rospy.get_param("~vr_trunk_sync_window", 4)) if trunk_sync_enabled else 1
+        chest_max_rate = float(rospy.get_param("~vr_trunk_chest_max_rate_rad_s", 3.5))
+        chest_sigma_r = rospy.get_param("~vr_kalman_chest_rotation_sigma", 0.012) if trunk_sync_enabled else None
         self.skeleton_filter = SkeletonCV(
             rospy.get_param("~vr_kalman_position_sigma", .001),
             rospy.get_param("~vr_kalman_position_q", .2),
             rospy.get_param("~vr_kalman_rotation_sigma", .003),
             rospy.get_param("~vr_kalman_rotation_q", 1.8),
             hand_q_r=rospy.get_param("~vr_kalman_hand_rotation_q", .45),
-            chest_sample_hold_seconds=rospy.get_param("~vr_kalman_chest_sample_hold_seconds", 0.))
+            chest_sample_hold_seconds=rospy.get_param("~vr_kalman_chest_sample_hold_seconds", 0.),
+            trunk_sync_window=trunk_sync_window,
+            chest_max_rate_rad_s=chest_max_rate,
+            chest_sigma_r=chest_sigma_r)
         self.skeleton_contract = None
         self.estimated_bones = {}
         self.tcp_estimated_rates = {}
@@ -747,12 +754,17 @@ class Quest3ArmInfoTransformer:
                 self.compute_finger_joints_joy("Right")
             self._chest_axis_published = False
             self._chest_marker_published = False
+            chest_frame = None
             for side, indices in (("Left", (0, 1, 4, 23)), ("Right", (2, 3, 5, 23))):
                 if all(index in self.valid_pose_indices for index in indices):
                     if getattr(self, "incremental_direct", False):
                         self.compute_incremental_input(side)
                     else:
-                        self.compute_hand_pose(side)
+                        if chest_frame is None:
+                            chest_T = (self.estimated_bones[23][0] if 23 in self.estimated_bones
+                                       else self.pose_info2_transform(msg.poses[23]))
+                            chest_frame = self._chest_frame_geometry(chest_T)
+                        self.compute_hand_pose(side, chest_frame=chest_frame)
             # gesture counts
             max_counts = 50
             if(self.is_runing_gesture()):
@@ -1529,14 +1541,15 @@ class Quest3ArmInfoTransformer:
             self.right_elbow_pos = self.right_tcp_elbow_hint = elbow
         chest = self.pose_info_list[23]
         if side == "Left":
-            _, axis, rpy, _, pitch = self._chest_frame_geometry(self.pose_info2_transform(chest))
+            chest_T = C if 23 in self.estimated_bones else self.pose_info2_transform(chest)
+            _, axis, rpy, _, pitch = self._chest_frame_geometry(chest_T)
             self.chest_axis_agl = [0, 0, axis[1]]
             self.head_body_pose.body_yaw = axis[1]
             self.head_body_pose.body_pitch = pitch
             self.head_body_pose.body_roll = rpy[2]
-            self.head_body_pose.body_x = chest.position.x
-            self.head_body_pose.body_y = chest.position.y
-            self.head_body_pose.body_height = chest.position.z
+            self.head_body_pose.body_x = float(chest_T[0, 3])
+            self.head_body_pose.body_y = float(chest_T[1, 3])
+            self.head_body_pose.body_height = float(chest_T[2, 3])
         if self.vis_pub:
             self._pending_arm_markers.append((side, target[0], elbow, shoulder, chest))
 

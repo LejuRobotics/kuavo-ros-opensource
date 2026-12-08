@@ -199,6 +199,103 @@ class HandTargetCV:
 
 
 # Skeleton observation and mapping derivative aligned with test 7ea9a70d0.
+
+def _geodesic_mean_so3(rotations):
+    """Single-step tangent-space geodesic mean around the latest rotation."""
+    if len(rotations) == 1:
+        return rotations[0].copy()
+    R_ref = rotations[-1]
+    acc = np.zeros(3)
+    for R_i in rotations:
+        acc += log_so3(R_i @ R_ref.T)
+    return exp_so3(acc / len(rotations)) @ R_ref
+
+
+class TrunkRateSync:
+    """Causal 30 Hz trunk notch + matched 120 Hz limb group-delay alignment.
+
+    Quest3 IOBT updates trunk bones (Chest=23, Shoulders=0,2) at ~30 Hz (every
+    4th frame of the 120 Hz stream) while controllers/elbows (1,3,4,5) update
+    at 120 Hz. Averaging trunk bones over a 4-frame window puts exact zeros at
+    30 Hz and 60 Hz with 1.5-frame (12.5 ms) group delay; delaying limb bones
+    by the identical (N-1)/2 frames cancels steady-state phase offset during
+    fast waist rotations. A causal SO(3) rate clamp on Chest suppresses missed-
+    tick catchup teleports before the boxcar and Kalman observer see them.
+    """
+    trunk_bones = (0, 2, 23)
+    limb_bones = (1, 3, 4, 5)
+
+    def __init__(self, window=4, chest_max_rate_rad_s=3.5):
+        self.window = int(window)
+        if self.window < 1:
+            raise ValueError('trunk sync window must be >= 1')
+        self.chest_max_rate = (None if chest_max_rate_rad_s is None
+                               else positive(chest_max_rate_rad_s, 'chest_max_rate'))
+        self.reset()
+
+    def reset(self):
+        self.pos_hist = {}
+        self.rot_hist = {}
+        self.chest_clamped_R = None
+
+    def drop(self, bone_idx):
+        self.pos_hist.pop(bone_idx, None)
+        self.rot_hist.pop(bone_idx, None)
+
+    def filter_frame(self, transforms, indices, dt):
+        if self.window <= 1:
+            return transforms
+        out = {}
+        win = self.window
+        for i in indices:
+            T = transforms[i]
+            p = T[:3, 3].copy()
+            R_in = T[:3, :3].copy()
+            if i == 23:
+                if self.chest_clamped_R is not None and dt is not None and self.chest_max_rate is not None:
+                    rv = log_so3(R_in @ self.chest_clamped_R.T)
+                    ang = float(np.linalg.norm(rv))
+                    max_ang = self.chest_max_rate * dt
+                    if ang > max_ang and ang > 1e-9:
+                        R_in = exp_so3(rv * (max_ang / ang)) @ self.chest_clamped_R
+                self.chest_clamped_R = R_in.copy()
+            ph = self.pos_hist.setdefault(i, [])
+            ph.append(p)
+            if len(ph) > win:
+                del ph[0]
+            if i in (4, 5, 23):
+                rh = self.rot_hist.setdefault(i, [])
+                rh.append(R_in)
+                if len(rh) > win:
+                    del rh[0]
+            if i in self.trunk_bones:
+                p_out = np.mean(ph, axis=0)
+                R_out = _geodesic_mean_so3(self.rot_hist[i]) if i == 23 else R_in
+            elif i in self.limb_bones:
+                L = len(ph)
+                pos_f = 0.5 * (L - 1)
+                i0 = int(math.floor(pos_f))
+                i1 = min(L - 1, i0 + 1)
+                alpha = pos_f - i0
+                p_out = (1.0 - alpha) * ph[i0] + alpha * ph[i1]
+                if i in (4, 5):
+                    rh = self.rot_hist[i]
+                    if i0 == i1 or alpha <= 1e-12:
+                        R_out = rh[i0].copy()
+                    else:
+                        rv = log_so3(rh[i1] @ rh[i0].T)
+                        R_out = exp_so3(alpha * rv) @ rh[i0]
+                else:
+                    R_out = R_in
+            else:
+                p_out, R_out = p, R_in
+            T_out = np.eye(4)
+            T_out[:3, :3] = R_out
+            T_out[:3, 3] = p_out
+            out[i] = T_out
+        return out
+
+
 class SkeletonCV:
     """One observation epoch for the geometry dependency group.
 
@@ -210,13 +307,17 @@ class SkeletonCV:
     rotating = (4, 5, 23)
 
     def __init__(self, sigma_p=.001, q_p=.2, sigma_r=.003, q_r=1.8, max_gap=.1,
-                 hand_q_r=None, chest_sample_hold_seconds=0.):
+                 hand_q_r=None, chest_sample_hold_seconds=0.,
+                 trunk_sync_window=1, chest_max_rate_rad_s=3.5, chest_sigma_r=None):
         self.parameters = (positive(sigma_p, 'sigma_p'), positive(q_p, 'q_p'),
                            positive(sigma_r, 'sigma_r'), positive(q_r, 'q_r'))
         # None preserves the legacy API; the ROS mapper explicitly selects
         # the palm noise. Chest and both palms share the same timestamp.
         self.hand_q_r = None if hand_q_r is None else positive(hand_q_r, 'hand_q_r')
+        self.chest_sigma_r = None if chest_sigma_r is None else positive(chest_sigma_r, 'chest_sigma_r')
         self.max_gap = positive(max_gap, 'max_gap')
+        self.trunk_sync = (TrunkRateSync(trunk_sync_window, chest_max_rate_rad_s)
+                           if int(trunk_sync_window) > 1 else None)
         self.chest_sample_hold_seconds = float(chest_sample_hold_seconds)
         if not 0. <= self.chest_sample_hold_seconds <= self.max_gap:
             raise ValueError('chest sample hold must be between zero and max_gap')
@@ -227,6 +328,8 @@ class SkeletonCV:
         self.positions = {}; self.rotations = {}; self.updates = 0
         self.chest_rotation_stamp = None
         self.chest_rotation_measurement = None
+        if self.trunk_sync is not None:
+            self.trunk_sync.reset()
 
     def _update_chest_rotation(self, observer, rotation, stamp):
         previous_stamp = self.chest_rotation_stamp
@@ -242,7 +345,7 @@ class SkeletonCV:
         dt = None if previous_stamp is None else stamp - previous_stamp
         return observer.update(rotation, dt)
 
-    def update(self, transforms, stamp, key):
+    def update(self, transforms, stamp, key, optional_missing=()):
         if not math.isfinite(stamp): raise ValueError('invalid source stamp')
         if self.key == key and self.stamp is not None and stamp == self.stamp:
             return self.states
@@ -250,21 +353,39 @@ class SkeletonCV:
         if self.key != key or dt is None or dt <= 0 or dt > self.max_gap:
             self.reset(); dt = None
         sp, qp, sr, qr = self.parameters
+        indices = self.indices
+        if optional_missing:
+            if not set(optional_missing).issubset((0, 1, 2, 3)):
+                raise ValueError('Only elbow hint bones may be optional')
+            indices = tuple(i for i in self.indices if i not in optional_missing)
+            for i in optional_missing:
+                self.positions.pop(i, None)
+                self.states.pop(i, None)
+                if self.trunk_sync is not None:
+                    self.trunk_sync.drop(i)
         # Validate all required geometry before committing any estimator.
-        for i in self.indices:
+        for i in indices:
             if not np.isfinite(transforms[i]).all(): raise ValueError('invalid skeleton')
-        for i in self.indices:
+        synced = (self.trunk_sync.filter_frame(transforms, indices, dt)
+                  if self.trunk_sync is not None else transforms)
+        for i in indices:
             if i not in self.positions: self.positions[i] = PositionCV(sp, qp, velocity_gain=1.0)
-            p, v = self.positions[i].update(transforms[i][:3, 3], dt)
-            R = transforms[i][:3, :3]; w = np.zeros(3)
+            p, v = self.positions[i].update(synced[i][:3, 3], dt)
+            R = synced[i][:3, :3]; w = np.zeros(3)
             if i in self.rotating:
                 rotation_q = self.hand_q_r if i in (4, 5) and self.hand_q_r is not None else qr
-                if i not in self.rotations: self.rotations[i] = RotationCV(sr, rotation_q, velocity_gain=1.0)
+                rotation_s = self.chest_sigma_r if i == 23 and self.chest_sigma_r is not None else sr
+                if i not in self.rotations: self.rotations[i] = RotationCV(rotation_s, rotation_q, velocity_gain=1.0)
                 observer = self.rotations[i]
                 if i == 23 and self.chest_sample_hold_seconds > 0.:
                     R, w = self._update_chest_rotation(observer, R, stamp)
                 else:
                     R, w = observer.update(R, dt)
+            if self.trunk_sync is not None and i in self.trunk_sync.trunk_bones and dt is not None:
+                lead = 0.5 * (self.trunk_sync.window - 1) * dt
+                p = p + lead * v
+                if i == 23:
+                    R = exp_so3(w * lead) @ R
             T = np.eye(4); T[:3, :3] = R; T[:3, 3] = p
             self.states[i] = (T, v, w)
         self.stamp = stamp; self.key = key; self.updates += 1

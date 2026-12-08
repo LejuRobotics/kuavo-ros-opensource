@@ -1,3 +1,4 @@
+from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -7,7 +8,11 @@ from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveC
 from kuavo_msgs.srv import changeArmCtrlMode, switchToNextController, getControllerList, switchController, SetString, SetStringRequest
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
 from utils.h12_log_serial import get_h12_log_channel_error
-from utils.h12_vr_launch_config import build_vr_launch_args_for_command, H12VrLaunchConfigError
+from utils.h12_vr_launch_config import (
+    H12VrLaunchConfigError,
+    apply_ik_backend_controller_launch,
+    resolve_vr_remote_launch_command,
+)
 from utils.vr_connect_gate import (
     DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD,
     QUEST3_CONNECTED_PARAM,
@@ -821,7 +826,17 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
             launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_CMD
     else:
         launch_cmd = LAUNCH_HUMANOID_ROBOT_SIM_CMD
-    
+
+    try:
+        launch_cmd = apply_ik_backend_controller_launch(
+            launch_cmd,
+            real_robot=real_robot,
+            ws_path=kuavo_ros_control_ws_path,
+        )
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] {e}")
+        raise
+
     if calibrate:
         # LUNBI_V62 只执行 cali:=true，不执行 cali_arm
         if robot_module == "LUNBI_V62":
@@ -841,7 +856,10 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
         launch_cmd += " only_half_up_body:=true"
 
     if use_sit_init:
-        launch_cmd += " use_sit_init:=true"
+        if "load_kuavo_real_velocity_ik.launch" in launch_cmd:
+            print("[h12_vr_launch] 全身速度 IK 控制器没有 use_sit_init，已忽略")
+        else:
+            launch_cmd += " use_sit_init:=true"
 
     if rospy.has_param("h12_log_channel"):
         log_channel_status = rospy.get_param("h12_log_channel")
@@ -889,27 +907,39 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
         raise Exception("Failed to start humanoid_robot")
         
 
+_vr_hand_handover = VrHandHandover()
+
+
+def _cleanup_vr_hand_process():
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+                   stderr=subprocess.DEVNULL)
+
+
+@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    # 读取 h12_vr_launch.yaml，按拉起命令把 IP/遥操形式/控腰/急停开关拼成
-    # launch 参数追加到拉起命令（videostream 变体只注入其已声明字段）。
+    # 读取 h12_vr_launch.yaml 的 ik_backend：
+    #   drake    — 环境变量里的 launch_quest3_ik，并附上增量/控腰参数
+    #   velocity — quest_velocity_ik.launch（不传 use_cpp_incremental_ik）
     # 配置非法时输出异常日志并终止启动，不回退默认。
     # #4673：仅当 /quest3/connected 为 True 才提交切到 vr_remote_control（否则会 mute H12）。
-    launch_cmd = LAUNCH_VR_REMOTE_CONTROL_CMD
     used_default_launch = LAUNCH_VR_USED_DEFAULT
-    if used_default_launch:
+    try:
+        launch_cmd = resolve_vr_remote_launch_command(
+            LAUNCH_VR_REMOTE_CONTROL_CMD,
+            kuavo_ros_control_ws_path,
+        )
+    except H12VrLaunchConfigError as e:
+        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
+        raise
+    if used_default_launch and "quest_velocity_ik.launch" not in launch_cmd:
         print(
             f"[vr_connect_gate] LAUNCH_VR_REMOTE_CONTROL_CMD 未设置，"
             f"使用默认: {DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD}"
         )
-    try:
-        vr_launch_args = build_vr_launch_args_for_command(launch_cmd)
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
-        raise
-    if vr_launch_args:
-        launch_cmd = f"{launch_cmd} {vr_launch_args}"
+    launch_cmd = _vr_hand_handover.prepare(launch_cmd)
+    robot_version = os.getenv("ROBOT_VERSION", "")
     print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [
         "tmux", "new-session",
@@ -920,6 +950,7 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
+          export ROBOT_VERSION={robot_version} && \
           {launch_cmd}; exec bash'"
     ]
     subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
@@ -960,6 +991,7 @@ def start_vr_remote_control_callback(event):
         require_false_before_true=False,
     )
     if connected:
+        _vr_hand_handover.activate()
         print(f"[vr_connect_gate] {QUEST3_CONNECTED_PARAM}=True，进入 vr_remote_control")
         print_state_transition(trigger, source, "vr_remote_control")
         return
@@ -993,6 +1025,7 @@ def start_vr_remote_control_callback(event):
     )
     
 
+@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")

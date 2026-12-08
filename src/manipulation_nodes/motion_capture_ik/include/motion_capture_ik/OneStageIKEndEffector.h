@@ -147,6 +147,9 @@ class OneStageIKEndEffector : public BaseIKSolver {
                         ArmIdx controlArmIndex = ArmIdx::LEFT,
                         const Eigen::VectorXd& jointMidValues = Eigen::VectorXd()) override;
 
+  // 丢弃上一轮遥操留下的热启动和历史均值，改从给定关节角重新起步。
+  void reseed(const Eigen::VectorXd& q);
+
   // Forward Kinematics methods - compatible with legacy and current callers.
   std::pair<Eigen::Vector3d, Eigen::Quaterniond> FK(const Eigen::VectorXd& q,
                                                     const std::string& frameName,

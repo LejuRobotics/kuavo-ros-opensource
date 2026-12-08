@@ -627,11 +627,17 @@ class IkRos:
         self._torso_controls = TorsoControls(
             rospy.get_param('/vr_input_source', 'quest'),
             enable_on_first_follow=control_torso)
+        if self.enable_velocity_ik_takeover:
+            self._torso_controls.set_knee_leg_hold(rospy.get_param('~lock_knee_leg', False))
         rospy.loginfo('control_torso (initial follow): %s', self._torso_controls.selected_enabled)
         self._torso_state_pub = rospy.Publisher('/quest3/torso_control_enabled', Bool, queue_size=1, latch=True)
         self._torso_position_state_pub = rospy.Publisher('/quest3/torso_position_hold', Bool, queue_size=1, latch=True)
         self._torso_last_published = None
         self._publish_torso_control_state()
+        if self.enable_velocity_ik_takeover:
+            self._knee_lock_service_lock = threading.Lock()
+            self._knee_lock_service = rospy.Service(
+                '/quest3/set_lock_knee_leg', SetBool, self._set_knee_leg_lock)
         self._pico_thumb_input = None
         if rospy.get_param('/vr_input_source', 'quest') == 'pico':
             from pico_input.thumb_buttons import ThumbButtons
@@ -4389,10 +4395,23 @@ class IkRos:
             return (self._last_valid_tcp_receive, self.absolute_enable_max_vr_age)
         return None
 
+    def _set_knee_leg_lock(self, request):
+        locked = bool(request.data)
+        # Order concurrent service writes without blocking incoming poses on the parameter server.
+        with self._knee_lock_service_lock:
+            with self._absolute_lock:
+                self._torso_controls.set_knee_leg_hold(locked)
+            try:
+                rospy.set_param('~lock_knee_leg', locked)
+            finally:
+                self._publish_torso_control_state()
+        return SetBoolResponse(True, 'Knee/leg follow locked' if locked else 'Knee/leg follow unlocked')
+
     def _fill_subsystem_permissions_locked(self, msg, now):
         msg.torso_control_enabled = self._torso_controls.authorized(
             now, self._torso_session_ready_locked(), self._torso_optical_input_stream_locked())
         msg.torso_position_hold = not self._torso_controls.position_enabled
+        msg.knee_leg_hold = self._torso_controls.knee_leg_hold
         msg.torso_operation_seq = self._torso_controls.operation_seq
         msg.arm_hold = (self._absolute_state == AbsoluteEnableState.ACTIVE
                         and getattr(self, '_fixed_arm_hold', False))
@@ -4404,14 +4423,22 @@ class IkRos:
             enabled = self._torso_controls.authorized(
                 now, self._torso_session_ready_locked(), self._torso_optical_input_stream_locked())
             position_hold = not self._torso_controls.position_enabled
-            state = (enabled, position_hold)
+            knee_leg_hold = self._torso_controls.knee_leg_hold
+            state = (enabled, position_hold, knee_leg_hold)
             if state == self._torso_last_published:
                 return
             self._torso_last_published = state
         self._torso_state_pub.publish(Bool(data=enabled))
         self._torso_position_state_pub.publish(Bool(data=position_hold))
-        rospy.loginfo('[AbsoluteTorso] %s', 'all locked (brake and hold)' if not enabled
-                      else 'height/pitch locked, yaw follows' if position_hold else 'full torso follows')
+        if not enabled:
+            mode = 'all locked (brake and hold)'
+        elif position_hold:
+            mode = 'height/pitch locked, yaw follows'
+        elif knee_leg_hold:
+            mode = 'knee/leg locked, waist pitch and yaw follow'
+        else:
+            mode = 'full torso follows'
+        rospy.loginfo('[AbsoluteTorso] %s', mode)
 
     def _consume_torso_end_effector_edges(self, hand_msg):
         # Pico Y is resolved on release. Consume this event in the input callback
@@ -5402,6 +5429,9 @@ if __name__ == "__main__":
         raise ValueError('Absolute Mapper/model contract robot_version mismatch')
     overlay = {key: value for key, value in contract.items() if key.startswith('velocity_ik_')}
     model_config.update(overlay)
+    for key in ('teleop_tcp_forearm_length', 'teleop_tcp_geometry_id'):
+        if key in contract and key not in model_config:
+            model_config[key] = contract[key]
     model_file = str(require_full_model(robot_version, kuavo_assests_path, overlay))
     if int(rospy.get_param("/robot_version", int(robot_version))) != int(robot_version):
         raise ValueError("Absolute Mapper/controller robot_version mismatch")
@@ -5464,13 +5494,13 @@ if __name__ == "__main__":
         # created an unnecessary second kinematic owner.
         from tools.velocity_tcp_geometry import resolve_velocity_tcp_geometry
         from tools.target_geometry_contract import model_geometry, LEGACY, WRIST, MODEL_FOREARM
-        geometry_mode = rospy.get_param("~velocity_target_geometry_mode", MODEL_FOREARM)
+        geometry_mode = rospy.get_param("~velocity_target_geometry_mode", LEGACY)
         if geometry_mode not in (LEGACY, WRIST, MODEL_FOREARM):
             raise ValueError("Unknown velocity target geometry mode")
         velocity_geometry = {"robot_version": str(robot_version), "operation_mode": geometry_mode}
-        # Every full wheel model uses its own URDF forearm/tool geometry by
-        # default. Resolve the old scalar only for an explicitly selected mode
-        # that uses it; missing legacy calibration must not block URDF mapping.
+        # Default all wheel models to LEGACY_PALM_6D (0.45 m along elbow->palm)
+        # for consistent bimanual hand closing; MODEL_FOREARM_DIRECTION_6D
+        # remains available via explicit ~velocity_target_geometry_mode override.
         if geometry_mode != MODEL_FOREARM:
             velocity_geometry.update(resolve_velocity_tcp_geometry(
                 model_config, robot_version,

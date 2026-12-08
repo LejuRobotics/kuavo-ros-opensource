@@ -2,6 +2,8 @@
 #define VELOCITY_IK_OFFLINE_TEST
 #include "../src/pinocchio_velocity_ik_node.cpp"
 #include <iostream>
+#include <type_traits>
+#include <ros/callback_queue.h>
 #include <ros/serialization.h>
 struct VelocityIkOfflineTest {
  using Node=PinocchioVelocityIk;
@@ -14,8 +16,13 @@ struct VelocityIkOfflineTest {
   require(input && size>0 && size<1000000,"bad offline bag message length");
   std::vector<uint8_t> bytes(size);input.read(reinterpret_cast<char*>(bytes.data()),size);
   require(bool(input),"truncated offline bag message");
-  ros::serialization::IStream stream(bytes.data(),size);
-  auto message=boost::make_shared<M>();ros::serialization::deserialize(stream,*message);return message;
+  // Old raw target fixtures ended just before the trailing knee_leg_hold flag.
+  const bool is_target = std::is_same<M, Msg>::value;
+  if (is_target) bytes.push_back(0);
+  ros::serialization::IStream stream(bytes.data(),bytes.size());
+  auto message=boost::make_shared<M>();ros::serialization::deserialize(stream,*message);
+  require(stream.getLength() <= (is_target ? 1u : 0u), "unexpected offline message length");
+  return message;
  }
  static void replayBag(Node& n,const std::string& path,double lag) {
   std::ifstream input(path,std::ios::binary);
@@ -105,11 +112,50 @@ struct VelocityIkOfflineTest {
   }
   std::cout<<"PASS arm/lower boundary numerical seams and material overrun rejection\n";
  }
+ // Exercise the QP with nonzero error and feedforward even on the held axes.
+ // An integration test on a correctly clamped target alone cannot detect a nonzero held row.
+ static void checkTorsoTaskRows(Node& n) {
+   const int dof = n.decisionDofCount();
+   Node::SolverRequest request;
+   auto& intent = request.target.body_intent;
+   intent.torso_valid = true;
+   const Eigen::Vector3d mismatch(.15, .20, .09);
+   intent.desired_torso_feature = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_);
+   intent.desired_torso_feature.tail<3>() += mismatch;
+   intent.desired_torso_velocity.tail<3>().setConstant(.1);
+   request.input_budget = request.acquisition_blend = 1.;
+   for (bool position_hold : {false, true}) {
+     for (bool knee_hold : {false, true}) {
+       request.target.torso_position_hold = position_hold;
+       request.target.knee_leg_hold = knee_hold;
+       DecisionMatrix jacobian, hessian = DecisionMatrix::Zero(dof, dof);
+       DecisionVector velocity, gradient = DecisionVector::Zero(dof);
+       bool root_active;
+       double error, base_error;
+       require(n.calculateBodyTaskTerms(request, n.reference_q_, &jacobian, &velocity, &hessian,
+                                        &gradient, &error, &base_error, &root_active), "invalid torso task");
+       Eigen::Vector3d expected = mismatch;
+       if (position_hold || knee_hold) expected(0) = 0.;
+       if (position_hold) expected(1) = 0.;
+       for (int axis = 0; axis < 3; ++axis) {
+         const bool active = expected(axis) != 0.;
+         require((jacobian.row(axis).norm() > 1.e-12) == active &&
+                 (std::abs(velocity(axis)) > 1.e-12) == active, "incorrect Jacobian or velocity clutch");
+       }
+       require(std::abs(error - expected.norm()) < 1.e-12, "torso error included a held task axis");
+     }
+   }
+ }
  static void run(Node& n,const std::string& scenario){
   n.reference_q_=n.preparation_position_;n.reference_dq_.setZero();n.reference_ddq_.setZero();
   // Locked means current pose, not the configured ready pose.
   const int knee=n.lowerBodyDecisionIndex(1);
   n.reference_q_(knee)=std::clamp(n.reference_q_(knee)+.03,n.joint_safe_lower_(knee),n.joint_safe_upper_(knee));
+  if (scenario == "knee_leg_lock") {
+    n.reference_q_(n.lowerBodyDecisionIndex(0)) = .18;
+    n.reference_q_(n.lowerBodyDecisionIndex(1)) = -.38;
+    n.reference_q_(n.lowerBodyDecisionIndex(2)) = .20;
+  }
   const bool full_reset=scenario.rfind("reset_",0)==0;
   if(full_reset) {
    for(int i:n.dof_layout_.decisionIndices(DofGroup::kLowerBody)) {
@@ -297,6 +343,641 @@ struct VelocityIkOfflineTest {
    require(!n.dynamic_fault_latched_,"dynamic fault");require(!n.reference_tracking_fault_latched_,"tracking fault");
    require(maxAbs(n.reference_q_-q-.001*(v+n.reference_dq_))<1e-8,"integration mismatch");
   };
+  if (scenario == "waist_limit_default" || scenario == "waist_limit_extended" ||
+      scenario == "waist_limit_mechanical") {
+    const std::string expected_mode =
+        scenario == "waist_limit_default" ? "default"
+        : (scenario == "waist_limit_extended" ? "extended" : "mechanical");
+    const bool expect_workspace = (expected_mode != "mechanical");
+    // Numerical / nonlinear-FK discretization tolerance only (no braking overshoot slack).
+    constexpr double kLinearNumTol = 5.0e-4;   // 0.5 mm
+    constexpr double kAngularNumTol = 5.0e-4;  // ~0.029 deg
+
+    std::string resolved_mode;
+    bool resolved_enabled = !expect_workspace;
+    require(n.pnh_.getParam("resolved_waist_limit_mode", resolved_mode) &&
+                resolved_mode == expected_mode,
+            "resolved_waist_limit_mode mismatch");
+    require(n.pnh_.getParam("resolved_torso_workspace_enabled", resolved_enabled) &&
+                resolved_enabled == expect_workspace,
+            "resolved_torso_workspace_enabled mismatch");
+    std::vector<double> resolved_lower, resolved_upper;
+    require(n.pnh_.getParam("resolved_torso_workspace_lower", resolved_lower) &&
+                n.pnh_.getParam("resolved_torso_workspace_upper", resolved_upper),
+            "resolved_torso_workspace params missing");
+    if (expect_workspace) {
+      require(resolved_lower.size() == kTorsoConstraintCount &&
+                  resolved_upper.size() == kTorsoConstraintCount,
+              "resolved_torso_workspace bounds size mismatch");
+      if (expected_mode == "default") {
+        require(std::abs((resolved_lower[1] - n.torso_z_center_) - (-0.22)) < 1.e-6 &&
+                    std::abs(resolved_upper[2] - 5.0 * M_PI / 18.0) < 1.e-6 &&
+                    std::abs(resolved_upper[3] - M_PI / 2.0) < 1.e-6,
+                "default resolved torso workspace offsets mismatch");
+      } else {
+        require(std::abs((resolved_lower[1] - n.torso_z_center_) - (-0.45)) < 1.e-6 &&
+                    std::abs(resolved_upper[2] - M_PI / 2.0) < 1.e-6 &&
+                    std::abs(resolved_upper[3] - M_PI / 2.0) < 1.e-6,
+                "extended resolved torso workspace offsets mismatch");
+      }
+    } else {
+      require(resolved_lower.empty() && resolved_upper.empty(),
+              "mechanical mode must not publish synthetic placeholder workspace bounds");
+    }
+
+    using Shadow = wheel_arm_abs_vel::VelocityIkShadow;
+    Shadow::ConstPtr latest_shadow;
+    ros::CallbackQueue shadow_queue;
+    ros::NodeHandle observer;
+    observer.setCallbackQueue(&shadow_queue);
+    const auto shadow_sub = observer.subscribe<Shadow>(
+        n.reference_pub_.getTopic(), 1,
+        [&](const Shadow::ConstPtr& msg) { latest_shadow = msg; });
+
+    Node::SolverRequest probe;
+    probe.reference_q = n.reference_q_;
+    probe.reference_dq = n.reference_dq_;
+    probe.cycle_dt = n.dt_;
+    const auto torso_probe = n.calculateTorsoVelocityConstraintsInContext(
+        probe, n.supervisor_context_.get(), &n.supervisor_q_full_);
+    require(torso_probe.valid, "initial torso constraint invalid");
+    require(torso_probe.matrix.rows() == (expect_workspace ? kTorsoConstraintCount : 0),
+            "unexpected torso constraint row count for waist_limit_mode");
+    for (int k = 0; k < kTorsoConstraintCount; ++k) {
+      require(std::isfinite(torso_probe.value.at(k)),
+              "non-finite initial torso constraint value");
+      if (expect_workspace) {
+        require(std::isfinite(torso_probe.position_lower.at(k)) &&
+                    std::isfinite(torso_probe.position_upper.at(k)),
+                "non-finite initial torso workspace bounds");
+      } else {
+        require(std::isnan(torso_probe.position_lower.at(k)) &&
+                    std::isnan(torso_probe.position_upper.at(k)),
+                "mechanical torso constraint bounds must be NaN (not applicable)");
+      }
+    }
+
+    auto check_diagnostics = [&]() {
+      shadow_queue.callAvailable();
+      require(bool(latest_shadow), "missing VelocityIkShadow diagnostic message");
+      require(latest_shadow->waist_limit_mode == expected_mode &&
+                  latest_shadow->torso_workspace_enabled == expect_workspace,
+              "VelocityIkShadow waist_limit_mode/torso_workspace_enabled mismatch");
+
+      Node::FeasibilityRequest feas_req;
+      feas_req.target = n.target_;
+      feas_req.reference_q = n.reference_q_;
+      feas_req.reference_seq = static_cast<uint64_t>(tick);
+      feas_req.enqueue_time = ros::WallTime::now();
+      feas_req.tracking_active = true;
+      const auto feas = n.calculateFeasibilityDebug(feas_req);
+      require(feas.valid && feas.torso_constraints_valid, "feasibility debug invalid");
+      require(feas.waist_limit_mode == expected_mode &&
+                  feas.torso_workspace_enabled == expect_workspace,
+              "VelocityIkFeasibilityDebug waist_limit_mode/torso_workspace_enabled mismatch");
+      for (int k = 0; k < kTorsoConstraintCount; ++k) {
+        require(std::isfinite(feas.torso_constraint_value.at(k)),
+                "non-finite torso feasibility value");
+        if (expect_workspace) {
+          require(std::isfinite(feas.torso_constraint_lower.at(k)) &&
+                      std::isfinite(feas.torso_constraint_upper.at(k)) &&
+                      std::isfinite(feas.torso_lower_margin.at(k)) &&
+                      std::isfinite(feas.torso_upper_margin.at(k)),
+                  "non-finite torso feasibility bounds/margins in active workspace mode");
+          require(std::abs(feas.torso_constraint_lower.at(k) - resolved_lower.at(k)) < 1.e-9 &&
+                      std::abs(feas.torso_constraint_upper.at(k) - resolved_upper.at(k)) < 1.e-9,
+                  "feasibility debug bounds disagree with resolved workspace params");
+        } else {
+          require(std::isnan(feas.torso_constraint_lower.at(k)) &&
+                      std::isnan(feas.torso_constraint_upper.at(k)) &&
+                      std::isnan(feas.torso_lower_margin.at(k)) &&
+                      std::isnan(feas.torso_upper_margin.at(k)),
+                  "mechanical feasibility bounds/margins must be NaN (not applicable)");
+        }
+      }
+    };
+
+    auto set_orientation = [&](double chest_pitch, double chest_yaw) {
+      const Eigen::Quaterniond q = Eigen::AngleAxisd(chest_yaw, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(chest_pitch, Eigen::Vector3d::UnitY()) * rot;
+      m->chest_pose.orientation = n.toPose(Eigen::Vector3d::Zero(), q).orientation;
+    };
+    auto check_joint_limits = [&]() {
+      for (int j = 0; j < kLowerBodyDof; ++j) {
+        const int idx = n.lowerBodyDecisionIndex(j);
+        require(n.reference_q_(idx) >= n.position_lower_(idx) - 1.e-6 &&
+                    n.reference_q_(idx) <= n.position_upper_(idx) + 1.e-6,
+                "lower-body reference violated URDF mechanical joint limits");
+      }
+    };
+    std::array<double, 4> worst_lower_excess{0., 0., 0., 0.};
+    std::array<double, 4> worst_upper_excess{0., 0., 0., 0.};
+    auto check_workspace_frame = [&](const Eigen::Vector4d& feat) {
+      if (!expect_workspace) return;
+      for (int k = 0; k < kTorsoConstraintCount; ++k) {
+        const double tol = k < 2 ? kLinearNumTol : kAngularNumTol;
+        const double lo_excess = resolved_lower[k] - feat(k);
+        const double hi_excess = feat(k) - resolved_upper[k];
+        worst_lower_excess[k] = std::max(worst_lower_excess[k], lo_excess);
+        worst_upper_excess[k] = std::max(worst_upper_excess[k], hi_excess);
+        if (lo_excess > tol || hi_excess > tol) {
+          std::cerr << "[waist_limit:" << expected_mode << "] frame bound violation axis=" << k
+                    << " val=" << feat(k) << " bounds=[" << resolved_lower[k]
+                    << "," << resolved_upper[k] << "] excess=(" << lo_excess << ","
+                    << hi_excess << ") tol=" << tol << std::endl;
+          require(false, "IK reference exceeded configured torso workspace bound");
+        }
+      }
+    };
+    auto read_feat = [&]() {
+      return n.torsoFeatureInContext(
+          n.reference_q_, n.capture_context_.get(), &n.capture_q_full_);
+    };
+
+    m->torso_control_enabled = true;
+    m->torso_position_hold = false;
+    m->knee_leg_hold = false;
+    ++m->torso_operation_seq;
+    for (int i = 0; i < 1500 && (n.unlock_phase_ != Node::UnlockPhase::Done || !n.torso_control_requested_); ++i) {
+      step();
+      check_joint_limits();
+      check_workspace_frame(read_feat());
+    }
+    require(n.unlock_phase_ == Node::UnlockPhase::Done && n.torso_control_requested_,
+            "torso follow did not become active");
+    check_diagnostics();
+
+    const double base_chest_z = m->chest_pose.position.z;
+    const double ready_z = n.torso_z_center_;
+
+    // 1) Fast unlocked deep forward bend + squat (high speed into boundary).
+    const double target_pitch = 120.0 * M_PI / 180.0;
+    const double target_squat = -0.96;  // * 0.50 height gain -> -0.48 m desired drop
+    const int fast_ramp = 600;          // 1.2 s fast ramp saturates lower-body speeds
+    double min_x = 1e9, max_x = -1e9, min_pitch = 1e9, max_pitch = -1e9, min_z = 1e9;
+    double max_abs_yaw_during_pitch = 0.0;
+    for (int i = 1; i <= fast_ramp + 1400; ++i) {
+      const double u = std::min(1.0, static_cast<double>(i) / fast_ramp);
+      m->chest_pose.position.z = base_chest_z + u * target_squat;
+      set_orientation(u * target_pitch, 0.0);
+      step();
+      check_joint_limits();
+      const Eigen::Vector4d feat = read_feat();
+      check_workspace_frame(feat);
+      min_x = std::min(min_x, feat(0));
+      max_x = std::max(max_x, feat(0));
+      min_pitch = std::min(min_pitch, feat(2));
+      max_pitch = std::max(max_pitch, feat(2));
+      min_z = std::min(min_z, feat(1));
+      max_abs_yaw_during_pitch = std::max(max_abs_yaw_during_pitch, std::abs(feat(3)));
+    }
+    check_diagnostics();
+    if (expected_mode == "default") {
+      require(max_pitch > 49.0 * M_PI / 180.0 && max_pitch <= resolved_upper[2] + kAngularNumTol,
+              "default mode did not reach and hold +50 deg pitch cap");
+      require(max_x >= resolved_upper[0] - 0.01 && max_x <= resolved_upper[0] + kLinearNumTol,
+              "default mode did not reach and hold +0.18 m forward x cap");
+    } else if (expected_mode == "extended") {
+      require(max_pitch > 88.0 * M_PI / 180.0 && max_pitch <= resolved_upper[2] + kAngularNumTol,
+              "extended mode did not reach and hold +90 deg pitch cap");
+      require(min_z < ready_z - 0.35 && min_z >= resolved_lower[1] - kLinearNumTol,
+              "extended mode did not lower torso deeply inside -0.45 m cap");
+    } else {
+      require(max_pitch > 106.0 * M_PI / 180.0, "mechanical mode did not exceed +106 deg pitch");
+      require(min_z < ready_z - 0.36, "mechanical mode did not lower torso past default cap");
+      require(max_abs_yaw_during_pitch < 0.05,
+              "mechanical deep bend past 90 deg induced yaw flip");
+    }
+
+    // 2) Return upright, then test backward pitch limit (-30 deg) & recovery.
+    for (int i = 1; i <= 700; ++i) {
+      const double u = 1.0 - static_cast<double>(i) / 700.0;
+      m->chest_pose.position.z = base_chest_z + u * target_squat;
+      set_orientation(u * target_pitch, 0.0);
+      step();
+      check_joint_limits();
+      check_workspace_frame(read_feat());
+    }
+    for (int i = 0; i < 400; ++i) {
+      step();
+      check_joint_limits();
+      check_workspace_frame(read_feat());
+    }
+    double max_z = ready_z;
+    if (expect_workspace) {
+      // 1b) Fast vertical stand-up from low-ready (q=[0,0,0] is folded knee/leg)
+      //     to directly exercise nonlinear FK z_upper = ready_z + 0.34 m braking.
+      const double target_rise = 0.96;  // * 0.50 height gain -> +0.48 m desired rise
+      for (int i = 1; i <= fast_ramp + 1400; ++i) {
+        const double u = std::min(1.0, static_cast<double>(i) / fast_ramp);
+        m->chest_pose.position.z = base_chest_z + u * target_rise;
+        set_orientation(0.0, 0.0);
+        step();
+        check_joint_limits();
+        const Eigen::Vector4d feat = read_feat();
+        check_workspace_frame(feat);
+        max_z = std::max(max_z, feat(1));
+      }
+      require(max_z >= resolved_upper[1] - 0.01 &&
+                  max_z <= resolved_upper[1] + kLinearNumTol,
+              "fast stand-up did not reach and hold +0.34 m height upper cap");
+      for (int i = 1; i <= 700; ++i) {
+        const double u = 1.0 - static_cast<double>(i) / 700.0;
+        m->chest_pose.position.z = base_chest_z + u * target_rise;
+        set_orientation(0.0, 0.0);
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+      for (int i = 0; i < 400; ++i) {
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+    }
+    if (expect_workspace) {
+      const double back_pitch = -50.0 * M_PI / 180.0;
+      for (int i = 1; i <= 1100; ++i) {
+        const double u = std::min(1.0, static_cast<double>(i) / 400.0);
+        set_orientation(u * back_pitch, 0.0);
+        step();
+        check_joint_limits();
+        const Eigen::Vector4d feat = read_feat();
+        check_workspace_frame(feat);
+        min_x = std::min(min_x, feat(0));
+        min_pitch = std::min(min_pitch, feat(2));
+      }
+      if (expected_mode == "default") {
+        // Default x_lower = ready_x - 0.18 m can engage before -30 deg backward pitch;
+        // verify the robot reaches either the -0.18 m rear x cap or -30 deg pitch cap
+        // without violating any bound.
+        require(min_pitch >= resolved_lower[2] - kAngularNumTol &&
+                    min_x >= resolved_lower[0] - kLinearNumTol &&
+                    (min_pitch < -28.0 * M_PI / 180.0 || min_x <= resolved_lower[0] + 0.01),
+                "default backward pitch did not reach rear x_lower or -30 deg pitch cap");
+      } else {
+        require(min_pitch < -28.0 * M_PI / 180.0 && min_pitch >= resolved_lower[2] - kAngularNumTol,
+                "extended backward pitch did not reach and hold -30 deg lower bound");
+      }
+      for (int i = 1; i <= 600; ++i) {
+        const double u = 1.0 - static_cast<double>(i) / 600.0;
+        set_orientation(u * back_pitch, 0.0);
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+      for (int i = 0; i < 400; ++i) {
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+    }
+
+    // 3) Fast large yaw (+200 deg human -> +140 deg robot in 1.0 s, saturating 2 rad/s cap)
+    //    and negative yaw (-200 deg) for active workspace modes.
+    const double human_yaw = 200.0 * M_PI / 180.0;
+    double max_yaw = -1e9, min_yaw = 1e9;
+    for (int i = 1; i <= 1400; ++i) {
+      const double u = std::min(1.0, static_cast<double>(i) / 500.0);
+      set_orientation(0.0, u * human_yaw);
+      step();
+      check_joint_limits();
+      const Eigen::Vector4d feat = read_feat();
+      check_workspace_frame(feat);
+      max_yaw = std::max(max_yaw, feat(3));
+    }
+    if (expect_workspace) {
+      require(max_yaw > 89.0 * M_PI / 180.0 && max_yaw <= resolved_upper[3] + kAngularNumTol,
+              "fast +yaw did not brake cleanly inside +90 deg workspace cap");
+      for (int i = 1; i <= 1600; ++i) {
+        const double u = std::min(1.0, static_cast<double>(i) / 700.0);
+        set_orientation(0.0, (1.0 - 2.0 * u) * human_yaw);
+        step();
+        check_joint_limits();
+        const Eigen::Vector4d feat = read_feat();
+        check_workspace_frame(feat);
+        min_yaw = std::min(min_yaw, feat(3));
+      }
+      require(min_yaw < -89.0 * M_PI / 180.0 && min_yaw >= resolved_lower[3] - kAngularNumTol,
+              "fast -yaw did not brake cleanly inside -90 deg workspace cap");
+      for (int i = 1; i <= 700; ++i) {
+        const double u = 1.0 - static_cast<double>(i) / 700.0;
+        set_orientation(0.0, -u * human_yaw);
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+      for (int i = 0; i < 400; ++i) {
+        step();
+        check_joint_limits();
+        check_workspace_frame(read_feat());
+      }
+    } else {
+      require(max_yaw > 126.0 * M_PI / 180.0, "mechanical mode failed to exceed +126 deg yaw");
+      for (int i = 1; i <= 700; ++i) {
+        const double u = 1.0 - static_cast<double>(i) / 700.0;
+        set_orientation(0.0, u * human_yaw);
+        step();
+        check_joint_limits();
+      }
+      for (int i = 0; i < 400; ++i) {
+        step();
+        check_joint_limits();
+      }
+    }
+
+    // 4) lock_knee_leg (knee_leg_hold=true): only waist_pitch drives pitch;
+    //    braking uses waist_pitch acceleration only and must still hold exact cap.
+    const int knee_idx = n.lowerBodyDecisionIndex(0);
+    const int leg_idx = n.lowerBodyDecisionIndex(1);
+    const int pitch_idx = n.lowerBodyDecisionIndex(2);
+    const double locked_knee_q = n.reference_q_(knee_idx);
+    const double locked_leg_q = n.reference_q_(leg_idx);
+    m->knee_leg_hold = true;
+    ++m->torso_operation_seq;
+    double locked_max_pitch = -1e9;
+    for (int i = 1; i <= 1500; ++i) {
+      const double u = std::min(1.0, static_cast<double>(i) / 500.0);
+      set_orientation(u * target_pitch, 0.0);
+      step();
+      check_joint_limits();
+      require(std::abs(n.reference_q_(knee_idx) - locked_knee_q) < 1.e-5 &&
+                  std::abs(n.reference_q_(leg_idx) - locked_leg_q) < 1.e-5,
+              "knee_leg_hold allowed knee/leg drift during waist_limit deep bend");
+      const Eigen::Vector4d feat = read_feat();
+      check_workspace_frame(feat);
+      locked_max_pitch = std::max(locked_max_pitch, feat(2));
+    }
+    if (expected_mode == "default") {
+      require(locked_max_pitch > 49.0 * M_PI / 180.0 &&
+                  locked_max_pitch <= resolved_upper[2] + kAngularNumTol,
+              "lock_knee_leg default mode did not hold +50 deg pitch cap");
+    } else if (expected_mode == "extended") {
+      require(locked_max_pitch > 89.0 * M_PI / 180.0 &&
+                  locked_max_pitch <= resolved_upper[2] + kAngularNumTol,
+              "lock_knee_leg extended mode did not hold +90 deg pitch cap");
+    } else {
+      require(locked_max_pitch > 100.0 * M_PI / 180.0,
+              "lock_knee_leg mechanical mode did not exceed +100 deg pitch");
+    }
+    // Return upright and release knee_leg_hold.
+    for (int i = 1; i <= 600; ++i) {
+      const double u = 1.0 - static_cast<double>(i) / 600.0;
+      set_orientation(u * target_pitch, 0.0);
+      step();
+      check_joint_limits();
+      check_workspace_frame(read_feat());
+    }
+    for (int i = 0; i < 400; ++i) {
+      step();
+      check_joint_limits();
+      check_workspace_frame(read_feat());
+    }
+    m->knee_leg_hold = false;
+    ++m->torso_operation_seq;
+    for (int i = 0; i < 50; ++i) {
+      step();
+      check_joint_limits();
+    }
+
+    // 5) Out-of-bounds / over-speed braking + inward recovery (反向回收) for active modes.
+    if (expect_workspace) {
+      const double overspeed_q =
+          resolved_upper[2] - n.reference_q_(knee_idx) - n.reference_q_(leg_idx) + 0.12;
+      n.reference_q_(pitch_idx) = overspeed_q;
+      n.reference_dq_.setZero();
+      n.reference_dq_(pitch_idx) = 0.60;  // outward speed already outside nominal upper bound
+      n.measured_q_ = n.reference_q_;
+      n.measured_dq_ = n.reference_dq_;
+      // Keep commanding further outward: must brake to rest without fault and never accelerate outward.
+      set_orientation(target_pitch, 0.0);
+      double prev_pitch_dq =
+          n.reference_dq_(knee_idx) + n.reference_dq_(leg_idx) + n.reference_dq_(pitch_idx);
+      double stopped_pitch = -1e9;
+      bool stopped = false;
+      for (int i = 0; i < 400; ++i) {
+        step();
+        check_joint_limits();
+        const double dq_p =
+            n.reference_dq_(knee_idx) + n.reference_dq_(leg_idx) + n.reference_dq_(pitch_idx);
+        const Eigen::Vector4d feat = read_feat();
+        if (!stopped) {
+          require(dq_p <= prev_pitch_dq + 1.e-6,
+                  "out-of-bounds over-speed state accelerated further outward");
+          prev_pitch_dq = dq_p;
+          if (dq_p <= 1.e-4) {
+            stopped = true;
+            stopped_pitch = feat(2);
+          }
+        } else {
+          require(feat(2) <= stopped_pitch + kAngularNumTol,
+                  "out-of-bounds torso crept further outward after stopping");
+        }
+      }
+      require(stopped, "out-of-bounds over-speed torso did not brake to rest");
+      // Now command inward recovery back to upright: must smoothly re-enter workspace.
+      for (int i = 1; i <= 1400; ++i) {
+        const double u = 1.0 - std::min(1.0, static_cast<double>(i) / 500.0);
+        set_orientation(u * target_pitch, 0.0);
+        step();
+        check_joint_limits();
+      }
+      const Eigen::Vector4d recovered = read_feat();
+      require(recovered(2) <= resolved_upper[2] - 0.10,
+              "inward recovery from out-of-bounds failed to re-enter workspace");
+      check_workspace_frame(recovered);
+    } else {
+      // Verify supervisor projection (X+A PREPARE) with 0 torso rows returns cleanly.
+      m->control_state = Msg::CONTROL_PREPARE;
+      ++m->generation;
+      for (int i = 0; i < 6000 && !n.preparation_complete_; ++i) {
+        step();
+        check_joint_limits();
+      }
+      require(n.preparation_complete_, "PREPARE failed to complete in mechanical mode");
+      require(lowerMax(n, n.reference_q_ - n.preparation_position_) <=
+                  n.preparation_lower_position_tolerance_,
+              "mechanical PREPARE did not converge lower body to ready pose");
+    }
+    std::cout << "PASS " << scenario << ": x_range=[" << min_x << "," << max_x << "] min_pitch_deg=" << (min_pitch * 180.0 / M_PI)
+              << " max_pitch_deg=" << (max_pitch * 180.0 / M_PI)
+              << " locked_max_pitch_deg=" << (locked_max_pitch * 180.0 / M_PI)
+              << " min_z_m=" << min_z << " max_z_m=" << max_z << " ready_z_m=" << ready_z
+              << " max_yaw_deg=" << (max_yaw * 180.0 / M_PI)
+              << " max_excess=[" << std::max(worst_lower_excess[0], worst_upper_excess[0]) << ","
+              << std::max(worst_lower_excess[1], worst_upper_excess[1]) << ","
+              << std::max(worst_lower_excess[2], worst_upper_excess[2]) << ","
+              << std::max(worst_lower_excess[3], worst_upper_excess[3]) << "]"
+              << std::endl;
+    return;
+  }
+  if (scenario == "knee_leg_lock") {
+    const int knee = n.lowerBodyDecisionIndex(0), leg = n.lowerBodyDecisionIndex(1);
+    const int pitch = n.lowerBodyDecisionIndex(2), yaw = n.lowerBodyDecisionIndex(3);
+    checkTorsoTaskRows(n);
+    using Shadow = wheel_arm_abs_vel::VelocityIkShadow;
+    Shadow::ConstPtr diagnostic;
+    ros::CallbackQueue queue;
+    ros::NodeHandle observer;
+    observer.setCallbackQueue(&queue);
+    const auto sub = observer.subscribe<Shadow>(n.reference_pub_.getTopic(), 1,
+        [&](const Shadow::ConstPtr& msg) { diagnostic = msg; });
+    n.diagnostics_async_ = false;
+    auto run_ticks = [&](int count) { for (int i = 0; i < count; ++i) step(); };
+    auto permission = [&](bool enabled, bool position_hold, bool knee_leg_hold) {
+      m->torso_control_enabled = enabled;
+      m->torso_position_hold = position_hold;
+      m->knee_leg_hold = knee_leg_hold;
+      ++m->torso_operation_seq;
+    };
+    auto lower_pair = [&](const DecisionVector& q) { return Eigen::Vector2d(q[knee], q[leg]); };
+    permission(true, false, false);
+    for (int i = 0; i < 1500 && (n.unlock_phase_ != Node::UnlockPhase::Done || !n.torso_control_requested_); ++i)
+      step();
+    require(n.unlock_phase_ == Node::UnlockPhase::Done && n.torso_control_requested_, "torso follow was not ready");
+    m->chest_pose.position.z += .08;
+    run_ticks(75);
+    const auto moving = lower_pair(n.reference_dq_);
+    require(moving.cwiseAbs().minCoeff() > 1.e-4, "both folding joints must be moving before locking");
+
+    const auto old = boost::make_shared<Msg>(*m);
+    permission(true, false, true);
+    n.targetCallback(m);  // An operator can change permissions between two skeleton frames.
+    require(n.target_.knee_leg_hold, "same-stamp knee lock was discarded");
+    n.targetCallback(old);
+    old->torso_operation_seq = m->torso_operation_seq;
+    n.targetCallback(old);
+    require(n.target_.knee_leg_hold, "late or contradictory packet undid the knee lock");
+    auto speed = moving.cwiseAbs().eval();
+    for (int i = 0; i < 200; ++i) {
+      step();
+      const auto next = lower_pair(n.reference_dq_).cwiseAbs().eval();
+      require((next - speed).maxCoeff() < 1.e-7, "locked folding joints accelerated");
+      speed = next;
+    }
+    require(speed.maxCoeff() < 1.e-7, "folding joints failed to stop");
+    const auto stopped = n.reference_q_.eval();
+    double drift = 0.;
+    auto track_locked = [&](int count) {
+      for (int i = 0; i < count; ++i) {
+        step();
+        drift = std::max(drift, (lower_pair(n.reference_q_) - lower_pair(stopped)).cwiseAbs().maxCoeff());
+      }
+    };
+    track_locked(500);  // Settle the earlier height command with both joints locked.
+    const double level_pitch = n.reference_q_[pitch];
+    m->chest_pose.position.z -= .15;
+    track_locked(500);
+    queue.callAvailable();
+    require(diagnostic && diagnostic->valid && diagnostic->target_seq + 40 >= m->header.seq,
+            "missing live torso-error diagnostic after the squat");
+    const double squat_error = diagnostic->torso_task_error;
+    const double squat_pitch = std::abs(n.reference_q_[pitch] - level_pitch);
+    const auto feature = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_);
+    const double height_error = std::abs(n.torso_reference_.p(0) - feature(1));
+    const double held_height_speed = std::abs(n.torso_reference_.v(0));
+
+    auto set_orientation = [&](double chest_pitch, double chest_yaw) {
+      const Eigen::Quaterniond q = Eigen::AngleAxisd(chest_yaw, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(chest_pitch, Eigen::Vector3d::UnitY()) * rot;
+      m->chest_pose.orientation = n.toPose(Eigen::Vector3d::Zero(), q).orientation;
+    };
+    const auto before_turn = n.reference_q_.eval();
+    set_orientation(.10, .18);
+    m->left_tcp_pose.position.x += .04;
+    m->right_tcp_pose.position.x += .04;
+    track_locked(650);
+    const auto turned = n.reference_q_.eval();
+    require(turned[pitch] - before_turn[pitch] > .01 && turned[yaw] - before_turn[yaw] > .01,
+            "locked folding joints blocked waist pitch or yaw");
+    require(armMax(n, turned - before_turn) > .001, "knee lock blocked arm following");
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,1.,1.}}, "wrong follow permissions");
+
+    permission(true, true, true);
+    track_locked(250);
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,0.,1.}}, "yaw-only bypassed");
+    const double held_pitch = n.reference_q_[pitch], initial_yaw = n.reference_q_[yaw];
+    set_orientation(.29, .29);
+    track_locked(550);
+    require(std::abs(n.reference_q_[pitch] - held_pitch) < 1.e-7 &&
+            n.reference_q_[yaw] - initial_yaw > .02, "position lock failed to isolate pitch from live yaw");
+    const double height_offset = n.session_body_anchor_.position_resume_offset(0);
+    permission(true, false, true);  // Pitch resumes; height remains held.
+    double pitch_release_drift = 0.;
+    for (int i = 0; i < 200; ++i) {
+      track_locked(1);
+      pitch_release_drift = std::max(pitch_release_drift, std::abs(n.reference_q_[pitch] - held_pitch));
+    }
+    const bool height_anchor_unchanged = n.session_body_anchor_.position_resume_offset(0) == height_offset;
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,1.,1.}}, "pitch did not resume");
+    const double pitch_offset = n.session_body_anchor_.position_resume_offset(1);
+    // Height changes again after the pitch-only release. Its own unlock must discard this history.
+    m->chest_pose.position.z -= .09;
+    track_locked(450);
+    const auto released = lower_pair(n.reference_q_);
+    permission(true, false, false);  // Keep every human pose unchanged from the very first unlocked tick.
+    double release_drift = 0.;
+    for (int i = 0; i < 200; ++i) {
+      step();
+      release_drift = std::max(release_drift, (lower_pair(n.reference_q_) - released).cwiseAbs().maxCoeff());
+    }
+    std::cout << "clutch measurements: locked_drift_rad=" << drift << " squat_pitch_rad=" << squat_pitch
+              << " torso_task_error=" << squat_error << " shaped_height_error_m=" << height_error
+              << " pitch_release_drift_rad=" << pitch_release_drift
+              << " stationary_unlock_peak_rad=" << release_drift << std::endl;
+    require(height_anchor_unchanged, "releasing pitch changed the locked height anchor");
+    require(n.session_body_anchor_.position_resume_offset(1) == pitch_offset,
+            "releasing height changed the live pitch anchor");
+    require(drift < 1.e-7 && squat_pitch < 1.e-4, "height input displaced locked joints or waist pitch");
+    require(squat_error < 1.e-4 && height_error < 1.e-7 && held_height_speed < 1.e-9,
+            "held height accumulated in the shaper or the published torso task error");
+    require(pitch_release_drift < 1.e-5, "waist pitch caught up with a historical rotation on release");
+    require(release_drift < 1.e-5, "folding joints chased the historical height on release");
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{1.,1.,1.,1.}},
+            "unlock failed to restore all four permissions");
+    const auto before_lift = lower_pair(n.reference_q_);
+    const double old_height = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_)(1);
+    m->chest_pose.position.z += .06;
+    for (int i = 0; i < 250; ++i) {
+      const auto old_speed = lower_pair(n.reference_dq_);
+      step();
+      const auto delta_speed = (lower_pair(n.reference_dq_) - old_speed).cwiseAbs().eval();
+      require((delta_speed - n.dt_ * lower_pair(n.acceleration_limit_)).maxCoeff() < 1.e-7,
+              "new height command exceeded folding joint acceleration limits");
+    }
+    const auto release_motion = (lower_pair(n.reference_q_) - before_lift).eval();
+    const double lift = n.torsoFeatureInContext(n.reference_q_, n.capture_context_.get(), &n.capture_q_full_)(1) - old_height;
+    require(lift > .005 && release_motion.cwiseAbs().minCoeff() > 1.e-4 && release_motion.cwiseAbs().maxCoeff() > .01,
+            "new height command did not restore folding-joint following");
+    // Release height during live angular motion as well: neither angular shaper may be reseeded.
+    permission(true, false, true);
+    for (int i = 1; i <= 150; ++i) {
+      set_orientation(.29 + .0004 * i, .29 + .0006 * i);
+      step();
+    }
+    const auto angular_speed = n.torso_reference_.v.tail<2>().eval();
+    require(angular_speed.minCoeff() > .05, "fixture did not establish live pitch and yaw");
+    permission(true, false, false);
+    set_orientation(.29 + .0004 * 151, .29 + .0006 * 151);
+    step();
+    require((n.torso_reference_.v.tail<2>() - angular_speed).cwiseAbs().maxCoeff() < .01,
+            "height release interrupted live pitch or yaw");
+
+    permission(false, false, true);
+    step();
+    require(n.active_lower_joint_recruitment_ == std::array<double,4>{{0.,0.,0.,0.}}, "torso lock bypassed");
+    m->control_state = Msg::CONTROL_PREPARE;
+    ++m->generation;
+    for (int i = 0; i < 6000 && !n.preparation_complete_; ++i) step();
+    require(n.preparation_complete_ && lowerMax(n, n.reference_q_ - n.preparation_position_) <=
+            n.preparation_lower_position_tolerance_, "knee lock blocked explicit full-body reset");
+    std::cout << "PASS knee/leg lock: initial_dq=" << moving.transpose()
+              << " released_delta_rad=" << release_motion.transpose()
+              << " new_height_response_m=" << lift
+              << " waist_pitch_yaw_rad=" << turned[pitch] - before_turn[pitch] << ' '
+              << turned[yaw] - before_turn[yaw] << " reset=complete" << std::endl;
+    return;
+  }
   if (scenario == "xa_close_return") {
     // The first seed is the frozen command in the 17:39:17 bag, with
     // 8.84 mm model clearance. The second is the former 6 mm rejection
@@ -587,7 +1268,26 @@ struct VelocityIkOfflineTest {
 };
 int main(int argc,char**argv){ros::init(argc,argv,"torso_permission_test",ros::init_options::NoSigintHandler);
  ros::NodeHandle p("~");p.setParam("robot_version",argc>1?std::stoi(argv[1]):62);p.setParam("enable_natural_hang_bootstrap",false);
+ const std::string scenario = argc > 2 ? argv[2] : "normal";
+ if (scenario == "waist_limit_invalid") {
+   try {
+     PinocchioVelocityIk n;
+     std::cerr << "FAIL invalid waist_limit_mode was unexpectedly accepted\n";
+     return 1;
+   } catch (const std::runtime_error& e) {
+     if (std::string(e.what()).find("waist_limit_mode") == std::string::npos) {
+       std::cerr << "FAIL unexpected error: " << e.what() << '\n';
+       return 1;
+     }
+     std::cout << "PASS waist_limit_invalid rejected: " << e.what() << std::endl;
+     return 0;
+   }
+ }
  try{PinocchioVelocityIk n;VelocityIkOfflineTest::boundarySeams(n);
-  if(argc>4 && std::string(argv[2])=="bag_replay")VelocityIkOfflineTest::replayBag(n,argv[3],std::stod(argv[4]));
-  else VelocityIkOfflineTest::run(n,argc>2?argv[2]:"normal");
+  if (scenario == "bag_replay") {
+    VelocityIkOfflineTest::require(argc == 5, "bag_replay requires an input file and a feedback lag");
+    VelocityIkOfflineTest::replayBag(n, argv[3], std::stod(argv[4]));
+  } else {
+    VelocityIkOfflineTest::run(n, scenario);
+  }
  }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

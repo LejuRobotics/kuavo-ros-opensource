@@ -36,6 +36,45 @@ class ResolveLaunchCmdTest(unittest.TestCase):
 
 
 class WaitConnectedTest(unittest.TestCase):
+    def test_default_timeout_is_60_seconds(self):
+        self.assertEqual(VR_QUEST_CONNECT_TIMEOUT_SEC, 60.0)
+
+    def test_default_wait_accepts_late_connection_before_deadline(self):
+        for connected_at in (21.0, 59.0):
+            with self.subTest(connected_at=connected_at):
+                clock = [0.0]
+
+                def sleep(dt):
+                    clock[0] += dt
+
+                ok = wait_for_quest3_connected(
+                    has_param_fn=lambda _p: True,
+                    get_param_fn=lambda *_a: clock[0] >= connected_at,
+                    sleep_fn=sleep,
+                    monotonic_fn=lambda: clock[0],
+                )
+                self.assertTrue(ok)
+                self.assertGreaterEqual(clock[0], connected_at)
+                self.assertLess(clock[0], 60.0)
+
+    def test_default_wait_times_out_at_60_seconds(self):
+        for param_present in (False, True):
+            with self.subTest(param_present=param_present):
+                clock = [0.0]
+
+                def sleep(dt):
+                    clock[0] += dt
+
+                ok = wait_for_quest3_connected(
+                    has_param_fn=lambda _p: param_present,
+                    get_param_fn=lambda *_a: False,
+                    sleep_fn=sleep,
+                    monotonic_fn=lambda: clock[0],
+                )
+                self.assertFalse(ok)
+                self.assertGreaterEqual(clock[0], 60.0)
+                self.assertLess(clock[0], 60.2)
+
     def test_returns_true_when_param_becomes_true(self):
         values = [False, False, True]
         has = Mock(return_value=True)
@@ -120,6 +159,7 @@ class DescribeTimeoutTest(unittest.TestCase):
         self.assertIn("尚未出现", msg)
         self.assertIn("1.4.0 默认", msg)
         self.assertIn("H3", msg)
+        self.assertIn("超时（60s）", msg)
 
     def test_param_false_mentions_handshake(self):
         msg = describe_quest_connect_timeout(

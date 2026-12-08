@@ -604,6 +604,7 @@ namespace humanoid_controller
     std::atomic<bool> reset_mpc_{false};
     ResettingMpcState resetting_mpc_state_{ResettingMpcState::NORMAL};
     bool mpc_handoff_realign_pending_{false};
+    vector_t mpc_handoff_measured_arm_;
     bool disable_mpc_{false};
     bool disable_wbc_{false};
     int hardware_status_ = 0;
