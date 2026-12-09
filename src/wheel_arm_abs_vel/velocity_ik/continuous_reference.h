@@ -27,8 +27,9 @@ struct ContinuousVector {
 struct ContinuousRotation {
   Eigen::Quaterniond q=Eigen::Quaterniond::Identity();
   Eigen::Vector3d v=Eigen::Vector3d::Zero();
+  Eigen::Vector3d a=Eigen::Vector3d::Zero();
   bool valid=false;
-  void reset(const Eigen::Quaterniond& rotation) {q=rotation.normalized();v.setZero();valid=true;}
+  void reset(const Eigen::Quaterniond& rotation) {q=rotation.normalized();v.setZero();a.setZero();valid=true;}
   void step(const Eigen::Quaterniond& target, const Eigen::Vector3d& omega,
             double dt, double hz) {
     if(!valid) reset(target);

@@ -196,6 +196,28 @@ int main(int argc,char** argv) {
   require(legacyError>1.,"baseline reversal fixture must expose old lag");
   std::cout<<"PASS 1000 reversal cycles, acceleration error aligned="<<alignedError<<" baseline="<<legacyError<<'\n';
 
+  // Velocity-gated rest acceleration deadband: silent at rest, exact 100%
+  // unattenuated acceleration recovery at |v| >= accelerationDeadbandFullSpeed.
+  {
+    auto badDb = alignedSettings; badDb.accelerationRestDeadband = -0.1;
+    rejects([&]{RneaBackend x(interface,info,badDb);},"negative rest deadband rejected");
+    auto dbSettings = alignedSettings;
+    dbSettings.accelerationRestDeadband = 1.8;
+    dbSettings.accelerationDeadbandFullSpeed = 0.20;
+    RneaBackend dbBackend(interface, info, dbSettings);
+    auto restRef = r; restRef.v.setZero(); restRef.accelerationValid = true;
+    restRef.acceleration.setConstant(1.2); // below 1.8 rest deadband
+    const auto restOut = dbBackend.update(restRef, still, .002, 0.);
+    require(restOut.valid, "rest deadband output valid");
+    near(restOut.rawTorque, g.tail(18), "rest noise below deadband yields pure gravity");
+    auto moveRef = r; moveRef.v.setConstant(0.25); moveRef.accelerationValid = true;
+    moveRef.acceleration.setConstant(4.0);
+    DynamicsResult moveOut;
+    for (int k = 0; k < 20; ++k) moveOut = dbBackend.update(moveRef, still, .002, 0.);
+    const vector_t aMove = jointM.ldlt().solve(moveOut.rawTorque - g.tail(18));
+    near(aMove, moveRef.acceleration, "moving joint recovers 100% acceleration past full speed");
+  }
+
   // Model Data must be private to the backend.
   data.tau.setConstant(123.0);
   limited.update(r,m,0.002,0);

@@ -94,7 +94,7 @@ class LaunchModelTest(unittest.TestCase):
         for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
             cfg = self.load(entry, ['robot_version:=400062', 'control_torso:=false'])
             self.assertNotIn('/sg100_kp', cfg.params)  # inherit controller
-            self.assertEqual(cfg.params['/absolute_velocity_ik/hand_position_cutoff_hz'].value, 5.)
+            self.assertEqual(cfg.params['/absolute_velocity_ik/hand_position_cutoff_hz'].value, 9.0)
             self.assertTrue(cfg.params['/absolute_velocity_ik/publish_absolute_bag_topics'].value)
             mapper = next(n for n in cfg.nodes if n.name == 'ik_ros_uni')
             self.assertIn('--control_torso=false', mapper.args)
@@ -106,14 +106,14 @@ class LaunchModelTest(unittest.TestCase):
 
     def test_standard_quest_and_pico_use_test_control_defaults(self):
         expected = {
-            'hand_position_cutoff_hz': 5., 'hand_orientation_cutoff_hz': 4.1,
-            'hand_position_gain': 12., 'hand_position_weight': 12.,
-            'hand_orientation_gain': 8., 'hand_orientation_weight': 6.,
-            'elbow_position_weight': .6, 'elbow_reference_frequency': 5.8,
+            'hand_position_cutoff_hz': 9.0, 'hand_orientation_cutoff_hz': 7.5, 'hand_position_filter_order': 3, 'hand_orientation_filter_order': 3,
+            'hand_position_gain': 16., 'hand_position_weight': 12.,
+            'hand_orientation_gain': 10., 'hand_orientation_weight': 6.,
+            'elbow_position_weight': .6, 'elbow_reference_frequency': 11.5,
             'arm_boundary_execution_delay_wrist': .01,
             'forearm_roll_decoupling/enabled': True,
             's6_motion_profile/supersede_j3_overshoot_limits': True,
-            's6_motion_profile/j3/velocity': 4.,
+            's6_motion_profile/j3/velocity': 3.8,
             's6_motion_profile/j5/velocity': 7.5,
             'wrist_envelope/enabled': False,
             'torso_reference_frequency': 2.5,

@@ -13,11 +13,11 @@ struct VelocityIkOfflineTest {
   return {.08*std::sin(2.*M_PI*.7*t),.08*2.*M_PI*.7*std::cos(2.*M_PI*.7*t)};
  }
  static void run(N& n) {
-  assert(n.hand_position_cutoff_hz_==5. && std::abs(n.hand_orientation_cutoff_hz_-4.1)<1e-12);
-  assert(n.hand_position_filter_order_==3);
-  assert(n.hand_position_gain_==12. && n.hand_position_weight_==12.);
-  assert(n.hand_orientation_gain_==8. && n.hand_orientation_weight_==6.);
-  assert(std::abs(n.elbow_position_weight_-.6)<1e-12 && std::abs(n.elbow_reference_frequency_-5.8)<1e-12 && n.roll_settings_.enabled);
+  assert(std::abs(n.hand_position_cutoff_hz_-9.0)<1e-12 && std::abs(n.hand_orientation_cutoff_hz_-7.5)<1e-12);
+  assert(n.hand_position_filter_order_==3 && n.hand_orientation_filter_order_==3);
+  assert(n.hand_position_gain_==16. && n.hand_position_weight_==12.);
+  assert(n.hand_orientation_gain_==10. && n.hand_orientation_weight_==6.);
+  assert(std::abs(n.elbow_position_weight_-.6)<1e-12 && std::abs(n.elbow_reference_frequency_-11.5)<1e-12 && n.roll_settings_.enabled);
   assert(n.acquisition_linear_speed_==.4 && n.acquisition_angular_speed_==1.2);
   for(int arm=0;arm<2;++arm)assert(n.joint_jerk_limits_[n.armDecisionIndex(arm,3)]==25000.);
   Eigen::VectorXd q=n.preparation_position_;
@@ -27,7 +27,7 @@ struct VelocityIkOfflineTest {
   for(int a=0;a<2;++a){auto x=n.plant_->GetFrameByName(n.hand_frame_names_[a]).CalcPose(*n.plant_context_,torso);origin[a]=x.translation();rotation[a]=Eigen::Quaterniond(x.rotation().matrix());}
   Json results=Json::array();
   for(int order: {2,3})for(int rate: {72,120,0})for(int kind=0;kind<5;++kind) {
-   n.hand_position_filter_order_=order;
+   n.hand_position_filter_order_=order;n.hand_orientation_filter_order_=order;
    for(auto& x:n.hand_reference_)x.valid=false;for(auto& x:n.elbow_reference_)x.valid=false;for(auto& x:n.hand_rotation_reference_)x.valid=false;
    N::TargetSnapshot input;input.valid=true;input.estimated_twists_valid=true;input.arm_target_torso_relative=true;
    input.source=wheel_arm_abs_vel::TeleopTcpTarget::SOURCE_QUEST_CONTROLLER;

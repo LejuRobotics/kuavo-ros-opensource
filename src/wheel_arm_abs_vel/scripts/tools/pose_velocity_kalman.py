@@ -225,18 +225,29 @@ class TrunkRateSync:
     trunk_bones = (0, 2, 23)
     limb_bones = (1, 3, 4, 5)
 
-    def __init__(self, window=4, chest_max_rate_rad_s=3.5):
+    def __init__(self, window=4, chest_max_rate_rad_s=3.5, adaptive_limb_delay=True,
+                 chest_rate_low_rad_s=0.30, chest_rate_high_rad_s=0.70,
+                 attack_tau_s=0.05, release_tau_s=0.30):
         self.window = int(window)
         if self.window < 1:
             raise ValueError('trunk sync window must be >= 1')
         self.chest_max_rate = (None if chest_max_rate_rad_s is None
                                else positive(chest_max_rate_rad_s, 'chest_max_rate'))
+        self.adaptive_limb_delay = bool(adaptive_limb_delay)
+        self.chest_rate_low = float(chest_rate_low_rad_s)
+        self.chest_rate_high = float(chest_rate_high_rad_s)
+        if self.chest_rate_high <= self.chest_rate_low:
+            raise ValueError('chest_rate_high_rad_s must exceed chest_rate_low_rad_s')
+        self.attack_tau = positive(attack_tau_s, 'attack_tau_s')
+        self.release_tau = positive(release_tau_s, 'release_tau_s')
         self.reset()
 
     def reset(self):
         self.pos_hist = {}
         self.rot_hist = {}
         self.chest_clamped_R = None
+        self.chest_rate_env = 0.0
+        self.limb_delay_blend = 0.0 if self.adaptive_limb_delay else 1.0
 
     def drop(self, bone_idx):
         self.pos_hist.pop(bone_idx, None)
@@ -247,7 +258,10 @@ class TrunkRateSync:
             return transforms
         out = {}
         win = self.window
-        for i in indices:
+        # First update histories and trunk bones so chest rotation rate is current
+        # before deciding adaptive limb delay for this frame.
+        ordered = [i for i in indices if i == 23] + [i for i in indices if i != 23]
+        for i in ordered:
             T = transforms[i]
             p = T[:3, 3].copy()
             R_in = T[:3, :3].copy()
@@ -268,12 +282,28 @@ class TrunkRateSync:
                 rh.append(R_in)
                 if len(rh) > win:
                     del rh[0]
+            if i == 23:
+                if self.adaptive_limb_delay:
+                    rh23 = self.rot_hist[23]
+                    if len(rh23) >= 2 and dt is not None and dt > 1e-6:
+                        span = (len(rh23) - 1) * dt
+                        w_win = float(np.linalg.norm(log_so3(rh23[-1] @ rh23[0].T))) / span
+                        tau = self.attack_tau if w_win > self.chest_rate_env else self.release_tau
+                        a_env = 1.0 - math.exp(-dt / tau)
+                        self.chest_rate_env += a_env * (w_win - self.chest_rate_env)
+                    u = min(1.0, max(0.0, (self.chest_rate_env - self.chest_rate_low)
+                                     / (self.chest_rate_high - self.chest_rate_low)))
+                    self.limb_delay_blend = u * u * (3.0 - 2.0 * u)
+                else:
+                    self.limb_delay_blend = 1.0
             if i in self.trunk_bones:
                 p_out = np.mean(ph, axis=0)
                 R_out = _geodesic_mean_so3(self.rot_hist[i]) if i == 23 else R_in
             elif i in self.limb_bones:
                 L = len(ph)
-                pos_f = 0.5 * (L - 1)
+                # 0.0 frames delay when chest is quiet (0 ms latency!); smoothly
+                # ramps to 0.5*(L-1) frames only during active waist rotation.
+                pos_f = (L - 1) - self.limb_delay_blend * 0.5 * (L - 1)
                 i0 = int(math.floor(pos_f))
                 i1 = min(L - 1, i0 + 1)
                 alpha = pos_f - i0
@@ -405,7 +435,7 @@ class SkeletonCV:
                 else:
                     R, w = self.rotations[i].update(R, dt)
             if self.trunk_sync is not None and i in self.trunk_sync.trunk_bones and dt is not None:
-                lead = 0.5 * (self.trunk_sync.window - 1) * dt
+                lead = (1.0 - 0.5 * self.trunk_sync.limb_delay_blend) * (self.trunk_sync.window - 1) * dt
                 p = p + lead * v
                 if i == 23:
                     R = exp_so3(w * lead) @ R

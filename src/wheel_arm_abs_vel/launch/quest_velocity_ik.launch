@@ -78,7 +78,7 @@
   <env name="KUAVO_REQUIRE_IK_HARD_ISOLATION" value="$(arg require_ik_hard_isolation)" />
   <env name="KUAVO_ARM_DRIVER_RESERVED_CPUS" value="$(arg arm_driver_reserved_cpus)" />
   <arg name="j3_overshoot_profile" default="true" />
-  <arg name="j3_kd" default="18.0" />
+  <arg name="j3_kd" default="30.0" />
   <arg name="communication_full_rate_audit" default="false" />
   <arg name="communication_second_round_enabled" default="true" />
   <!-- Compatibility for the old Pico shortcut; the standard Quest entry is unchanged. -->
@@ -121,13 +121,14 @@
   <arg name="continuous_reference_enabled" default="true" />
   <arg name="hand_reference_frequency" default="12.0" />
   <arg name="orientation_reference_mode" default="fixed_bandwidth" />
-  <arg name="hand_position_cutoff_hz" default="5.0" />
-  <arg name="hand_position_filter_order" default="3" doc="Controller hand/elbow position filter order; use 2 to restore the previous shaper." />
+  <arg name="hand_position_filter_order" default="3" doc="Controller hand/elbow position filter order (2 or 3); use 2 to restore the previous 2nd-order shaper." />
+  <arg name="hand_orientation_filter_order" default="$(arg hand_position_filter_order)" doc="Controller hand orientation filter order (2 or 3); defaults to hand_position_filter_order." />
   <arg name="incremental_wrist_ik_profile" default="$(find wheel_arm_abs_vel)/incremental_velocity/config/incremental_wrist_elbow_d4.yaml" if="$(arg use_d4_profile)" />
   <arg name="incremental_wrist_ik_profile" default="" unless="$(arg use_d4_profile)" />
   <arg name="_active_wrist_profile" value="$(eval arg('incremental_wrist_ik_profile') if arg('teleop_mode') == 'incremental' else arg('wrist_ik_profile'))" />
   <arg name="wrist_envelope_enabled" default="$(eval arg('filter_tuning_enabled') and arg('_active_wrist_profile') in ('', 'none'))" />
   <arg name="hand_prediction_config" default="" doc="Optional explicit control overlay; empty uses the aligned test defaults." />
+  <arg name="hand_position_cutoff_hz" default="$(eval '' if (arg('teleop_mode') != 'incremental' and arg('_active_wrist_profile') not in ('', 'none')) or arg('hand_prediction_config') != '' else 5.0)" />
   <arg name="hand_orientation_cutoff_hz" default="$(eval '' if arg('_active_wrist_profile') not in ('', 'none') or arg('hand_prediction_config') != '' else 4.0)" />
   <arg name="optical_hand_position_cutoff_hz" default="2.5" />
   <arg name="optical_hand_orientation_cutoff_hz" default="1.8" />
@@ -431,6 +432,7 @@
     <rosparam command="load" file="$(arg hand_prediction_config)" if="$(eval arg('hand_prediction_config') != '')" />
     <param name="hand_position_cutoff_hz" value="$(arg hand_position_cutoff_hz)" type="double" if="$(eval arg('hand_position_cutoff_hz') != '')" />
     <param name="hand_position_filter_order" value="$(arg hand_position_filter_order)" type="int" />
+    <param name="hand_orientation_filter_order" value="$(arg hand_orientation_filter_order)" type="int" />
     <param name="hand_orientation_cutoff_hz" value="$(arg hand_orientation_cutoff_hz)" type="double" if="$(eval arg('hand_orientation_cutoff_hz') != '')" />
     <param name="optical_hand_position_cutoff_hz" value="$(arg optical_hand_position_cutoff_hz)" type="double" />
     <param name="optical_hand_orientation_cutoff_hz" value="$(arg optical_hand_orientation_cutoff_hz)" type="double" />
