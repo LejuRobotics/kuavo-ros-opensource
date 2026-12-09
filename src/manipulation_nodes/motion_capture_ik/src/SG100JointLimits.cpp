@@ -5,6 +5,7 @@
 #include <urdf/model.h>
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -89,6 +90,13 @@ bool SG100JointLimits::loadJson(const std::string& json_path) {
   upper_.clear();
 
   std::ifstream input(json_path);
+  if (!input && errno == ENOENT) {
+    const std::string name = "joint_angle_map.json";
+    if (json_path.size() >= name.size() &&
+        json_path.compare(json_path.size() - name.size(), name.size(), name) == 0) {
+      input.open(json_path.substr(0, json_path.size() - name.size()) + "joint_angle_map.default.json");
+    }
+  }
   if (!input) {
     std::fprintf(stderr, "[SG100JointLimits] cannot open JSON: %s\n",
                  json_path.c_str());
