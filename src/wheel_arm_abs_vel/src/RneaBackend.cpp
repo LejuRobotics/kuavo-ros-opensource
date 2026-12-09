@@ -27,7 +27,9 @@ RneaBackend::RneaBackend(const PinocchioInterface& interface,
   if (!positiveVector(s.torqueLimit,n) || !positiveVector(s.torqueRateLimit,n) ||
       !positiveVector(s.accelerationLimit,n) || !positiveVector(s.jerkLimit,n) ||
       !std::isfinite(s.velocityCutoffHz) || s.velocityCutoffHz <= 0 ||
-      !std::isfinite(s.dynamicRampSeconds) || s.dynamicRampSeconds <= 0)
+      !std::isfinite(s.dynamicRampSeconds) || s.dynamicRampSeconds <= 0 ||
+      !std::isfinite(s.accelerationRestDeadband) || s.accelerationRestDeadband < 0.0 ||
+      !std::isfinite(s.accelerationDeadbandFullSpeed) || s.accelerationDeadbandFullSpeed < 0.0)
     throw std::invalid_argument("invalid RNEA bounds/filter/timing configuration");
   std::set<int> seen;
   for (int i=0;i<n;++i) {
@@ -76,6 +78,17 @@ DynamicsResult RneaBackend::update(const DynamicsReference& r, const SystemObser
   a_.setZero();
   for(int j=0;j<n;++j) {
     double desired = (settings_.mode=="full" && r.accelerationValid) ? r.acceleration[j] : 0.0;
+    if (settings_.accelerationRestDeadband > 0.0 && desired != 0.0) {
+      double db = settings_.accelerationRestDeadband;
+      if (settings_.accelerationDeadbandFullSpeed > 0.0) {
+        const double u = clamp(std::abs(r.v[velocityIndices_[j]]) /
+                               settings_.accelerationDeadbandFullSpeed, 0.0, 1.0);
+        const double activity = u * u * (3.0 - 2.0 * u);
+        db *= (1.0 - activity);
+      }
+      const double mag = std::abs(desired);
+      desired = (mag <= db) ? 0.0 : std::copysign(mag - db, desired);
+    }
     desired=clamp(desired,-settings_.accelerationLimit[j],settings_.accelerationLimit[j]);
     // Ramp the target BEFORE slew limiting: multiplying the already limited
     // acceleration by a changing ramp would add an unbounded extra jerk term.

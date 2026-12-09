@@ -150,6 +150,43 @@ class TrunkRateSyncTests(unittest.TestCase):
                 self.assertIn(23, s3)
                 self.assertIn(4, s3)
 
+    def test_zero_hand_delay_when_chest_stationary(self):
+        fs = 120.0
+        dt = 1.0 / fs
+        for name, mod in PVK_MODULES.items():
+            with self.subTest(module=name):
+                cv = mod.SkeletonCV(
+                    sigma_p=0.001, q_p=0.63, sigma_r=0.003, q_r=1.8, hand_q_r=1.42,
+                    trunk_sync_window=4, chest_max_rate_rad_s=3.5, chest_sigma_r=0.012,
+                )
+                h_in, h_out = [], []
+                for k in range(360):
+                    t = k * dt
+                    x = 0.52 + 0.25 * np.sin(2.0 * np.pi * 2.0 * t)
+                    T = {
+                        0: make_T(np.array([0.0, 0.20, 0.0]), np.eye(3)),
+                        2: make_T(np.array([0.0, -0.20, 0.0]), np.eye(3)),
+                        1: make_T(np.array([0.20, 0.28, -0.15]), np.eye(3)),
+                        3: make_T(np.array([0.20, -0.28, -0.15]), np.eye(3)),
+                        4: make_T(np.array([x, 0.25, -0.05]), np.eye(3)),
+                        5: make_T(np.array([0.52, -0.25, -0.05]), np.eye(3)),
+                        22: np.eye(4),
+                        23: np.eye(4),
+                    }
+                    s = cv.update(T, t, ("stat", False))
+                    h_in.append(x)
+                    h_out.append(s[4][0][0, 3])
+                self.assertEqual(cv.trunk_sync.limb_delay_blend, 0.0)
+                a = np.diff(h_in[60:])
+                b = np.diff(h_out[60:])
+                best_l = max(range(-4, 8), key=lambda l: float(np.dot(
+                    a[max(0, -l):len(a) - max(0, l)],
+                    b[max(0, l):len(b) - max(0, -l)],
+                )))
+                rms_mm = float(np.sqrt(np.mean((np.array(h_out[60:]) - np.array(h_in[60:])) ** 2))) * 1000.0
+                self.assertEqual(best_l, 0, f"{name}: stationary chest must have 0-frame hand lag")
+                self.assertLess(rms_mm, 3.0, f"{name}: stationary chest hand RMS error too high: {rms_mm:.2f} mm")
+
 
 if __name__ == "__main__":
     unittest.main()

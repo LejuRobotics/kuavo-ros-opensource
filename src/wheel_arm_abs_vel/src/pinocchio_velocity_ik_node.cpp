@@ -1,5 +1,6 @@
 #include <wheel_arm_abs_vel/motion_capture_ik/S6MotionProfile.h>
 #include "../velocity_ik/forearm_roll_task.h"
+#include "../velocity_ik/orientation_guard.h"
 #include "wheel_arm_abs_vel/model/FullModelContract.h"
 #include "wheel_arm_abs_vel/humanoid_controllers/ExecutionProducerLease.h"
 #include "wheel_arm_abs_vel/humanoid_controllers/ClockedReferenceFreshness.h"
@@ -25,6 +26,7 @@
 #include "../velocity_ik/joint_jerk.h"
 #include "../velocity_ik/fixed_bandwidth_reference.h"
 #include "../velocity_ik/third_order_position_reference.h"
+#include "../velocity_ik/shm_phase_lock.h"
 #include "../velocity_ik/optical_bounded_reference.h"
 #include "../velocity_ik/execution_governor.h"
 #include "../velocity_ik/teleop_continuity.h"
@@ -423,10 +425,17 @@ class PinocchioVelocityIk {
         timespec now_ts{};
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         const int64_t now_ns = static_cast<int64_t>(now_ts.tv_sec) * 1000000000LL + now_ts.tv_nsec;
+        const int64_t pll_trim_ns = reference_transport_.shm()
+            ? shm_phase_lock_.update(
+                  period_ns,
+                  last_formal_publish_steady_ns_.load(std::memory_order_relaxed),
+                  last_owner_feedback_steady_ns_.load(std::memory_order_relaxed),
+                  now_ns)
+            : 0LL;
         if (next_due_ns == 0) {
           next_due_ns = now_ns + period_ns;
         } else {
-          next_due_ns += period_ns;
+          next_due_ns += period_ns + pll_trim_ns;
           // Skip expired releases instead of firing zero-sleep catch-up bursts
           if (next_due_ns < now_ns) {
             next_due_ns = now_ns + period_ns - ((now_ns - next_due_ns) % period_ns);
@@ -1208,6 +1217,9 @@ class PinocchioVelocityIk {
     if(hand_position_filter_order_!=2 && hand_position_filter_order_!=3)
       throw std::runtime_error("hand_position_filter_order must be 2 or 3");
     pnh_.param("hand_orientation_cutoff_hz", hand_orientation_cutoff_hz_, 4.);
+    pnh_.param("hand_orientation_filter_order", hand_orientation_filter_order_, hand_position_filter_order_);
+    if(hand_orientation_filter_order_!=2 && hand_orientation_filter_order_!=3)
+      throw std::runtime_error("hand_orientation_filter_order must be 2 or 3");
     pnh_.param("optical_hand_position_cutoff_hz", optical_hand_position_cutoff_hz_, hand_position_cutoff_hz_);
     pnh_.param("optical_hand_orientation_cutoff_hz", optical_hand_orientation_cutoff_hz_, hand_orientation_cutoff_hz_);
     pnh_.param("optical_hand_bounded_reference/enabled", optical_hand_bounded_reference_enabled_, false);
@@ -1239,8 +1251,18 @@ class PinocchioVelocityIk {
     ROS_INFO("[VelocityIk] Skeleton CV -> fixed reference (no age prediction): controller hand %.2f/%.2f Hz, optical hand %.2f/%.2f Hz, torso %.2f Hz",
              hand_position_cutoff_hz_,hand_orientation_cutoff_hz_,
              optical_hand_position_cutoff_hz_,optical_hand_orientation_cutoff_hz_,torso_reference_frequency_);
-    ROS_INFO("[VelocityIk] Controller Cartesian position filter order=%d (hand and elbow), cutoff=%.2f Hz",
-             hand_position_filter_order_,hand_position_cutoff_hz_);
+    {
+      velocity_ik::ShmPhaseLock::Settings pll_cfg;
+      double lead_ms = 0.45;
+      pnh_.param("shm_phase_lock_enabled", pll_cfg.enabled, true);
+      pnh_.param("shm_phase_lock_lead_ms", lead_ms, 0.45);
+      if (std::isfinite(lead_ms) && lead_ms >= 0.0 && lead_ms <= 1.0)
+        pll_cfg.target_lead_ns = static_cast<int64_t>(std::llround(lead_ms * 1.0e6));
+      shm_phase_lock_.configure(pll_cfg);
+    }
+    ROS_INFO("[VelocityIk] Controller Cartesian filter orders: pos/elbow=%d (%.2f Hz), ori=%d (%.2f Hz)",
+             hand_position_filter_order_, hand_position_cutoff_hz_,
+             hand_orientation_filter_order_, hand_orientation_cutoff_hz_);
     ROS_INFO("[VelocityIk] Optical bounded reference %s: linear v/a %.3f/%.3f, angular v/a %.3f/%.3f",
              optical_hand_bounded_reference_enabled_ ? "enabled" : "disabled",
              optical_linear_speed_limit_, optical_linear_acceleration_limit_,
@@ -1319,6 +1341,12 @@ class PinocchioVelocityIk {
     read_optional("forearm_roll_decoupling/position_limit_roll_assist_scale", roll_settings_.position_limit_roll_assist_scale);
     read_optional("forearm_roll_decoupling/weight_transition_rad_s", roll_settings_.weight_transition_rad_s);
     read_optional("forearm_roll_decoupling/j5_allocation_weight", roll_settings_.j5_allocation_weight);
+    read_optional("orientation_guard/enabled", orientation_guard_settings_.enabled);
+    read_optional("orientation_guard/linear_angle_rad", orientation_guard_settings_.linear_angle_rad);
+    read_optional("orientation_guard/max_effective_angle_rad", orientation_guard_settings_.max_effective_angle_rad);
+    read_optional("orientation_guard/antipodal_start_rad", orientation_guard_settings_.antipodal_start_rad);
+    read_optional("orientation_guard/antipodal_end_rad", orientation_guard_settings_.antipodal_end_rad);
+    read_optional("orientation_guard/wrist_bound_min_weight_scale", orientation_guard_settings_.wrist_bound_min_weight_scale);
     read_optional("arm_joint_regularization_scale", arm_joint_regularization_scale_);
     const auto unit = [](double x) { return x >= 0. && x <= 1.; };
     if (!unit(elbow_feedforward_scale_) || !std::isfinite(elbow_reference_frequency_) ||
@@ -4724,8 +4752,22 @@ class PinocchioVelocityIk {
         if (catchup_correction && velocity.norm()>cap) velocity*=cap/velocity.norm();
         return velocity;
       };
+      double wrist_bound_pressure = 0.0;
+      if (box_valid && bound_q) {
+        for (int wj = 4; wj < kJointsPerArm; ++wj) {
+          const int idx = armDecisionIndex(arm, wj);
+          const double free_scale = std::min(
+              lowerOutwardVelocityScale((*bound_q)(idx), idx),
+              upperOutwardVelocityScale((*bound_q)(idx), idx));
+          wrist_bound_pressure = std::max(wrist_bound_pressure, 1.0 - free_scale);
+        }
+      }
+      const auto ori_guard = velocity_ik::evaluateOrientationGuard(
+          er, wrist_bound_pressure, orientation_guard_settings_);
+      const Eigen::Vector3d& er_eff = ori_guard.effective_error;
+      const double effective_ori_weight = hand_orientation_weight_ * ori_guard.weight_scale;
       const Eigen::Vector3d vp = budget_twist(ff_scale * goal.hand_linear_ff + bounded_correction(hand_position_gain_ * ep,acquisition_linear_speed_),acquisition_linear_speed_);
-      const Eigen::Vector3d vr = budget_twist(ff_scale * goal.hand_angular_ff + bounded_correction(hand_orientation_gain_ * er,acquisition_angular_speed_),acquisition_angular_speed_);
+      const Eigen::Vector3d vr = budget_twist(ff_scale * goal.hand_angular_ff + bounded_correction(hand_orientation_gain_ * er_eff,acquisition_angular_speed_),acquisition_angular_speed_);
       jacobian->block(row, 0, 3, decisionDofCount()) = jp;
       jacobian->block(row + 3, 0, 3, decisionDofCount()) = jr;
       command->segment<3>(row) = vp;
@@ -4753,7 +4795,7 @@ class PinocchioVelocityIk {
               : Eigen::Vector3d::Zero().eval();
           const auto weights = velocity_ik::proximalRollWeights(source_scale * goal.hand_linear_ff,
               source_scale * goal.hand_angular_ff, goal.hand_orientation * wrist_to_tcp_local_[arm],
-              axis, hand_orientation_gain_ * axis.dot(er), roll_settings_, elbow_ff, elbow_err);
+              axis, hand_orientation_gain_ * axis.dot(er_eff), roll_settings_, elbow_ff, elbow_err);
           for (int joint = 0; joint < 4; ++joint) {
             const int index = armDecisionIndex(arm, joint);
             const double projection = axis.dot(jr.col(index));
@@ -4770,18 +4812,18 @@ class PinocchioVelocityIk {
         if (roll_settings_.j5_allocation_weight > 0.) {
           const int j5 = armDecisionIndex(arm, 4);
           const double weight = roll_settings_.j5_allocation_weight * roll.activation *
-              hand_orientation_weight_ * feasibility_characteristic_length_ * feasibility_characteristic_length_;
+              effective_ori_weight * feasibility_characteristic_length_ * feasibility_characteristic_length_;
           (*hessian)(j5, j5) += 2. * weight;
           (*gradient)(j5) -= 2. * weight * roll.feasible_joint_speed;
         }
         addLeastSquaresCost(feasibility_characteristic_length_ * (roll.sqrt_weight * jr),
             feasibility_characteristic_length_ * (roll.sqrt_weight * roll.velocity),
-            hand_orientation_weight_, hessian, gradient);
+            effective_ori_weight, hessian, gradient);
       } else {
         addLeastSquaresCost(
             feasibility_characteristic_length_ * jr,
             feasibility_characteristic_length_ * vr,
-            hand_orientation_weight_, hessian, gradient);
+            effective_ori_weight, hessian, gradient);
       }
       task_error->at(arm * 3) = ep.norm();
       task_error->at(arm * 3 + 1) = er.norm();
@@ -4803,11 +4845,14 @@ class PinocchioVelocityIk {
         // weight, tucks the elbow backward before the hand can move. Admit
         // the hint only as the hand closes; farther away the 6-D hand task
         // owns the motion.
-        constexpr double kElbowHintFullMeters = 0.05;
-        constexpr double kElbowHintZeroMeters = 0.20;
-        const double elbow_admit = 1.0 - smoothStep01(
-            (ep.norm() - kElbowHintFullMeters) /
-            (kElbowHintZeroMeters - kElbowHintFullMeters));
+        double elbow_admit = 1.0;
+        if (catchup_correction || acquisition_blend < 0.999) {
+          constexpr double kElbowHintFullMeters = 0.05;
+          constexpr double kElbowHintZeroMeters = 0.20;
+          elbow_admit = 1.0 - smoothStep01(
+              (ep.norm() - kElbowHintFullMeters) /
+              (kElbowHintZeroMeters - kElbowHintFullMeters));
+        }
         addLeastSquaresCost(
             frameTranslationJacobianRelative(elbow_frame_names_.at(arm), torso_frame_name_),
             budget_twist((ff_scale * elbow_feedforward_scale_) * goal.elbow_linear_ff + bounded_correction(elbow_position_gain_ * ee,acquisition_linear_speed_),acquisition_linear_speed_),
@@ -6825,7 +6870,10 @@ class PinocchioVelocityIk {
               velocity_ik::stepThirdOrderPosition(hand_reference_[arm],a.hand_position,cycle_dt,position_cutoff_hz);
             else
               velocity_ik::stepFixedVector(hand_reference_[arm],a.hand_position,cycle_dt,position_cutoff_hz);
-            velocity_ik::stepFixedRotation(hand_rotation_reference_[arm],a.hand_orientation,cycle_dt,orientation_cutoff_hz);
+            if(!optical_hand && hand_orientation_filter_order_==3)
+              velocity_ik::stepThirdOrderRotation(hand_rotation_reference_[arm],a.hand_orientation,cycle_dt,orientation_cutoff_hz);
+            else
+              velocity_ik::stepFixedRotation(hand_rotation_reference_[arm],a.hand_orientation,cycle_dt,orientation_cutoff_hz);
           }
           a.hand_position=hand_reference_[arm].p;
           a.hand_linear_ff=hand_reference_[arm].v;
@@ -6846,12 +6894,14 @@ class PinocchioVelocityIk {
               else velocity_ik::stepBoundedOpticalVector(elbow_reference_[arm], a.elbow_position,
                   cycle_dt, elbow_hz, optical_linear_speed_limit_, optical_linear_acceleration_limit_);
             }
-            else if(!optical_hand && elbow_reference_frequency_ > 0.)
-              velocity_ik::stepFixedVector(elbow_reference_[arm],a.elbow_position,cycle_dt,elbow_reference_frequency_);
-            else if(!optical_hand && hand_position_filter_order_==3)
-              velocity_ik::stepThirdOrderPosition(elbow_reference_[arm],a.elbow_position,cycle_dt,position_cutoff_hz);
-            else
-              velocity_ik::stepFixedVector(elbow_reference_[arm],a.elbow_position,cycle_dt,position_cutoff_hz);
+            else {
+              const double elbow_hz = (!optical_hand && elbow_reference_frequency_ > 0.)
+                  ? elbow_reference_frequency_ : position_cutoff_hz;
+              if(!optical_hand && hand_position_filter_order_==3)
+                velocity_ik::stepThirdOrderPosition(elbow_reference_[arm],a.elbow_position,cycle_dt,elbow_hz);
+              else
+                velocity_ik::stepFixedVector(elbow_reference_[arm],a.elbow_position,cycle_dt,elbow_hz);
+            }
             a.elbow_position=elbow_reference_[arm].p;
             a.elbow_linear_ff=elbow_reference_[arm].v;
           } else {
@@ -6895,6 +6945,11 @@ class PinocchioVelocityIk {
               velocity_ik_execution::ClockedReferenceFreshness::Result::NewSample) return;
           execution_feedback_ = msg;
           execution_feedback_receive_ns_ = monotonicNs();
+          if (msg->execution_clock_domain == execution_clock_domain_ &&
+              msg->generated_monotonic_ns > 0) {
+            last_owner_feedback_steady_ns_.store(
+                msg->generated_monotonic_ns, std::memory_order_relaxed);
+          }
 
   }
 
@@ -8771,6 +8826,8 @@ class PinocchioVelocityIk {
         ++formal_write_failures_; // no logging/formatting in the failed RT commit
         return; // no ROS fallback; existing owner's freshness/stop contract applies
       }
+      last_formal_publish_steady_ns_.store(
+          velocity_ik_execution::executionSteadyNs(), std::memory_order_relaxed);
       // Recording mirror is asynchronous and is never an execution input.
       if (velocity_ik::diagnosticPhaseDue(diagnostic_tick_, formal_reference_mirror_stride_, 0) &&
           formal_reference_pub_.getNumSubscribers() > 0) {
@@ -9324,6 +9381,9 @@ class PinocchioVelocityIk {
   uint32_t hold_reason_previous_=~uint32_t(0), recovery_reason_previous_=~uint32_t(0);
   int hold_state_previous_=-1;
   double last_formal_publish_begin_ns_=0.0,last_formal_publish_end_ns_=0.0;
+  std::atomic<int64_t> last_formal_publish_steady_ns_{0};
+  std::atomic<int64_t> last_owner_feedback_steady_ns_{0};
+  velocity_ik::ShmPhaseLock shm_phase_lock_;
   velocity_ik::runtime_probe::Collector runtime_probe_;
   ros::Publisher cycle_timing_pub_;
   ros::Publisher continuity_pub_;
@@ -9715,6 +9775,7 @@ class PinocchioVelocityIk {
   double hand_position_weight_{12.0};
   double hand_orientation_weight_{6.0};
   velocity_ik::ForearmRollSettings roll_settings_;
+  velocity_ik::OrientationGuardSettings orientation_guard_settings_;
   std::vector<double> arm_joint_regularization_scale_ = std::vector<double>(kJointsPerArm, 1.);
   double elbow_feedforward_scale_{1.};
   double elbow_reference_frequency_{0.};
@@ -9799,6 +9860,7 @@ class PinocchioVelocityIk {
   double cascade_base_tracking_error_full_{0.100};
   double hand_position_cutoff_hz_{4.},hand_orientation_cutoff_hz_{3.};
   int hand_position_filter_order_{3};
+  int hand_orientation_filter_order_{3};
   double optical_hand_position_cutoff_hz_{3.},optical_hand_orientation_cutoff_hz_{2.};
   bool optical_hand_bounded_reference_enabled_{false};
   bool optical_adaptive_enabled_{false},last_optical_shaper_source_{false};

@@ -11,4 +11,9 @@ acceleration_limit_lower: 20.0  # rad/s^2 AFTER acceleration_gain
 acceleration_limit_arm: 100.0
 jerk_limit_lower: 200.0  # rad/s^3, dynamic feedforward only
 jerk_limit_arm: 500.0
+# Velocity-gated smooth soft-deadband on post-gain acceleration (rad/s^2).
+# Suppresses sensor-noise motor buzz at rest (|v| ~ 0) while fading to 0.0
+# (100% full 0.25 inertial feedforward) once joint speed reaches 0.20 rad/s.
+acceleration_rest_deadband: 1.8
+acceleration_deadband_full_speed: 0.20
 # Optional 18-element overrides: torque_rate, acceleration_limit, jerk_limit.
