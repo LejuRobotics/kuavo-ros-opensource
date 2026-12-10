@@ -8,15 +8,16 @@ namespace velocity_ik {
 struct OrientationGuardSettings {
   bool enabled{true};
   // Exact identity (effective_error == er, weight_scale == 1.0) below this
-  // angle (~43.0 deg), so normal tracking and small-angle linearity tests are
+  // angle (~48.7 deg), so normal tracking and small-angle linearity tests are
   // bit-for-bit untouched.
   double linear_angle_rad{0.85};
   // C1-smooth tanh asymptote (~65.9 deg) bounding extreme orientation pull.
   double max_effective_angle_rad{1.15};
-  // Smooth taper approaching the +/-pi SO(3) antipodal branch cut so crossing
-  // 180 deg never causes an instantaneous +/-25 rad/s axis-flip slam.
-  double antipodal_start_rad{2.35};
-  double antipodal_end_rad{3.10};
+  // Smooth C1 taper to zero at the exact +/-pi SO(3) antipodal cut locus so
+  // crossing 180 deg never causes an axis-flip slam without creating a flat
+  // dead-zone below 180 deg during unlock or stationary recovery.
+  double antipodal_start_rad{2.45};
+  double antipodal_end_rad{3.14159265358979323846};
   // Position-first protection when a wrist joint (J5/J6/J7) is near its bound
   // and orientation remains unreachable (e.g. tilted controller against J7 stop).
   double wrist_bound_weight_start_rad{0.85};

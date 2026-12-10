@@ -14,3 +14,19 @@ def resolve_velocity_tcp_geometry(model_config, robot_version, explicit_length=N
             'robot_version': str(robot_version), 'source_segment': 'ArmLower origin -> HandPalm origin',
             'tcp_position': 'mapped Palm + rotated source_to_tcp translation',
             'calibration_status': 'EXPLICIT_CONFIGURATION_NOT_HARDWARE_CALIBRATION'}
+
+
+def resolve_legacy_mapping_shoulder_width(explicit_width=None):
+    """Resolve optional virtual half-shoulder width (m) for LEGACY_PALM_6D.
+
+    Returns a positive finite float when active, or None when unset or <= 0
+    (which keeps the physical URDF /quest3/shoulder_width unchanged).
+    """
+    if explicit_width is None or explicit_width == "":
+        return None
+    value = float(explicit_width)
+    if not math.isfinite(value):
+        raise ValueError("Velocity TCP mapping shoulder width must be finite")
+    if value <= 0.0:
+        return None
+    return value

@@ -166,6 +166,7 @@ class Quest3ArmInfoTransformer:
         self.base_shoulder_y_bias = 0.15
         self.base_shoulder_z_bias = 0.42
         self.shoulder_width = 0.15
+        self.tcp_mapping_shoulder_width = None
         self.head_body_pose = HeadBodyPose()
         # Add new variables for arm length measurement
         self.measure_arm_length = not self.velocity_ik_takeover
@@ -366,7 +367,13 @@ class Quest3ArmInfoTransformer:
                 # source calibration must use its explicit wrist contract.
                 if any(np.linalg.norm(x[side][:3, 3]) > 1e-12 for x in self.tcp_source_to_tcp.values()):
                     raise ValueError("MODEL_FOREARM_DIRECTION_6D requires zero source positional adapter")
-        elif self.tcp_geometry_mode != LEGACY:
+        elif self.tcp_geometry_mode == LEGACY:
+            if self.tcp_geometry_binding.get("mapping_shoulder_width_applied", False):
+                mapping_sw = float(self.tcp_geometry_binding["mapping_shoulder_width"])
+                if not np.isfinite(mapping_sw) or mapping_sw <= 0.0:
+                    raise ValueError("Velocity TCP mapping shoulder width must be finite and positive")
+                self.tcp_mapping_shoulder_width = mapping_sw
+        else:
             raise ValueError("Unsupported target geometry mode")
         inventory = dict(self.tcp_geometry_binding)
         inventory["source_to_tcp"] = {source: {side: T.tolist() for side, T in sides.items()}
@@ -400,6 +407,14 @@ class Quest3ArmInfoTransformer:
             print(f"get rosparams shoulder_width: {self.shoulder_width}")
         else:
             print("/quest3/shoulder_width not found")
+        if self.tcp_mapping_shoulder_width is not None:
+            rospy.loginfo(
+                "[Quest3 TCP] LEGACY_PALM_6D virtual mapping shoulder_width=%.4fm "
+                "(physical=%.4fm, inward shift=%.1fmm/side)",
+                self.tcp_mapping_shoulder_width,
+                float(self.shoulder_width),
+                (float(self.shoulder_width) - self.tcp_mapping_shoulder_width) * 1000.0,
+            )
         if rospy.has_param("/quest3/max_shoulder_angular_velocity"):
             self.max_shoulder_angular_velocity = rospy.get_param("/quest3/max_shoulder_angular_velocity")
             print(f"get rosparams max_shoulder_angular_velocity: {self.max_shoulder_angular_velocity}")
@@ -1377,14 +1392,23 @@ class Quest3ArmInfoTransformer:
         shoulder_relative = R_remove_chest_motion @ (T_wShoulder[:3, 3] - chest_position)
         elbow_relative = R_remove_chest_motion @ (T_wElbow[:3, 3] - chest_position)
         palm_relative = R_remove_chest_motion @ (T_wPalm[:3, 3] - chest_position)
+        geometry_mode = getattr(self, "tcp_geometry_mode", "LEGACY_PALM_6D")
+        mapping_sw_override = getattr(self, "tcp_mapping_shoulder_width", None)
+        if (geometry_mode == "LEGACY_PALM_6D"
+                and mapping_sw_override is not None
+                and np.isfinite(mapping_sw_override)
+                and mapping_sw_override > 0.0):
+            mapping_shoulder_width = float(mapping_sw_override)
+        else:
+            mapping_shoulder_width = float(self.shoulder_width)
         shoulder_anchor = np.array([
             bias_chest_to_base_link[0],
-            self.shoulder_width if side == "Left" else -self.shoulder_width,
+            mapping_shoulder_width if side == "Left" else -mapping_shoulder_width,
             bias_chest_to_base_link[2],
         ])
         upper_length = self.upper_arm_length
         forearm_length = self.tcp_forearm_retarget_length
-        if getattr(self, "tcp_geometry_mode", "LEGACY_PALM_6D") == "MODEL_FOREARM_DIRECTION_6D":
+        if geometry_mode == "MODEL_FOREARM_DIRECTION_6D":
             neutral = self.tcp_geometry_binding["neutral_robot_geometry"]
             shoulder_anchor = np.asarray(neutral["shoulder_positions"][side])
             upper_length = neutral["upper_arm_lengths"][side]
@@ -1751,8 +1775,16 @@ class Quest3ArmInfoTransformer:
             else:
                 self.right_hand_pose, self.right_elbow_pos = tcp_target, tcp_elbow_hint
             if self.vis_pub and tcp_target is not None:
+                marker_sw_override = getattr(self, "tcp_mapping_shoulder_width", None)
+                if (getattr(self, "tcp_geometry_mode", "LEGACY_PALM_6D") == "LEGACY_PALM_6D"
+                        and marker_sw_override is not None
+                        and np.isfinite(marker_sw_override)
+                        and marker_sw_override > 0.0):
+                    marker_shoulder_width = float(marker_sw_override)
+                else:
+                    marker_shoulder_width = float(self.shoulder_width)
                 shoulder = np.array([bias_chest_to_base_link[0],
-                    self.shoulder_width if side == "Left" else -self.shoulder_width,
+                    marker_shoulder_width if side == "Left" else -marker_shoulder_width,
                     bias_chest_to_base_link[2]])
                 if self.tcp_geometry_mode == "MODEL_FOREARM_DIRECTION_6D":
                     shoulder = np.asarray(self.tcp_geometry_binding["neutral_robot_geometry"]["shoulder_positions"][side])

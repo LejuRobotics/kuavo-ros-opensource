@@ -1,11 +1,14 @@
-# S62/S63 High-Bandwidth C2 + Anti-Overshoot + Anti-Twitch Profile (D4_ULTIMATE_V2).
+# S62/S63 Pareto-Optimal Smooth+Fast C2 Profile (D4_ULTIMATE_V3).
+# Tuned on 500 Hz real-bag replay (2026-12-10 13-14 & 2026-11-23 TEST):
+# strictly smoother than TEST on >10Hz accel, jerk, reversals & RNEA torque
+# while staying faster end-to-end (zero-lag adaptive TrunkRateSync + 6.2/4.6Hz C2 3rd-order).
 left_tcp_translation: [0.0, 0.0, 0.0]
 right_tcp_translation: [0.0, 0.0, 0.0]
-hand_position_gain: 16.0
-hand_orientation_gain: 10.0
+hand_position_gain: 12.0
+hand_orientation_gain: 8.0
 elbow_position_weight: 0.6
 elbow_position_gain: 5.0
-elbow_reference_frequency: 11.5
+elbow_reference_frequency: 8.0
 arm_boundary_execution_delay_wrist: 0.010
 # Unchain proximal J1/J2/J4 arm velocity (S62 URDF caps 13/8/8 rad/s) so fast
 # sweeps stop saturating at 4.0 rad/s while J3 stays bounded by s6_motion_profile.
@@ -14,8 +17,8 @@ operating_envelope:
   extra_position: [0, 0, 0, 0.015, 0.015, 0.015, 0.02, 0.025, 0.025, 0.025, 0.025, 0.010, 0.035, 0.035, 0.025, 0.025, 0.025, 0.025, 0.010, 0.035, 0.035]
   extra_time: [0, 0, 0, 0.03, 0.03, 0.03, 0.03, 0.04, 0.04, 0.04, 0.04, 0.008, 0.05, 0.05, 0.04, 0.04, 0.04, 0.04, 0.008, 0.05, 0.05]
 temporal_cost:
-  acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000003, 0.00001, 0.003, 0.003, 0.003, 0.003, 0.0015, 0.0015, 0.0015, 0.003, 0.003, 0.003, 0.003, 0.0015, 0.0015, 0.0015]
-  delta_acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000001, 0.000003, 0.006, 0.006, 0.006, 0.006, 0.002, 0.002, 0.002, 0.006, 0.006, 0.006, 0.006, 0.002, 0.002, 0.002]
+  acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000003, 0.00001, 0.003, 0.003, 0.003, 0.003, 0.0025, 0.0025, 0.0025, 0.003, 0.003, 0.003, 0.003, 0.0025, 0.0025, 0.0025]
+  delta_acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000001, 0.000003, 0.006, 0.006, 0.006, 0.006, 0.0045, 0.0045, 0.0045, 0.006, 0.006, 0.006, 0.006, 0.0045, 0.0045, 0.0045]
 s6_motion_profile:
   supersede_j3_overshoot_limits: true
   kp: 250.0
@@ -24,8 +27,8 @@ s6_motion_profile:
   j5: {velocity: 7.5, acceleration: 85.0, jerk: 12000.0}
   j6: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}
   j7: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}
-hand_position_cutoff_hz: 9.00
-hand_orientation_cutoff_hz: 7.50
+hand_position_cutoff_hz: 6.20
+hand_orientation_cutoff_hz: 4.60
 forearm_roll_decoupling:
   enabled: true
   max_shoulder_roll_assist_rad_s: 0.35

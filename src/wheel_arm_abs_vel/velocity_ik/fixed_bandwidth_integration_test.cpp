@@ -13,11 +13,11 @@ struct VelocityIkOfflineTest {
   return {.08*std::sin(2.*M_PI*.7*t),.08*2.*M_PI*.7*std::cos(2.*M_PI*.7*t)};
  }
  static void run(N& n) {
-  assert(std::abs(n.hand_position_cutoff_hz_-9.0)<1e-12 && std::abs(n.hand_orientation_cutoff_hz_-7.5)<1e-12);
+  assert(std::abs(n.hand_position_cutoff_hz_-6.2)<1e-12 && std::abs(n.hand_orientation_cutoff_hz_-4.6)<1e-12);
   assert(n.hand_position_filter_order_==3 && n.hand_orientation_filter_order_==3);
-  assert(n.hand_position_gain_==16. && n.hand_position_weight_==12.);
-  assert(n.hand_orientation_gain_==10. && n.hand_orientation_weight_==6.);
-  assert(std::abs(n.elbow_position_weight_-.6)<1e-12 && std::abs(n.elbow_reference_frequency_-11.5)<1e-12 && n.roll_settings_.enabled);
+  assert(n.hand_position_gain_==12. && n.hand_position_weight_==12.);
+  assert(n.hand_orientation_gain_==8. && n.hand_orientation_weight_==6.);
+  assert(std::abs(n.elbow_position_weight_-.6)<1e-12 && std::abs(n.elbow_reference_frequency_-8.0)<1e-12 && n.roll_settings_.enabled);
   assert(n.acquisition_linear_speed_==.4 && n.acquisition_angular_speed_==1.2);
   for(int arm=0;arm<2;++arm)assert(n.joint_jerk_limits_[n.armDecisionIndex(arm,3)]==25000.);
   Eigen::VectorXd q=n.preparation_position_;

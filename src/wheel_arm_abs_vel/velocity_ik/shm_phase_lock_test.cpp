@@ -102,6 +102,16 @@ int main() {
   ShmPhaseLock pll;
   assert(pll.update(2000000LL, 100000000LL, 50000000LL, 100000000LL) == 0);
   assert(!pll.locked());
+  // Frozen/stale publish timestamp while controller keeps ticking must NOT wind up freq_trim_ns_.
+  ShmPhaseLock pll_idle;
+  const int64_t t0 = 1000000000LL;
+  assert(pll_idle.update(2000000LL, t0, t0 - 1550000LL, t0) == 0);
+  for (int k = 1; k <= 50; ++k) {
+    const int64_t now = t0 + static_cast<int64_t>(k) * 2000000LL;
+    const int64_t trim = pll_idle.update(2000000LL, t0, now - 500000LL, now);
+    assert(trim == 0);
+  }
+  assert(!pll_idle.locked() && std::abs(pll_idle.freqTrimNs()) < 1e-9);
   // Disabled PLL always returns zero trim.
   ShmPhaseLock::Settings off; off.enabled = false;
   ShmPhaseLock pll_off(off);

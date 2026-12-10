@@ -228,5 +228,104 @@ class MappingTest(unittest.TestCase):
                 np.testing.assert_allclose(v, (position(shifted)-position(states))/dt, atol=1e-5, rtol=1e-5)
 
 
+    def test_legacy_mapping_shoulder_width_contract_and_isolation(self):
+        for version in ('62', '63'):
+            with self.subTest(version=version):
+                geom, _ = self.startup(version, {'~velocity_tcp_shoulder_width': .195})
+                self.assertEqual(geom['operation_mode'], LEGACY)
+                self.assertTrue(geom['mapping_shoulder_width_applied'])
+                self.assertAlmostEqual(geom['mapping_shoulder_width'], .195, 12)
+                # Physical URDF shoulder width remains intact for C++ alignment.
+                self.assertGreater(geom['neutral_robot_geometry']['shoulder_width'], .25)
+
+                disabled, _ = self.startup(version, {'~velocity_tcp_shoulder_width': 0.0})
+                self.assertFalse(disabled['mapping_shoulder_width_applied'])
+                self.assertNotIn('mapping_shoulder_width', disabled)
+
+                omitted, _ = self.startup(version)
+                self.assertFalse(omitted['mapping_shoulder_width_applied'])
+
+                for bad in (float('nan'), float('inf')):
+                    with self.assertRaisesRegex(ValueError, 'finite'):
+                        self.startup(version, {'~velocity_tcp_shoulder_width': bad})
+
+                mf_geom, _ = self.startup(version, {
+                    '~velocity_target_geometry_mode': MODEL_FOREARM,
+                    '~velocity_tcp_shoulder_width': .195})
+                self.assertFalse(mf_geom['mapping_shoulder_width_applied'])
+                self.assertAlmostEqual(mf_geom['ignored_legacy_shoulder_width'], .195, 12)
+
+    def test_legacy_mapping_shoulder_width_brings_hands_inward_without_affecting_model_forearm(self):
+        from skeleton_filter_alignment_test import mapper_class, make_mapper
+        cls = mapper_class(PACKAGE / 'scripts/tools/quest3_utils_velocity.py')
+        chest, shoulder, elbow, palm = [np.eye(4) for _ in range(4)]
+        shoulder[:3, 3] = [0., .17, 0.]
+        elbow[:3, 3] = [.20, .17, -.10]
+        palm[:3, 3] = [.42, .08, -.08]
+        rotation = exp_so3([.15, -.25, .10])
+
+        physical_sw = .2527
+        virtual_sw = .1950
+        expected_shift = physical_sw - virtual_sw
+        targets_phys, targets_virt = {}, {}
+        for side in ('Left', 'Right'):
+            base = make_mapper(cls)
+            base.shoulder_width = physical_sw
+            base.upper_arm_length = .2844
+            base.tcp_forearm_retarget_length = .45
+            base.tcp_geometry_mode = LEGACY
+            base.tcp_mapping_diagnostics = {}
+            base.is_hand_tracking = False
+            base.init_R_wC = np.eye(3)
+            base.tcp_source_to_tcp = {'controller': {side: np.eye(4)}}
+            t_phys, e_phys = base._compute_unified_tcp_target(
+                side, chest, shoulder, elbow, palm, None, rotation)
+
+            narrow = make_mapper(cls)
+            narrow.shoulder_width = physical_sw
+            narrow.tcp_mapping_shoulder_width = virtual_sw
+            narrow.upper_arm_length = .2844
+            narrow.tcp_forearm_retarget_length = .45
+            narrow.tcp_geometry_mode = LEGACY
+            narrow.tcp_mapping_diagnostics = {}
+            narrow.is_hand_tracking = False
+            narrow.init_R_wC = np.eye(3)
+            narrow.tcp_source_to_tcp = {'controller': {side: np.eye(4)}}
+            t_virt, e_virt = narrow._compute_unified_tcp_target(
+                side, chest, shoulder, elbow, palm, None, rotation)
+
+            sign = -1.0 if side == 'Left' else 1.0
+            delta = np.array([0.0, sign * expected_shift, 0.0])
+            np.testing.assert_allclose(t_virt[0] - t_phys[0], delta, atol=1e-12)
+            np.testing.assert_allclose(e_virt - e_phys, delta, atol=1e-12)
+            np.testing.assert_allclose(t_virt[1], t_phys[1], atol=1e-12)
+            targets_phys[side] = t_phys[0]
+            targets_virt[side] = t_virt[0]
+
+        dy_before = targets_phys['Left'][1] - targets_phys['Right'][1]
+        dy_after = targets_virt['Left'][1] - targets_virt['Right'][1]
+        self.assertAlmostEqual(dy_before - dy_after, 2.0 * expected_shift, 12)
+
+        # MODEL_FOREARM_DIRECTION_6D must remain completely unaffected even if
+        # tcp_mapping_shoulder_width is populated on the mapper instance.
+        geometry, _ = self.startup('62', {'~velocity_target_geometry_mode': MODEL_FOREARM})
+        for side in ('Left', 'Right'):
+            m1 = make_mapper(cls)
+            m2 = make_mapper(cls)
+            for m in (m1, m2):
+                m.tcp_geometry_mode = MODEL_FOREARM
+                m.tcp_geometry_binding = geometry
+                m.tcp_model_forearm = geometry['ik_model']['arms']
+                m.tcp_mapping_diagnostics = {}
+                m.is_hand_tracking = False
+                m.init_R_wC = np.eye(3)
+                m.tcp_source_to_tcp = {'controller': {side: np.eye(4)}}
+            m2.tcp_mapping_shoulder_width = .10
+            t1, e1 = m1._compute_unified_tcp_target(side, chest, shoulder, elbow, palm, None, rotation)
+            t2, e2 = m2._compute_unified_tcp_target(side, chest, shoulder, elbow, palm, None, rotation)
+            np.testing.assert_allclose(t1[0], t2[0], atol=1e-12)
+            np.testing.assert_allclose(e1, e2, atol=1e-12)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -155,6 +155,7 @@
   <arg name="temporal_cost_enabled" default="true" />
   <arg name="operating_diagnostics_enabled" default="true" />
   <arg name="velocity_target_geometry_mode" default="LEGACY_PALM_6D" />
+  <arg name="velocity_tcp_shoulder_width" default="0.195" doc="Virtual half-shoulder width (m) for LEGACY_PALM_6D mapping so hands can close cleanly when VR controllers touch; set &lt;= 0 to use physical URDF /quest3/shoulder_width." />
   <arg name="velocity_tcp_geometry_file" default="" />
   <arg name="enable_vr_ik_debug" default="false" />
   <arg name="wheel_ik" default="true" />
@@ -473,6 +474,7 @@
     <param name="vr_kalman_enabled" value="$(arg vr_kalman_enabled)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="velocity_target_geometry_mode" value="$(arg velocity_target_geometry_mode)" type="str" if="$(eval arg('teleop_mode') == 'absolute' and arg('velocity_tcp_geometry_file') == '')" />
     <param name="velocity_tcp_forearm_length" value="0.45" type="double" if="$(eval arg('velocity_tcp_geometry_file') == '')" />
+    <param name="velocity_tcp_shoulder_width" value="$(arg velocity_tcp_shoulder_width)" type="double" if="$(eval arg('teleop_mode') == 'absolute' and arg('velocity_tcp_geometry_file') == '')" />
     <param name="velocity_tcp_geometry_id" value="V$(arg robot_version)_CONFIGURED_FULL_FOREARM_0450_UNCALIBRATED_V1" type="str" if="$(eval arg('velocity_tcp_geometry_file') == '')" />
     <param name="use_incremental_hand_orientation" value="$(arg use_incremental_hand_orientation)" if="$(eval arg('teleop_mode') == 'incremental')" />
     <param name="hand_orientation_cutoff_hz" value="$(arg hand_orientation_cutoff_hz)" type="double" if="$(eval arg('teleop_mode') == 'incremental' and arg('hand_orientation_cutoff_hz') != '')" />

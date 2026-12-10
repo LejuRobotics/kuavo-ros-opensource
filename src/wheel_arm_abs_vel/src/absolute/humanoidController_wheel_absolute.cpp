@@ -323,7 +323,7 @@ namespace wheel_absolute_control
         mobile_manipulator::RneaSettings settings;
         ros::NodeHandle config("/dynamics/rnea");
         config.param<std::string>("mode", settings.mode, "full");
-        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 30.0);
+        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 12.0);
         config.param("dynamic_ramp_seconds", settings.dynamicRampSeconds, 0.2);
         config.param("acceleration_rest_deadband", settings.accelerationRestDeadband, 0.0);
         config.param("acceleration_deadband_full_speed", settings.accelerationDeadbandFullSpeed, 0.20);

@@ -5492,7 +5492,10 @@ if __name__ == "__main__":
         # complete 21-D Pinocchio model/FK lives in the C++ velocity-IK process;
         # constructing legacy ArmIk here delayed raw-input availability and
         # created an unnecessary second kinematic owner.
-        from tools.velocity_tcp_geometry import resolve_velocity_tcp_geometry
+        from tools.velocity_tcp_geometry import (
+            resolve_legacy_mapping_shoulder_width,
+            resolve_velocity_tcp_geometry,
+        )
         from tools.target_geometry_contract import model_geometry, LEGACY, WRIST, MODEL_FOREARM
         geometry_mode = rospy.get_param("~velocity_target_geometry_mode", LEGACY)
         if geometry_mode not in (LEGACY, WRIST, MODEL_FOREARM):
@@ -5501,6 +5504,7 @@ if __name__ == "__main__":
         # Default all wheel models to LEGACY_PALM_6D (0.45 m along elbow->palm)
         # for consistent bimanual hand closing; MODEL_FOREARM_DIRECTION_6D
         # remains available via explicit ~velocity_target_geometry_mode override.
+        raw_mapping_shoulder_width = rospy.get_param("~velocity_tcp_shoulder_width", None)
         if geometry_mode != MODEL_FOREARM:
             velocity_geometry.update(resolve_velocity_tcp_geometry(
                 model_config, robot_version,
@@ -5509,6 +5513,25 @@ if __name__ == "__main__":
             ))
             rospy.set_param("/quest3/teleop_tcp/forearm_retarget_length",
                             velocity_geometry["forearm_retarget_length"])
+        if geometry_mode == LEGACY:
+            # Keep /quest3/shoulder_width equal to the physical URDF anchor so
+            # C++ captureSessionTargetAlignment translates torso_from_source
+            # cleanly without canceling out the virtual mapping width.
+            mapping_shoulder_width = resolve_legacy_mapping_shoulder_width(raw_mapping_shoulder_width)
+            velocity_geometry["mapping_shoulder_width_applied"] = mapping_shoulder_width is not None
+            if mapping_shoulder_width is not None:
+                velocity_geometry["mapping_shoulder_width"] = mapping_shoulder_width
+        else:
+            velocity_geometry["mapping_shoulder_width_applied"] = False
+            if raw_mapping_shoulder_width is not None and raw_mapping_shoulder_width != "":
+                ignored_sw = resolve_legacy_mapping_shoulder_width(raw_mapping_shoulder_width)
+                if ignored_sw is not None:
+                    velocity_geometry["ignored_legacy_shoulder_width"] = ignored_sw
+                    rospy.logwarn(
+                        "Ignoring legacy velocity_tcp_shoulder_width=%s in %s; "
+                        "using physical shoulder geometry",
+                        ignored_sw, geometry_mode,
+                    )
         # Same velocity-only model selection as the Pinocchio node.
         actual_ik_model = model_file
         if neutral_robot_geometry is not None:
@@ -5563,6 +5586,11 @@ if __name__ == "__main__":
                 print(f"{side} URDF forearm_to_joint7: {length:.6f} m (rotating tool applied separately)")
         else:
             print(f"forearm_retarget_length: {velocity_geometry['forearm_retarget_length']:.3f} m")
+            if velocity_geometry.get("mapping_shoulder_width_applied", False):
+                print(
+                    f"mapping_shoulder_width: {velocity_geometry['mapping_shoulder_width']:.4f} m "
+                    f"(physical: {(neutral_robot_geometry or model_config).get('shoulder_width', 0.15):.4f} m)"
+                )
     else:
         # The legacy position-IK implementation remains available, but its
         # Drake modules are loaded only for that mode.  Velocity takeover must
