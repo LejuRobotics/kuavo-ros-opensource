@@ -203,6 +203,10 @@ armImpedance
     obsPitchClipDeg     40.0
     obsRollClipDeg      20.0
     obsYawClipDeg       20.0
+    ; 任一侧肩 roll 或 yaw 的实测偏角从 obsTurnFullDeg 的一半到满值时，逐渐收紧双肩 pitch 观测。
+    obsTurnFullDeg         18.0  ; 大转向完全生效的偏角（度）；<=0 时分别沿用 obsRollClipDeg / obsYawClipDeg
+    obsTurnForwardMinScale 0.65  ; 满幅 yaw 时先乘此比例，[0, 1]，1 关闭比例衰减
+    obsTurnPitchClipDeg    8.0   ; 满幅 roll 或 yaw 时的双肩 pitch 观测上限（±度，相对默认位）；<=0 关闭
     ; 肘关节观测限幅（度）：单独可调；<=0 时沿用 obsPitchClipDeg
     obsElbowClipDeg     0.0
     ; 锁死手腕开关：true=模式3阻抗不控制手腕，手腕三关节（l5/l6/l7 与 r5/r6/r7）目标固定默认位，

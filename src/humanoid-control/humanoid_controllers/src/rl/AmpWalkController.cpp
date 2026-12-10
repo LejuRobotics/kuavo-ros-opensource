@@ -8,6 +8,7 @@
 #include "kuavo_common/common/common.h"
 #include <ros/package.h>
 #include <std_msgs/Int32.h>
+#include <algorithm>
 #include <cmath>
 #include <thread>
 
@@ -716,6 +717,18 @@ namespace humanoid_controller
     const auto networkModelFile = pt.get<std::string>("networkModelFile");
     if (use_arm_angle_policy_)
     {
+      // Paused members can reload a config with arm replacement disabled or the section removed.
+      const auto turn_setting = [&](const char* key, double fallback) {
+        return arm_command_replacement_enabled ? pt.get<double>(key, fallback) : fallback;
+      };
+      arm_obs_turn_full_deg_ = turn_setting("armImpedance.obsTurnFullDeg", 0.0);
+      arm_obs_turn_pitch_clip_deg_ = turn_setting("armImpedance.obsTurnPitchClipDeg", 0.0);
+      arm_obs_turn_forward_min_scale_ = turn_setting("armImpedance.obsTurnForwardMinScale", 1.0);
+      if (!(arm_obs_turn_forward_min_scale_ >= 0.0 && arm_obs_turn_forward_min_scale_ <= 1.0))
+      {
+        ROS_WARN("[%s] armImpedance.obsTurnForwardMinScale must be in [0, 1], using 1.0", name_.c_str());
+        arm_obs_turn_forward_min_scale_ = 1.0;
+      }
       actionScaleTestRL_.tail(jointArmNum_).setZero();
       ROS_INFO("[%s] Angle-guided SOFT policy: %s", name_.c_str(), networkModelFile.c_str());
     }
@@ -1617,6 +1630,43 @@ namespace humanoid_controller
         const int idx = arm_start_idx + i;
         const double clip_rad = clip_deg * M_PI / 180.0;
         jointPos[idx] = std::max(-clip_rad, std::min(clip_rad, jointPos[idx]));
+      }
+    }
+
+    if (use_arm_angle_policy_ && (arm_obs_turn_forward_min_scale_ < 1.0 || arm_obs_turn_pitch_clip_deg_ > 0.0))
+    {
+      const int left_shoulder_pitch = jointNum_ + waistNum_;
+      const int right_shoulder_pitch = left_shoulder_pitch + jointArmNum_ / 2;
+      const auto turn_ratio = [&](int shoulder_axis, double clip_deg) {
+        double angle = 0.0;
+        for (int shoulder_pitch : {left_shoulder_pitch, right_shoulder_pitch})
+        {
+          const int index = shoulder_pitch + shoulder_axis;
+          const double offset = sensor_data.jointPos_[index] - active_default[index];
+          if (std::isfinite(offset))
+            angle = std::max(angle, std::abs(offset));
+          else
+            jointPos[index] = 0.0;  // 缺失的转向观测按中立位处理，另一侧仍可触发减速。
+        }
+        const double full_deg = arm_obs_turn_full_deg_ > 0.0 ? arm_obs_turn_full_deg_ : clip_deg;
+        if (full_deg <= 0.0)
+          return 0.0;
+        return std::clamp(2.0 * angle / angles::from_degrees(full_deg) - 1.0, 0.0, 1.0);
+      };
+      const double roll_turn = turn_ratio(1, arm_obs_roll_clip_deg_);
+      const double yaw_turn = turn_ratio(2, arm_obs_yaw_clip_deg_);
+      const double turn = std::max(roll_turn, yaw_turn);
+      const double forward_scale = 1.0 - (1.0 - arm_obs_turn_forward_min_scale_) * yaw_turn;
+      const double pitch_clip = angles::from_degrees(arm_obs_turn_pitch_clip_deg_);
+      for (int index : {left_shoulder_pitch, right_shoulder_pitch})
+      {
+        double& pitch = jointPos[index];
+        pitch *= forward_scale;
+        if (pitch_clip > 0.0)
+        {
+          const double limited = std::clamp(pitch, -pitch_clip, pitch_clip);
+          pitch = (1.0 - turn) * pitch + turn * limited;
+        }
       }
     }
 

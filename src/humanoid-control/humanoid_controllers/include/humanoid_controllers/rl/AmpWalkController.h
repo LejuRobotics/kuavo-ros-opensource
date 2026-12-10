@@ -281,6 +281,9 @@ namespace humanoid_controller
     double arm_obs_pitch_clip_deg_{0.0};                   ///< 喂给模型的手臂 pitch（肩/腕 pitch）角度限幅（armImpedance.obsPitchClipDeg，度；<=0 关闭）
     double arm_obs_roll_clip_deg_{0.0};                    ///< 左右肩 roll 的角度观测限幅（度；<=0 关闭）
     double arm_obs_yaw_clip_deg_{0.0};                     ///< 左右肩 yaw 的角度观测限幅（度；<=0 关闭）
+    double arm_obs_turn_forward_min_scale_{1.0};           ///< 肩 yaw 达到满幅转向阈值时，保留的肩 pitch 角度观测比例
+    double arm_obs_turn_full_deg_{0.0};                    ///< 肩 roll/yaw 完全触发前后向衰减的偏角（度；<=0 沿用各轴观测限幅）
+    double arm_obs_turn_pitch_clip_deg_{0.0};              ///< 大转向时双肩 pitch 相对默认位的观测限幅（度；<=0 关闭）
     double arm_obs_elbow_clip_deg_{0.0};                    ///< 喂给模型的肘关节角度限幅（armImpedance.obsElbowClipDeg，度；<=0 时沿用 obsPitchClipDeg）
     bool arm_impedance_lock_wrist_{true};                  ///< 阻抗模式（模式3）锁死手腕关节（armImpedance.lockWristJoints；true=手腕目标固定默认位，CSP+高增益锁定，不参与柔顺）
     double arm_impedance_handover_duration_{0.0};           ///< 退出阻抗时手臂（joint_q + kp/kd）过渡时长（armImpedance.handoverDuration；<=0 关闭）
