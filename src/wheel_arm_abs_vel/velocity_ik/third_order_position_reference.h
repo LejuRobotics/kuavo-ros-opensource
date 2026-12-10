@@ -12,7 +12,9 @@ inline double thirdOrderPositionNaturalHz(double cutoff) {
 inline void stepThirdOrderPosition(ContinuousVector& r,
                                   const Eigen::Vector3d& target,
                                   double dt,double cutoff) {
+  if(!target.allFinite())return;
   if(!r.valid)r.reset(target);
+  if(!std::isfinite(dt)||dt<=0.||!std::isfinite(cutoff)||cutoff<=0.)return;
   const double w=2.*3.14159265358979323846*thirdOrderPositionNaturalHz(cutoff);
   const Eigen::Vector3d A=r.p-target;
   const Eigen::Vector3d B=r.v+w*A;
@@ -32,11 +34,18 @@ inline void stepThirdOrderPosition(ContinuousVector& r,
 inline void stepThirdOrderRotation(ContinuousRotation& r,
                                    const Eigen::Quaterniond& target,
                                    double dt, double cutoff) {
+  if (!target.coeffs().allFinite() || target.squaredNorm() < 1e-24) return;
   if (!r.valid) r.reset(target);
+  if (!std::isfinite(dt) || dt <= 0. || !std::isfinite(cutoff) || cutoff <= 0.) return;
   const double w = 2. * 3.14159265358979323846 * thirdOrderPositionNaturalHz(cutoff);
+  if (w * dt > 30.) {
+    // exp(-30) < 1e-13: converged to machine precision; avoids unbounded RT substeps on huge dt.
+    r.reset(target);
+    return;
+  }
   const double w2 = w * w;
   const double w3 = w2 * w;
-  const int steps = std::max(1, int(std::ceil(dt / .0005)));
+  const int steps = std::clamp(int(std::ceil(dt / .0005)), 1, 400);
   const double h = dt / steps;
   for (int i = 0; i < steps; ++i) {
     const Eigen::Vector3d k1_q = r.v;

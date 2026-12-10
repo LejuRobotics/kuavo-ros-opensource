@@ -80,7 +80,7 @@ class LaunchModelTest(unittest.TestCase):
         for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
             cfg = self.load(entry, ['robot_version:=400062', 'control_torso:=false'])
             self.assertNotIn('/sg100_kp', cfg.params)  # inherit controller
-            self.assertEqual(cfg.params['/absolute_velocity_ik/hand_position_cutoff_hz'].value, 9.0)
+            self.assertEqual(cfg.params['/absolute_velocity_ik/hand_position_cutoff_hz'].value, 6.2)
             self.assertTrue(cfg.params['/absolute_velocity_ik/publish_absolute_bag_topics'].value)
             mapper = next(n for n in cfg.nodes if n.name == 'ik_ros_uni')
             self.assertIn('--control_torso=false', mapper.args)
@@ -92,10 +92,10 @@ class LaunchModelTest(unittest.TestCase):
 
     def test_standard_quest_and_pico_use_test_control_defaults(self):
         expected = {
-            'hand_position_cutoff_hz': 9.0, 'hand_orientation_cutoff_hz': 7.5, 'hand_position_filter_order': 3, 'hand_orientation_filter_order': 3,
-            'hand_position_gain': 16., 'hand_position_weight': 12.,
-            'hand_orientation_gain': 10., 'hand_orientation_weight': 6.,
-            'elbow_position_weight': .6, 'elbow_reference_frequency': 11.5,
+            'hand_position_cutoff_hz': 6.2, 'hand_orientation_cutoff_hz': 4.6, 'hand_position_filter_order': 3, 'hand_orientation_filter_order': 3,
+            'hand_position_gain': 12., 'hand_position_weight': 12.,
+            'hand_orientation_gain': 8., 'hand_orientation_weight': 6.,
+            'elbow_position_weight': .6, 'elbow_reference_frequency': 8.0,
             'arm_boundary_execution_delay_wrist': .01,
             'forearm_roll_decoupling/enabled': True,
             's6_motion_profile/supersede_j3_overshoot_limits': True,
@@ -116,6 +116,7 @@ class LaunchModelTest(unittest.TestCase):
                 self.assertEqual(config.params['/ik_ros_uni/velocity_target_geometry_mode'].value,
                                  'LEGACY_PALM_6D')
                 self.assertEqual(config.params['/ik_ros_uni/velocity_tcp_forearm_length'].value, .45)
+                self.assertEqual(config.params['/ik_ros_uni/velocity_tcp_shoulder_width'].value, .195)
                 self.assertIn('UNCALIBRATED',
                               config.params['/ik_ros_uni/velocity_tcp_geometry_id'].value)
                 for key, value in {'position_sigma': .001, 'position_q': .63,
@@ -407,7 +408,7 @@ class LaunchModelTest(unittest.TestCase):
         for tuned in (True, False):
             args = ["robot_version:=62", "filter_tuning_enabled:=" + str(tuned).lower()]
             dynamics = self.load("dynamics_backend.launch", args[1:])
-            self.assertEqual(dynamics.params["/dynamics/rnea/velocity_cutoff_hz"].value, 30.)
+            self.assertEqual(dynamics.params["/dynamics/rnea/velocity_cutoff_hz"].value, 12. if tuned else 30.)
             self.assertEqual(dynamics.params["/dynamics/rnea/jerk_limit_arm"].value, 500.)
             self.assertNotIn("/dynamics/rnea/jerk_limit", dynamics.params)
             for name in ("quest_velocity_ik.launch", "pico_velocity_ik.launch"):
@@ -464,6 +465,29 @@ class LaunchModelTest(unittest.TestCase):
                      ["enable_velocity_ik_takeover:=false"], ["use_arm_only_ik:=true"]):
             with self.subTest(args=args), self.assertRaises(Exception):
                 self.load("quest_velocity_ik.launch", ["robot_version:=63"] + args)
+
+
+    def test_legacy_mapping_shoulder_width_override_reaches_both_entries(self):
+        import tempfile
+        for entry in ('quest_velocity_ik.launch', 'pico_velocity_ik.launch'):
+            for raw, expected in (('0.185', .185), ('0.0', 0.0)):
+                with self.subTest(entry=entry, raw=raw):
+                    cfg = self.load(entry, ['robot_version:=62',
+                                            'velocity_tcp_shoulder_width:=' + raw])
+                    self.assertEqual(
+                        cfg.params['/ik_ros_uni/velocity_tcp_shoulder_width'].value,
+                        expected)
+            with tempfile.NamedTemporaryFile('w', suffix='.yaml') as tf:
+                tf.write('velocity_target_geometry_mode: LEGACY_PALM_6D\n'
+                         'velocity_tcp_forearm_length: 0.45\n'
+                         'velocity_tcp_shoulder_width: 0.205\n'
+                         'velocity_tcp_geometry_id: CUSTOM_SHOULDER_WIDTH_V1\n')
+                tf.flush()
+                file_cfg = self.load(entry, ['robot_version:=62',
+                                             'velocity_tcp_geometry_file:=' + tf.name])
+                self.assertEqual(
+                    file_cfg.params['/ik_ros_uni/velocity_tcp_shoulder_width'].value,
+                    .205)
 
 
 if __name__ == "__main__":

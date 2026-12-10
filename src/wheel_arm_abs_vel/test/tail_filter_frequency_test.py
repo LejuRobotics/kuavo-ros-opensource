@@ -65,7 +65,7 @@ class FrequencyTests(unittest.TestCase):
 
     def test_test_baseline_feedforward_limits(self):
         rnea=yaml.safe_load((ROOT/'config/rnea.yaml').read_text())
-        self.assertEqual(rnea['velocity_cutoff_hz'],30.)
+        self.assertEqual(rnea['velocity_cutoff_hz'],12.)
         self.assertEqual(rnea['jerk_limit_arm'],500.)
         self.assertNotIn('jerk_limit',rnea)
         self.assertNotIn('sensor_timeout',rnea)

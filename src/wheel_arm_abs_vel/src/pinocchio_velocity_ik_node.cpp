@@ -430,7 +430,7 @@ class PinocchioVelocityIk {
                   period_ns,
                   last_formal_publish_steady_ns_.load(std::memory_order_relaxed),
                   last_owner_feedback_steady_ns_.load(std::memory_order_relaxed),
-                  now_ns)
+                  velocity_ik_execution::executionSteadyNs())
             : 0LL;
         if (next_due_ns == 0) {
           next_due_ns = now_ns + period_ns;
@@ -4845,14 +4845,11 @@ class PinocchioVelocityIk {
         // weight, tucks the elbow backward before the hand can move. Admit
         // the hint only as the hand closes; farther away the 6-D hand task
         // owns the motion.
-        double elbow_admit = 1.0;
-        if (catchup_correction || acquisition_blend < 0.999) {
-          constexpr double kElbowHintFullMeters = 0.05;
-          constexpr double kElbowHintZeroMeters = 0.20;
-          elbow_admit = 1.0 - smoothStep01(
-              (ep.norm() - kElbowHintFullMeters) /
-              (kElbowHintZeroMeters - kElbowHintFullMeters));
-        }
+        constexpr double kElbowHintFullMeters = 0.05;
+        constexpr double kElbowHintZeroMeters = 0.20;
+        const double elbow_admit = 1.0 - smoothStep01(
+            (ep.norm() - kElbowHintFullMeters) /
+            (kElbowHintZeroMeters - kElbowHintFullMeters));
         addLeastSquaresCost(
             frameTranslationJacobianRelative(elbow_frame_names_.at(arm), torso_frame_name_),
             budget_twist((ff_scale * elbow_feedforward_scale_) * goal.elbow_linear_ff + bounded_correction(elbow_position_gain_ * ee,acquisition_linear_speed_),acquisition_linear_speed_),
@@ -6074,7 +6071,72 @@ class PinocchioVelocityIk {
             });
           }
           if (candidate.solver_valid) {
-            for (int i = 0; i < na; ++i) candidate.task_dq(active[i]) = va(i);
+            for (int i = 0; i < na; ++i) {
+              // Explicitly pinned joints (lo == hi, e.g. locked lower body during
+              // arm-only join or knee/leg lock) commit exact lo instead of ProxQP's
+              // ~1e-11 primal tolerance residual, preventing sub-limit drift.
+              candidate.task_dq(active[i]) = (lo(i) == hi(i)) ? lo(i) : va(i);
+            }
+            // Exact stationary-block safeguard: when the lower-body QP block is
+            // decoupled from the arm block, has zero gradient (stationary torso
+            // and zero prior velocity/accel), and x_lower = 0 is feasible for
+            // both box and torso constraints, x_lower = 0 is the unique global
+            // minimizer. Zeroing it eliminates ProxQP weakly-active-bound
+            // phantom dual residuals (~1e-7 rad/s on knee_joint=0 after Joining).
+            const int n_qp = static_cast<int>(ha.rows());
+            if (n_qp <= 32) {
+              bool is_lower[32]{};
+              int lower_count = 0;
+              for (int i = 0; i < na; ++i) {
+                if (isDecisionGroup(active[i], DofGroup::kLowerBody)) {
+                  is_lower[i] = true;
+                  ++lower_count;
+                }
+              }
+              if (lower_count > 0) {
+                bool lower_zero_optimal = true;
+                for (int li = 0; li < na && lower_zero_optimal; ++li) {
+                  if (!is_lower[li]) continue;
+                  if (std::abs(ga(li)) > 1.0e-12 || lo(li) > 0.0 || hi(li) < 0.0) {
+                    lower_zero_optimal = false;
+                    break;
+                  }
+                  for (int oi = 0; oi < n_qp; ++oi) {
+                    if (is_lower[oi]) continue;
+                    if (std::abs(ha(li, oi)) > 1.0e-12) {
+                      lower_zero_optimal = false;
+                      break;
+                    }
+                  }
+                }
+                for (int r = 0; r < aa.rows() && lower_zero_optimal; ++r) {
+                  bool touches_lower = false;
+                  for (int li = 0; li < na; ++li) {
+                    if (is_lower[li] && std::abs(aa(r, li)) > 1.0e-12) {
+                      touches_lower = true;
+                      break;
+                    }
+                  }
+                  if (!touches_lower) continue;
+                  if (constraint_lower(r) > 0.0 || constraint_upper(r) < 0.0) {
+                    lower_zero_optimal = false;
+                    break;
+                  }
+                  for (int oi = 0; oi < n_qp; ++oi) {
+                    if (is_lower[oi]) continue;
+                    if (std::abs(aa(r, oi)) > 1.0e-12) {
+                      lower_zero_optimal = false;
+                      break;
+                    }
+                  }
+                }
+                if (lower_zero_optimal) {
+                  for (int li = 0; li < na; ++li) {
+                    if (is_lower[li]) candidate.task_dq(active[li]) = 0.0;
+                  }
+                }
+              }
+            }
             candidate.primary_dq = candidate.task_dq;
             candidate.primary_task_jacobian.resize(hands_j.rows() + body_j.rows(), n);
             candidate.primary_task_jacobian.topRows(hands_j.rows()) = hands_j;
@@ -6832,6 +6894,9 @@ class PinocchioVelocityIk {
           for(auto& r:optical_position_activity_)r.reset();
           for(auto& r:optical_orientation_activity_)r.reset();
           for(auto& r:optical_elbow_activity_)r.reset();
+          for(auto& r:hand_reference_)r.a.setZero();
+          for(auto& r:hand_rotation_reference_)r.a.setZero();
+          for(auto& r:elbow_reference_)r.a.setZero();
           last_optical_shaper_source_=optical_hand;
         }
         const double position_cutoff_hz = optical_hand ?

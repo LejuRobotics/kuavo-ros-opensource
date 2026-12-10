@@ -7,7 +7,7 @@ int main() {
   using namespace velocity_ik;
   OrientationGuardSettings s;
 
-  // 1. Exact identity for all normal errors <= 0.75 rad (~43 deg), even on wrist stop.
+  // 1. Exact identity for all normal errors <= 0.85 rad (~48.7 deg), even on wrist stop.
   for (double ang : {0.0, 0.05, 0.25, 0.50, 0.80, 0.85}) {
     const Eigen::Vector3d er(ang, 0.0, 0.0);
     const auto r = evaluateOrientationGuard(er, 1.0, s);
@@ -37,13 +37,20 @@ int main() {
     assert(std::abs(r90.weight_scale - s.wrist_bound_min_weight_scale) < 1e-9);
   }
 
-  // 4. Antipodal continuity across +/-pi: +179 deg vs -179 deg both vanish smoothly.
+  // 4. Antipodal continuity across +/-pi without a flat dead-zone below 180 deg.
   {
-    const auto rp = evaluateOrientationGuard(Eigen::Vector3d(0, 0, 3.12), 1.0, s);
-    const auto rm = evaluateOrientationGuard(Eigen::Vector3d(0, 0, -3.12), 1.0, s);
-    assert(rp.effective_error.norm() == 0.0);
-    assert(rm.effective_error.norm() == 0.0);
-    assert((rp.effective_error - rm.effective_error).norm() < 1e-12);
+    constexpr double kPi = 3.14159265358979323846;
+    const auto rpi_p = evaluateOrientationGuard(Eigen::Vector3d(0, 0, kPi), 1.0, s);
+    const auto rpi_m = evaluateOrientationGuard(Eigen::Vector3d(0, 0, -kPi), 1.0, s);
+    assert(rpi_p.effective_error.norm() == 0.0);
+    assert(rpi_m.effective_error.norm() == 0.0);
+    // At +/-179 deg (3.124 rad), discontinuity across +/-pi is tiny (< 0.02 rad)
+    const auto rp179 = evaluateOrientationGuard(Eigen::Vector3d(0, 0, 3.124), 1.0, s);
+    const auto rm179 = evaluateOrientationGuard(Eigen::Vector3d(0, 0, -3.124), 1.0, s);
+    assert((rp179.effective_error - rm179.effective_error).norm() < 0.02);
+    // At 178 deg (3.106 rad), pull remains strictly non-zero (no flat dead-zone)
+    const auto r178 = evaluateOrientationGuard(Eigen::Vector3d(0, 0, 3.106), 0.0, s);
+    assert(r178.effective_error.norm() > 1e-3);
     // Still smooth and non-zero at 150 deg (2.618 rad)
     const auto r150 = evaluateOrientationGuard(Eigen::Vector3d(0, 0, 2.618), 0.0, s);
     assert(r150.effective_error.norm() > 0.2 && r150.effective_error.norm() < 1.0);

@@ -137,6 +137,21 @@ int main(int argc,char**argv) {
   const double rot_gain = std::sqrt(2. * energy / count) / 0.02;
   assert(std::abs(rot_gain - std::sqrt(.5)) < 0.015);
   rot.reset(goal); assert(rot.v.isZero() && rot.a.isZero());
-  std::cout<<"PASS third-order SO(3) rotation: no overshoot, double-cover, continuous accel, ZOH subdivision, SO(3) equivariance, 120Hz/500Hz cutoff gain="<<rot_gain
+  // Defensive edge cases: non-positive dt/cutoff leave state unchanged; huge dt snaps O(1).
+  {
+    ContinuousVector vp; vp.reset(Eigen::Vector3d(0., 0., 0.));
+    stepThirdOrderPosition(vp, Eigen::Vector3d(1., 2., 3.), 0., 5.5);
+    stepThirdOrderPosition(vp, Eigen::Vector3d(1., 2., 3.), -0.002, 5.5);
+    stepThirdOrderPosition(vp, Eigen::Vector3d(1., 2., 3.), 0.002, 0.);
+    assert(vp.p.isZero() && vp.v.isZero() && vp.a.isZero());
+    ContinuousRotation vr; vr.reset(Eigen::Quaterniond::Identity());
+    stepThirdOrderRotation(vr, goal, 0., 5.5);
+    stepThirdOrderRotation(vr, goal, -0.002, 5.5);
+    stepThirdOrderRotation(vr, goal, 0.002, 0.);
+    assert(fixedRotationError(vr.q, Eigen::Quaterniond::Identity()).norm() < 1e-12);
+    stepThirdOrderRotation(vr, goal, 5.0, 5.5);
+    assert(fixedRotationError(vr.q, goal).norm() < 1e-12 && vr.v.isZero() && vr.a.isZero());
+  }
+  std::cout<<"PASS third-order SO(3) rotation: no overshoot, double-cover, continuous accel, ZOH subdivision, SO(3) equivariance, defensive bounds, 120Hz/500Hz cutoff gain="<<rot_gain
            <<" accel_change_ratio="<<rot_peak_delta/rot2_peak_delta<<'\n';
 }

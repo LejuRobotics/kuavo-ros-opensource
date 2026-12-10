@@ -34,6 +34,7 @@ class ShmPhaseLock {
   void reset() {
     freq_trim_ns_ = 0.0;
     last_controller_ns_ = 0;
+    last_publish_ns_ = 0;
     last_phase_error_ns_ = 0;
     locked_ = false;
   }
@@ -45,16 +46,19 @@ class ShmPhaseLock {
       decay();
       return 0;
     }
-    const int64_t age_ns = now_ns - controller_ns;
-    if (age_ns < -period_ns || age_ns > settings_.max_feedback_age_ns) {
+    const int64_t ctrl_age_ns = now_ns - controller_ns;
+    const int64_t pub_age_ns = now_ns - publish_ns;
+    if (ctrl_age_ns < -period_ns || ctrl_age_ns > settings_.max_feedback_age_ns ||
+        pub_age_ns < -period_ns || pub_age_ns > settings_.max_feedback_age_ns) {
       decay();
       return 0;
     }
-    if (controller_ns == last_controller_ns_) {
-      // Same controller feedback sample; keep gentle frequency hold without re-integrating phase.
+    if (controller_ns == last_controller_ns_ || publish_ns == last_publish_ns_) {
+      // No new paired phase observation yet; keep gentle frequency hold without re-integrating.
       return clampTrim(static_cast<int64_t>(std::llround(freq_trim_ns_)), period_ns);
     }
     last_controller_ns_ = controller_ns;
+    last_publish_ns_ = publish_ns;
     const int64_t lead = std::clamp<int64_t>(settings_.target_lead_ns, 0LL, period_ns / 2);
     const int64_t desired_offset = period_ns - lead;
     int64_t diff = (publish_ns - controller_ns) - desired_offset;
@@ -90,6 +94,7 @@ class ShmPhaseLock {
   Settings settings_{};
   double freq_trim_ns_{0.0};
   int64_t last_controller_ns_{0};
+  int64_t last_publish_ns_{0};
   int64_t last_phase_error_ns_{0};
   bool locked_{false};
 };
