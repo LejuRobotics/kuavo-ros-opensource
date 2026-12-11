@@ -2012,18 +2012,69 @@ void Quest3IkIncrementalROS::invalidateLastPublishedArmTraj() {
   reseedPublishedArmSmoother_.store(false);
 }
 
+void Quest3IkIncrementalROS::loadArmJointVelocityLimits(const nlohmann::json& configJson) {
+  const int dof = jointStateSize_ > 0 ? jointStateSize_ : static_cast<int>(kIncrementalArmJointNames.size());
+  const double globalCap = std::max(maxJointVelocity_, 0.0);
+  armJointVelocityLimit_ = Eigen::VectorXd::Constant(dof, globalCap);
+
+  if (!configJson.contains("joint_velocity_limits") || !configJson["joint_velocity_limits"].is_array()) {
+    ROS_WARN("[Quest3IkIncrementalROS] joint_velocity_limits missing, arm velocity cap stays %.3f rad/s", globalCap);
+    return;
+  }
+
+  const auto& limits = configJson["joint_velocity_limits"];
+  const int numJoint = configJson.value("NUM_JOINT", static_cast<int>(limits.size()));
+  const int numArm = configJson.value("NUM_ARM_JOINT", dof);
+  const int numHead = configJson.value("NUM_HEAD_JOINT", 0);
+  const int armStart = numJoint - numHead - numArm;
+  if (numArm != dof || armStart < 0 || armStart + numArm > static_cast<int>(limits.size())) {
+    ROS_WARN(
+        "[Quest3IkIncrementalROS] cannot slice arm joint_velocity_limits (NUM_JOINT=%d NUM_ARM=%d NUM_HEAD=%d size=%zu dof=%d), keep %.3f rad/s",
+        numJoint, numArm, numHead, limits.size(), dof, globalCap);
+    return;
+  }
+
+  std::ostringstream logged;
+  logged << std::fixed << std::setprecision(1);
+  for (int i = 0; i < dof; ++i) {
+    const double jsonLimit = std::abs(limits[armStart + i].get<double>());
+    if (!std::isfinite(jsonLimit) || !(jsonLimit > 0.0)) {
+      continue;
+    }
+    armJointVelocityLimit_(i) = (globalCap > 0.0) ? std::min(jsonLimit, globalCap) : jsonLimit;
+    if (i > 0) {
+      logged << " ";
+    }
+    logged << armJointVelocityLimit_(i);
+  }
+  ROS_INFO("[Quest3IkIncrementalROS] arm joint velocity limits (rad/s): %s", logged.str().c_str());
+}
+
+double Quest3IkIncrementalROS::armJointVelocityLimit(int index) const {
+  if (index >= 0 && index < armJointVelocityLimit_.size()) {
+    const double limit = armJointVelocityLimit_(index);
+    if (std::isfinite(limit) && limit > 0.0) {
+      return limit;
+    }
+  }
+  return std::max(maxJointVelocity_, 0.0);
+}
+
 void Quest3IkIncrementalROS::initializeArmJointRuckigFilter() {
   const int dof = jointStateSize_ > 0 ? jointStateSize_ : 14;
   const double dt = 1.0 / std::max(publishRate_, 1.0);
   armJointRuckigFilterPtr_ = std::make_unique<ocs2::mobile_manipulator::KinemicLimitFilter>(dof, dt);
-  armJointRuckigFilterPtr_->setFirstOrderDerivativeLimit(Eigen::VectorXd::Constant(dof, maxJointVelocity_));
+  Eigen::VectorXd velLimit = armJointVelocityLimit_;
+  if (velLimit.size() != dof) {
+    velLimit = Eigen::VectorXd::Constant(dof, std::max(maxJointVelocity_, 0.0));
+  }
+  armJointRuckigFilterPtr_->setFirstOrderDerivativeLimit(velLimit);
   armJointRuckigFilterPtr_->setSecondOrderDerivativeLimit(Eigen::VectorXd::Constant(dof, jointSpaceAccLimit_));
   armJointRuckigFilterPtr_->setThirdOrderDerivativeLimit(Eigen::VectorXd::Constant(dof, jointSpaceJerkLimit_));
   const Eigen::VectorXd initial = (q_.size() == dof) ? q_ : Eigen::VectorXd::Zero(dof);
   armJointRuckigFilterPtr_->reset(initial);
-  ROS_INFO("[Quest3IkIncrementalROS] ArmJoint Ruckig dt=%.4f vel=%.3f acc=%.3f jerk=%.3f",
+  ROS_INFO("[Quest3IkIncrementalROS] ArmJoint Ruckig dt=%.4f acc=%.3f jerk=%.3f",
            dt,
-           maxJointVelocity_,
            jointSpaceAccLimit_,
            jointSpaceJerkLimit_);
 }
@@ -2056,8 +2107,8 @@ Eigen::VectorXd Quest3IkIncrementalROS::velocityFromPublishedArmPosition(
   }
 
   vel = (currentQ - previousQ) / dt;
-  const double vmax = std::max(maxJointVelocity_, 0.0);
   for (int i = 0; i < vel.size(); ++i) {
+    const double vmax = armJointVelocityLimit(i);
     if (!std::isfinite(vel(i))) {
       vel(i) = 0.0;
     } else if (vmax > 0.0) {
@@ -2121,11 +2172,11 @@ void Quest3IkIncrementalROS::smoothPublishedArmCommand(const Eigen::VectorXd& de
   const double wn = std::clamp(armTrajSmoothWn_, 1.0, 0.45 / dt);
   const double zeta = std::clamp(armTrajSmoothZeta_, 0.7, 1.5);
   const double amax = std::max(armTrajSmoothAccLimit_, 1.0);
-  const double vmax = std::max(maxJointVelocity_, 0.0);
 
   Eigen::VectorXd q = publishedArmQ_;
   Eigen::VectorXd v = publishedArmV_;
   for (Eigen::Index i = 0; i < n; ++i) {
+    const double vmax = armJointVelocityLimit(static_cast<int>(i));
     double acc = wn * wn * (desiredQ(i) - q(i)) - 2.0 * zeta * wn * v(i);
     acc = std::clamp(acc, -amax, amax);
     v(i) += acc * dt;
@@ -2322,7 +2373,7 @@ void Quest3IkIncrementalROS::publishJointStates() {
                                                 fhanRJoint_,
                                                 fhanH,
                                                 fhanH0,
-                                                maxJointVelocity_);
+                                                armJointVelocityLimit(i));
       }
     }
   }
@@ -2335,8 +2386,10 @@ void Quest3IkIncrementalROS::publishJointStates() {
     }
   }
   for (int i = 0; i < jointStateSize_; ++i) {
-    dq_(i) = dq_(i) > 18.0 ? 18.0 : dq_(i);
-    dq_(i) = dq_(i) < -18.0 ? -18.0 : dq_(i);
+    const double vmax = armJointVelocityLimit(i);
+    if (vmax > 0.0) {
+      dq_(i) = std::clamp(dq_(i), -vmax, vmax);
+    }
     clampArmJointCommand(i, q_(i), &dq_(i));
   }
 
@@ -3408,6 +3461,7 @@ void Quest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   PARAM_AND_PRINT_FLOAT(nodeHandle_, "/ik_ros_uni_cpp_node/quest3/fhan_r_joint", fhanRJoint_, 900.0, 1);
   PARAM_AND_PRINT_FLOAT(nodeHandle_, "/ik_ros_uni_cpp_node/quest3/fhan_kh0_joint", fhanKh0Joint_, 6.0, 1);
   PARAM_AND_PRINT_FLOAT(nodeHandle_, "/ik_ros_uni_cpp_node/quest3/max_joint_velocity", maxJointVelocity_, 30.0, 3);
+  loadArmJointVelocityLimits(configJson);
   PARAM_AND_PRINT_FLOAT(
       nodeHandle_, "/ik_ros_uni_cpp_node/quest3/joint_space_acc_limit", jointSpaceAccLimit_, 100.0, 1);
   PARAM_AND_PRINT_FLOAT(
