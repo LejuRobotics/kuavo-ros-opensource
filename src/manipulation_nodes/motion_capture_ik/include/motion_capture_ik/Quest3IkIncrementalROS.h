@@ -111,6 +111,9 @@ class Quest3IkIncrementalROS final : public ArmControlBaseROS {
   // 将位置裁到 URDF 限位；若提供速度，贴边时清掉朝限位外的速度
   void clampArmJointCommand(int index, double& position, double* velocity) const;
   void loadArmJointLimitsFromPlant(const drake::multibody::MultibodyPlant<double>& plant);
+  // 从 kuavo.json 的 joint_velocity_limits 取出手臂各关节速度上限，且不超过 max_joint_velocity
+  void loadArmJointVelocityLimits(const nlohmann::json& configJson);
+  double armJointVelocityLimit(int index) const;
 
   ros::Subscriber arm_ctrl_mode_vr_sub_;
   std::mutex wbcArmTrajectoryControlMutex_;
@@ -312,7 +315,8 @@ class Quest3IkIncrementalROS final : public ArmControlBaseROS {
   // 滤波参数
   double fhanRJoint_ = 900.0;      // 关节角度fhan滤波加速度约束参数
   double fhanKh0Joint_ = 6.0;      // 关节角度fhan滤波平滑系数
-  double maxJointVelocity_ = 1.0;  // 关节最大角速度限制（弧度/秒）
+  double maxJointVelocity_ = 1.0;  // 关节最大角速度限制（弧度/秒），同时作为各关节上限的全局封顶
+  Eigen::VectorXd armJointVelocityLimit_;  // 各手臂关节指令速度上限（弧度/秒）
   double lowpassDqAlpha_ = 0.9;    // lowpass_dq_低通滤波因子（历史值权重，新值权重为1-alpha）
   double jointSpaceAccLimit_ = 100.0;   // 与轮臂相同：关节 Ruckig 加速度约束
   double jointSpaceJerkLimit_ = 600.0;  // 与轮臂相同：关节 Ruckig 加加速度约束
