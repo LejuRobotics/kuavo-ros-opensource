@@ -276,3 +276,7 @@ bool[2] singularity_escape_constraint_active
 bool singularity_escape_constraint_fallback
 float64[2] sigma_min
 float64[6] task_error
+# Active waist workspace mode ("default", "extended", or "mechanical") and
+# whether the 4-D coupled torso workspace constraints are enabled in the QP.
+string waist_limit_mode
+bool torso_workspace_enabled

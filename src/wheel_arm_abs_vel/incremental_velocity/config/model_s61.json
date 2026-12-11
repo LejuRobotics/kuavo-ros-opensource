@@ -1,0 +1,21 @@
+{
+  "velocity_ik_urdf": "biped_s61/urdf/biped_s61.urdf",
+  "velocity_ik_fixed_joints": [
+    "wheel_left_front_joint",
+    "wheel_right_front_joint",
+    "wheel_left_behind_joint",
+    "wheel_right_behind_joint",
+    "zhead_1_joint",
+    "zhead_2_joint"
+  ],
+  "velocity_ik_position_limits": {
+    "knee_joint": [
+      0.0,
+      1.448
+    ],
+    "waist_pitch_joint": [
+      0.0,
+      0.9
+    ]
+  }
+}

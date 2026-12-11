@@ -109,7 +109,15 @@ class CompatTest(unittest.TestCase):
             R,t=pose(m.left_tcp_pose)
             return t+R@lever,R,m
         p0,_,_=step(1.,False)
-        p,_,_=step(1.01,True);np.testing.assert_allclose(p,p0)
+        # A stationary re-grip holds the wrist. A 3 mm translation releases it
+        # before testing the first subsequent rotation sample.
+        p,_,held=step(1.005,True)
+        self.assertTrue(held.clutch_hold[0])
+        np.testing.assert_allclose(p,p0)
+        bones[4][0][0,3] += .003
+        p,_,following=step(1.01,True)
+        self.assertFalse(following.clutch_hold[0])
+        np.testing.assert_allclose(p,p0)
         for k in range(1,20):
             bones[4][0][:3,:3]=exp_so3(np.array([0.,0.,k*.015]))
             p,R,m=step(1.01+.01*k,True)

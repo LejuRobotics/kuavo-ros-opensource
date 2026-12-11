@@ -1,0 +1,50 @@
+# S62/S63 Pareto-Optimal Smooth+Fast C2 Profile (D4_ULTIMATE_V3).
+# Tuned on 500 Hz real-bag replay (2026-12-10 13-14 & 2026-11-23 TEST):
+# strictly smoother than TEST on >10Hz accel, jerk, reversals & RNEA torque
+# while staying faster end-to-end (zero-lag adaptive TrunkRateSync + 6.2/4.6Hz C2 3rd-order).
+left_tcp_translation: [0.0, 0.0, 0.0]
+right_tcp_translation: [0.0, 0.0, 0.0]
+hand_position_gain: 12.0
+hand_orientation_gain: 8.0
+elbow_position_weight: 0.6
+elbow_position_gain: 5.0
+elbow_reference_frequency: 8.0
+arm_boundary_execution_delay_wrist: 0.010
+# Unchain proximal J1/J2/J4 arm velocity (S62 URDF caps 13/8/8 rad/s) so fast
+# sweeps stop saturating at 4.0 rad/s while J3 stays bounded by s6_motion_profile.
+joint_velocity_limits: [0.15, 0.15, 0.30, 0.30, 0.45, 0.80, 2.00, 5.5, 5.0, 4.0, 6.0, 8.0, 8.0, 8.0, 5.5, 5.0, 4.0, 6.0, 8.0, 8.0, 8.0]
+operating_envelope:
+  extra_position: [0, 0, 0, 0.015, 0.015, 0.015, 0.02, 0.025, 0.025, 0.025, 0.025, 0.010, 0.035, 0.035, 0.025, 0.025, 0.025, 0.025, 0.010, 0.035, 0.035]
+  extra_time: [0, 0, 0, 0.03, 0.03, 0.03, 0.03, 0.04, 0.04, 0.04, 0.04, 0.008, 0.05, 0.05, 0.04, 0.04, 0.04, 0.04, 0.008, 0.05, 0.05]
+temporal_cost:
+  acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000003, 0.00001, 0.003, 0.003, 0.003, 0.003, 0.0025, 0.0025, 0.0025, 0.003, 0.003, 0.003, 0.003, 0.0025, 0.0025, 0.0025]
+  delta_acceleration_weight: [0, 0, 0, 0.000001, 0.000001, 0.000001, 0.000003, 0.006, 0.006, 0.006, 0.006, 0.0045, 0.0045, 0.0045, 0.006, 0.006, 0.006, 0.006, 0.0045, 0.0045, 0.0045]
+s6_motion_profile:
+  supersede_j3_overshoot_limits: true
+  kp: 250.0
+  j3_kd: 30.0
+  j3: {velocity: 3.8, acceleration: 30.0, jerk: 6000.0}
+  j5: {velocity: 7.5, acceleration: 85.0, jerk: 12000.0}
+  j6: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}
+  j7: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}
+hand_position_cutoff_hz: 6.20
+hand_orientation_cutoff_hz: 4.60
+forearm_roll_decoupling:
+  enabled: true
+  max_shoulder_roll_assist_rad_s: 0.35
+  saturated_roll_weight_scale: 0.15
+  position_limit_roll_assist_scale: 0.0
+  excess_deadband_rad_s: 0.30
+  weight_transition_rad_s: 1.0
+  j5_allocation_weight: 4.0
+  wrist_pivot_proximal_weight: 2.5
+  wrist_pivot_radius_m: 0.13
+  wrist_pivot_onset_rad_s: 0.90
+  roll_pivot_radius_extension_m: 0.09
+  roll_catchup_j2_weight: 6.0
+  roll_catchup_onset_rad_s: 1.35
+  elbow_quiet_speed_onset_m_s: 0.16
+  elbow_quiet_speed_full_m_s: 0.32
+  elbow_quiet_error_onset_m: 0.030
+  elbow_quiet_error_full_m: 0.065
+arm_joint_regularization_scale: [1.0, 1.0, 1.0, 1.0, 0.50, 1.15, 1.0]

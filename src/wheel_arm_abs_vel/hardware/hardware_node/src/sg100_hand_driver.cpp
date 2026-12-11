@@ -31,6 +31,7 @@
  */
 
 #include "hardware_node/sg100_hand_driver.h"
+#include "motion_capture_ik/SG100RuntimeConfig.h"
 #include "hardware_node/sg100_command_encoding.h"
 
 #include "wheel_arm_abs_vel/sg100/SG100HandBridge.h"
@@ -369,7 +370,10 @@ int SG100HandROSNode::getHandJointsNum() const {
 void SG100HandROSNode::shutdown() {
     joint_limit_timer_.stop();
     gesture_.reset();
-    if (!is_running_ && !sdk_initialized_) return;
+    if (!is_running_ && !sdk_initialized_) {
+        HighlyDynamic::unlockSg100Config(angle_map_lock_fd_);
+        return;
+    }
 
     ROS_INFO("Shutting down SG100 Hand ROS Node...");
     is_running_ = false;
@@ -573,10 +577,14 @@ void SG100HandROSNode::applyPendingCommand() {
 bool SG100HandROSNode::initializeSDK() {
     const std::string base = getSg100ConfigSearchDir();
     if (base.empty()) { ROS_ERROR("SG100 config package unavailable"); return false; }
+    if (left_port_.empty() && right_port_.empty()) return true;
+    if (!HighlyDynamic::lockSg100Config(base, angle_map_lock_fd_) ||
+        !HighlyDynamic::updateSg100AngleMaps(HighlyDynamic::resolveSg100RobotUrdf(nh_), base,
+                                            !left_port_.empty(), !right_port_.empty())) {
+        return false;
+    }
     left_config_dir_ = base + "/left";
     right_config_dir_ = base + "/right";
-    auto& manager = SG100DeviceManager::Instance();
-    sdk_initialized_ = true; // Cleanup also covers partially initialized devices.
     for (unsigned side = 0; side < 2; ++side) {
         const auto& dir = side ? right_config_dir_ : left_config_dir_;
         const auto& port = side ? right_port_ : left_port_;
@@ -595,6 +603,14 @@ bool SG100HandROSNode::initializeSDK() {
             safety_[side].lower[i] = map[i].min_angle * static_cast<float>(kPi / 180.0);
             safety_[side].upper[i] = map[i].max_angle * static_cast<float>(kPi / 180.0);
         }
+    }
+
+    auto& manager = SG100DeviceManager::Instance();
+    sdk_initialized_ = true; // Cleanup also covers partially initialized devices.
+    for (unsigned side = 0; side < 2; ++side) {
+        const auto& dir = side ? right_config_dir_ : left_config_dir_;
+        const auto& port = side ? right_port_ : left_port_;
+        if (port.empty()) continue;
         const auto& name = side ? right_hand_name_ : left_hand_name_;
         if (!manager.AddDeviceByParams(name, port, baudrate_)) return false;
         SG100Device*& hand = side ? right_hand_ : left_hand_;
@@ -603,7 +619,8 @@ bool SG100HandROSNode::initializeSDK() {
         hand->SetConfigSearchDir(dir);
         const SG100AngleMapHand angle_hand =
             side ? SG100AngleMapHand::RIGHT : SG100AngleMapHand::LEFT;
-        if (!hand->SetAngleMapHand(angle_hand) || !hand->ValidateAngleMap()) {
+        if (!HighlyDynamic::activateSg100AngleMap(
+                *hand, dir + "/joint_angle_map.json", angle_hand, safety_[side])) {
             const SG100AngleMapStatus status = hand->GetAngleMapStatus();
             ROS_ERROR("SG100 %s angle map activation failed: %s",
                       side ? "right" : "left", status.error_message.c_str());
@@ -725,7 +742,8 @@ bool SG100HandROSNode::reconnectHand(unsigned side) {
         hand->SetConfigSearchDir(dir);
         const SG100AngleMapHand angle_hand =
             side ? SG100AngleMapHand::RIGHT : SG100AngleMapHand::LEFT;
-        if (!hand->SetAngleMapHand(angle_hand) || !hand->ValidateAngleMap()) {
+        if (!HighlyDynamic::activateSg100AngleMap(
+                *hand, dir + "/joint_angle_map.json", angle_hand, safety_[side])) {
             const SG100AngleMapStatus status = hand->GetAngleMapStatus();
             ROS_ERROR("SG100 %s reconnect angle map activation failed: %s",
                       side ? "right" : "left", status.error_message.c_str());
@@ -977,6 +995,7 @@ void SG100HandROSNode::shutdownSDK() {
     right_feedback_ready_ = false;
     sdk_initialized_ = false;
 
+    HighlyDynamic::unlockSg100Config(angle_map_lock_fd_);
     ROS_INFO("SG100 SDK shutdown complete");
 }
 

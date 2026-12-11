@@ -323,8 +323,10 @@ namespace wheel_absolute_control
         mobile_manipulator::RneaSettings settings;
         ros::NodeHandle config("/dynamics/rnea");
         config.param<std::string>("mode", settings.mode, "full");
-        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 30.0);
+        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 12.0);
         config.param("dynamic_ramp_seconds", settings.dynamicRampSeconds, 0.2);
+        config.param("acceleration_rest_deadband", settings.accelerationRestDeadband, 0.0);
+        config.param("acceleration_deadband_full_speed", settings.accelerationDeadbandFullSpeed, 0.20);
         vector_t limits = vector_t::Zero(lowJointNum_ + armNum_/2);
         loadData::loadEigenMatrix(taskFile, "torqueLimitsTask", limits);
         settings.torqueLimit.resize(manipulatorModelInfo_.armDim);
@@ -376,9 +378,9 @@ namespace wheel_absolute_control
     bool j3_profile = false;
     controllerNh_.param("/j3_overshoot_profile/enabled", j3_profile, false);
     if (j3_profile) {
-      double kp = 250., kd = 18.;
+      double kp = 250., kd = 30.;
       controllerNh_.param("/j3_overshoot_profile/kp", kp, 250.);
-      controllerNh_.param("/j3_overshoot_profile/j3_kd", kd, 18.);
+      controllerNh_.param("/j3_overshoot_profile/j3_kd", kd, 30.);
       if ((robotVersion_ != 62 && robotVersion_ != 63) || !std::isfinite(kp) || kp <= 0. || kp > 250. ||
           !std::isfinite(kd) || kd <= 0. || kd > 50.)
         throw std::runtime_error("Invalid S62/S63 J3 gain profile");

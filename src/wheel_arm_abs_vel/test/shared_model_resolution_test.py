@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT.parent/'kuavo_assets'
 WHEEL = ROOT.parent/'humanoid-wheel-control/humanoid_wheel_interface'
 
-OVERLAY_VERSIONS = (62, 63, 210062, 310062, 400062)
+OVERLAY_VERSIONS = (60, 61, 62, 63, 200062, 200063, 210062, 300062, 300063, 310062, 400062, 400063, 410062, 410063, 500062, 500063, 600062)
 SHARED_WITHOUT_OVERLAY = (60, 61, 200062, 300062, 400063, 410062, 410063)
 
 
@@ -58,6 +58,19 @@ class SharedModels(unittest.TestCase):
         for value in ('../63', 0, '63.0'):
             with self.subTest(version=value), self.assertRaises(ValueError):
                 resolve_model(value, ASSETS, WHEEL)
+
+    def test_legacy_drake_arm_urdf_is_never_read(self):
+        original = json.loads((ASSETS/'config/kuavo_v63/kuavo.json').read_text())
+        overlay = json.loads((ROOT/'config/model_s63.json').read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            (assets/'models').symlink_to(ASSETS/'models', target_is_directory=True)
+            path = assets/'config/kuavo_v63/kuavo.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(original, arm_urdf='biped_s63/urdf/drake/nonexistent_drake_arm.urdf')))
+            contract = resolve_model(63, assets, WHEEL, overlay)
+            self.assertEqual(contract['velocity_ik_urdf'], 'biped_s63/urdf/biped_s63.urdf')
+            self.assertEqual(contract['velocity_ik_position_limits'], overlay['velocity_ik_position_limits'])
 
     def test_missing_shared_assets_rejected(self):
         with self.assertRaises(FileNotFoundError):

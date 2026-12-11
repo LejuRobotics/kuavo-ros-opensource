@@ -46,6 +46,9 @@ geometry_msgs/Point[2] shoulder_position
 # and yaw do not consume lower-body workspace. Constraint order is [torso_x,
 # torso_z, knee+leg+waist_pitch, waist_yaw]. The last two values are angular
 # coordinates in radians; the first two are positions in metres.
+# When torso_workspace_enabled is false (waist_limit_mode == "mechanical"),
+# torso_constraint_value still reports the live feature while lower/upper
+# bounds and margins are set to NaN (not applicable).
 string torso_frame
 string torso_constraint_reference_frame
 geometry_msgs/Pose torso_pose
@@ -55,6 +58,8 @@ float64[4] torso_constraint_upper
 float64[4] torso_lower_margin
 float64[4] torso_upper_margin
 bool torso_constraints_valid
+string waist_limit_mode
+bool torso_workspace_enabled
 
 # Workspace projection. projection_distance_by_reserve is arm-major:
 # [left/reserve0..2, right/reserve0..2].

@@ -1,0 +1,61 @@
+{
+  "velocity_ik_urdf": "biped_s200062/urdf/biped_s200062.urdf",
+  "velocity_ik_fixed_joints": [
+    "wheel_left_front_joint",
+    "wheel_right_front_joint",
+    "wheel_left_behind_joint",
+    "wheel_right_behind_joint",
+    "zhead_1_joint",
+    "zhead_2_joint",
+    "l_f_bar_1_joint",
+    "l_f_bar_3_joint",
+    "l_b_bar_1_joint",
+    "l_b_bar_3_joint",
+    "r_f_bar_1_joint",
+    "r_f_bar_3_joint",
+    "r_b_bar_1_joint",
+    "r_b_bar_3_joint",
+    "l_f_bar_2_joint",
+    "l_f_finger_joint",
+    "l_f_bar_4_joint",
+    "l_b_bar_2_joint",
+    "l_b_finger_joint",
+    "l_b_bar_4_joint",
+    "r_f_bar_2_joint",
+    "r_f_finger_joint",
+    "r_f_bar_4_joint",
+    "r_b_bar_2_joint",
+    "r_b_finger_joint",
+    "r_b_bar_4_joint"
+  ],
+  "velocity_ik_position_limits": {
+    "knee_joint": [
+      0.0,
+      1.448
+    ],
+    "zarm_l1_joint": [
+      -2.4,
+      0.6
+    ],
+    "zarm_l2_joint": [
+      -0.349065850398866,
+      1.46
+    ],
+    "zarm_l3_joint": [
+      -1.48352986419518,
+      0.46
+    ],
+    "zarm_r1_joint": [
+      -2.4,
+      0.6
+    ],
+    "zarm_r2_joint": [
+      -1.46,
+      0.349065850398866
+    ],
+    "zarm_r3_joint": [
+      -0.46,
+      1.48352986419518
+    ]
+  }
+}

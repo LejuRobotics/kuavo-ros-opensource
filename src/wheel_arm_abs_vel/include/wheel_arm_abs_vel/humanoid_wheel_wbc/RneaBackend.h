@@ -13,6 +13,11 @@ struct RneaSettings {
   vector_t torqueLimit, torqueRateLimit, accelerationLimit, jerkLimit;
   double velocityCutoffHz = 30.0;
   double dynamicRampSeconds = 0.2;
+  // Optional velocity-gated smooth soft-deadband on post-gain acceleration
+  // feedforward (rad/s^2 at rest, faded via C1 smoothstep to 0 at
+  // |v_ref| >= accelerationDeadbandFullSpeed). Default 0.0 disables deadband.
+  double accelerationRestDeadband = 0.0;
+  double accelerationDeadbandFullSpeed = 0.20;
 };
 
 // Fixed planar base, free-space rigid-body feedforward. No WBC/QP dependency.

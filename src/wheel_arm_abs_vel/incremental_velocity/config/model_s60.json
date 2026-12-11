@@ -1,0 +1,49 @@
+{
+  "velocity_ik_urdf": "biped_s60/urdf/biped_s60.urdf",
+  "velocity_ik_fixed_joints": [
+    "LF_wheel_yaw_joint",
+    "LF_wheel_pitch_joint",
+    "RF_wheel_yaw_joint",
+    "RF_wheel_pitch_joint",
+    "LB_wheel_yaw_joint",
+    "LB_wheel_pitch_joint",
+    "RB_wheel_yaw_joint",
+    "RB_wheel_pitch_joint",
+    "zhead_1_joint",
+    "zhead_2_joint"
+  ],
+  "velocity_ik_position_limits": {
+    "knee_joint": [
+      0.0,
+      1.448
+    ],
+    "waist_pitch_joint": [
+      0.0,
+      0.9
+    ],
+    "zarm_l1_joint": [
+      -2.4,
+      0.6
+    ],
+    "zarm_l2_joint": [
+      -0.349065850398866,
+      1.46
+    ],
+    "zarm_l3_joint": [
+      -1.48352986419518,
+      0.46
+    ],
+    "zarm_r1_joint": [
+      -2.4,
+      0.6
+    ],
+    "zarm_r2_joint": [
+      -1.46,
+      0.349065850398866
+    ],
+    "zarm_r3_joint": [
+      -0.46,
+      1.48352986419518
+    ]
+  }
+}

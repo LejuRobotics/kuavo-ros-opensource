@@ -55,15 +55,32 @@ with tempfile.TemporaryDirectory(prefix='torso-regression-') as tmp:
             os.environ.update(ROS_MASTER_URI=env['ROS_MASTER_URI'], ROS_HOME=tmp, ROS_IP='127.0.0.1')
             os.environ.pop('ROS_HOSTNAME', None)
             import roslaunch.config
+            launch_args = ['robot_version:=' + model]
+            waist_mode_scenarios = {
+                'waist_limit_default': 'default',
+                'waist_limit_extended': 'extended',
+                'waist_limit_mechanical': 'mechanical',
+            }
+            if scenario in waist_mode_scenarios:
+                launch_args.append('waist_limit_mode:=' + waist_mode_scenarios[scenario])
             config = roslaunch.config.load_config_default(
                 [(str(package / 'launch/quest_velocity_ik.launch'),
-                  ['robot_version:=' + model])], None, verbose=False)
+                  launch_args)], None, verbose=False)
+            full_launch_scenarios = (
+                'follow_entry', 'xa_torso_handoff', 'xa_close_return',
+                'bag_replay', 'tracking_lag', 'knee_leg_lock',
+                'waist_limit_default', 'waist_limit_extended',
+                'waist_limit_mechanical', 'waist_limit_invalid',
+            )
             for key, param in config.params.items():
-                if scenario not in ('follow_entry', 'xa_torso_handoff', 'xa_close_return', 'bag_replay', 'tracking_lag', 'knee_leg_lock') and key != '/whole_body_velocity_ik/model_contract_json':
+                if scenario not in full_launch_scenarios and key != '/whole_body_velocity_ik/model_contract_json':
                     continue
                 if key.startswith('/absolute_velocity_ik/'):
                     key = '/torso_permission_test/' + key.split('/', 2)[2]
                 client.setParam('/follow_entry_fixture', key, param.value)
+            if scenario == 'waist_limit_invalid':
+                client.setParam('/follow_entry_fixture',
+                                '/torso_permission_test/waist_limit_mode', 'invalid_mode')
             if scenario == 'follow_entry':
                 # Exercise the joint-interpolation path with the shared unlock planner disabled.
                 client.setParam('/follow_entry_fixture', '/torso_permission_test/unlock_transition_enabled', False)

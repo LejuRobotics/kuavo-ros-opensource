@@ -1,0 +1,8 @@
+# S62/S63 Elbow-Sync Stage 2 (D4) motion profile.
+supersede_j3_overshoot_limits: true
+kp: 250.0
+j3_kd: 18.0
+j3: {velocity: 4.0, acceleration: 45.0, jerk: 8000.0}
+j5: {velocity: 7.5, acceleration: 85.0, jerk: 12000.0}
+j6: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}
+j7: {velocity: 5.5, acceleration: 55.0, jerk: 6000.0}

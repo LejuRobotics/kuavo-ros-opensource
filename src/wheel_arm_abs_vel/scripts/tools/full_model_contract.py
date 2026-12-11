@@ -103,21 +103,9 @@ def resolve_model(version, assets, wheel_interface, overlay=None):
             not isinstance(shoulders, list) or len(shoulders) != 2 or
             any(not isinstance(n, str) or n not in links for n in frames + shoulders)):
         raise ValueError(f'robot {version}: IK/shoulder frames are missing from the full URDF')
-    # Retain narrower limits from this version's legacy arm model; never borrow
-    # another model's limits or silently widen its historical control domain.
+    # Operational caps are explicit JSON configuration. Only the canonical
+    # complete URDF is read; legacy Drake arm URDFs must not influence runtime.
     limits = {}
-    legacy_path = config.get('arm_urdf')
-    if legacy_path:
-        legacy = {j.get('name'): j for j in ET.parse(assets/'models'/legacy_path).getroot().findall('joint')}
-        for name in sorted(CONTROL_JOINTS):
-            current = bounds(joints[name])
-            if name in legacy:
-                old = bounds(legacy[name])
-                intersection = [max(current[0], old[0]), min(current[1], old[1])]
-                if intersection[0] >= intersection[1]:
-                    raise ValueError(f'robot {version}: empty legacy/full joint range for {name}')
-                if intersection != current:
-                    limits[name] = intersection
     explicit_limits = config.get('velocity_ik_position_limits', {})
     if not isinstance(explicit_limits, dict):
         raise ValueError('velocity_ik_position_limits must be an object')
