@@ -110,11 +110,137 @@ void assignIncreasingId(It firstIt, It lastIt, int startId = 0) {
 /******************************************************************************************************/
 /******************************************************************************************************/
 /******************************************************************************************************/
+bool MobileManipulatorDummyVisualization::loadUrdfModelFromXmlOrFile(
+    const std::string& preferredUrdfFile,
+    const std::function<bool(const std::string&, std::string&)>& getStringParam,
+    const std::vector<std::string>& requiredJoints,
+    urdf::Model& model,
+    std::string& resolvedUrdfFile,
+    std::string& loadedSource) {
+  auto findMissingJoints = [](const urdf::Model& urdfModel, const std::vector<std::string>& joints) {
+    std::vector<std::string> missing;
+    for (const auto& jointName : joints) {
+      if (!urdfModel.getJoint(jointName)) {
+        missing.push_back(jointName);
+      }
+    }
+    return missing;
+  };
+
+  auto formatMissingJoints = [](const std::vector<std::string>& missing) {
+    std::string joined;
+    constexpr size_t kMaxListed = 5;
+    const size_t count = std::min(missing.size(), kMaxListed);
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        joined += ", ";
+      }
+      joined += missing[i];
+    }
+    if (missing.size() > kMaxListed) {
+      joined += ", ...";
+    }
+    return joined;
+  };
+
+  resolvedUrdfFile = preferredUrdfFile;
+  if (resolvedUrdfFile.empty() && getStringParam) {
+    if (!getStringParam("/urdfFile", resolvedUrdfFile)) {
+      getStringParam("urdfFile", resolvedUrdfFile);
+    }
+  }
+
+  urdf::Model fallbackModel;
+  std::string fallbackSource;
+  std::vector<std::string> fallbackMissing;
+  bool hasFallback = false;
+
+  auto tryAcceptCandidate = [&](const urdf::Model& candidate, const std::string& source) {
+    const auto missing = findMissingJoints(candidate, requiredJoints);
+    if (missing.empty()) {
+      model = candidate;
+      loadedSource = source;
+      ROS_INFO("[MobileManipulatorVisualization] Loaded URDF for TF publisher from %s (model: %s)",
+               loadedSource.c_str(), model.getName().c_str());
+      return true;
+    }
+    ROS_WARN("[MobileManipulatorVisualization] URDF from %s is missing %zu required model joint(s) (%s)",
+             source.c_str(), missing.size(), formatMissingJoints(missing).c_str());
+    if (!hasFallback) {
+      fallbackModel = candidate;
+      fallbackSource = source;
+      fallbackMissing = missing;
+      hasFallback = true;
+    }
+    return false;
+  };
+
+  if (!resolvedUrdfFile.empty()) {
+    urdf::Model fileModel;
+    if (fileModel.initFile(resolvedUrdfFile)) {
+      if (tryAcceptCandidate(fileModel, "file:" + resolvedUrdfFile)) {
+        return true;
+      }
+    } else {
+      ROS_WARN("[MobileManipulatorVisualization] Failed to load URDF from file '%s', falling back to ROS param.",
+               resolvedUrdfFile.c_str());
+    }
+  }
+
+  if (getStringParam) {
+    for (const char* paramName : {"humanoid_description", "robot_description"}) {
+      std::string urdfXml;
+      if (getStringParam(paramName, urdfXml) && !urdfXml.empty()) {
+        urdf::Model paramModel;
+        if (paramModel.initString(urdfXml)) {
+          if (tryAcceptCandidate(paramModel, std::string("param:") + paramName)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  if (hasFallback) {
+    model = fallbackModel;
+    loadedSource = fallbackSource;
+    ROS_ERROR("[MobileManipulatorVisualization] Using incomplete URDF from %s (missing %zu required joint(s): %s); TF chain may be broken.",
+              loadedSource.c_str(), fallbackMissing.size(), formatMissingJoints(fallbackMissing).c_str());
+    return true;
+  }
+
+  loadedSource.clear();
+  ROS_ERROR("[MobileManipulatorVisualization] URDF model load was NOT successful (tried file '%s', humanoid_description, robot_description)",
+            resolvedUrdfFile.c_str());
+  return false;
+}
+
+bool MobileManipulatorDummyVisualization::loadUrdfModel(const ros::NodeHandle& nodeHandle,
+                                                        const std::string& preferredUrdfFile,
+                                                        const std::vector<std::string>& requiredJoints,
+                                                        urdf::Model& model,
+                                                        std::string& resolvedUrdfFile,
+                                                        std::string& loadedSource) {
+  auto rosParamGetter = [&nodeHandle](const std::string& name, std::string& out) -> bool {
+    if (!name.empty() && name[0] == '/') {
+      return nodeHandle.getParam(name, out);
+    }
+    std::string fullParam;
+    if (nodeHandle.searchParam(name, fullParam)) {
+      return nodeHandle.getParam(fullParam, out);
+    }
+    return nodeHandle.getParam(name, out);
+  };
+  return loadUrdfModelFromXmlOrFile(preferredUrdfFile, rosParamGetter, requiredJoints, model, resolvedUrdfFile, loadedSource);
+}
+
 void MobileManipulatorDummyVisualization::launchVisualizerNode(ros::NodeHandle& nodeHandle) {
-  // load a kdl-tree from the urdf robot description and initialize the robot state publisher
-  const std::string urdfName = "robot_description";
+  // load a kdl-tree from the authoritative local urdf file (falling back to ROS params only if needed)
+  // and initialize the robot state publisher
   urdf::Model model;
-  if (!model.initParam(urdfName)) {
+  std::string urdfFile;
+  std::string loadedUrdfSource;
+  if (!loadUrdfModel(nodeHandle, urdfFile_, modelInfo_.dofNames, model, urdfFile, loadedUrdfSource)) {
     ROS_ERROR("URDF model load was NOT successful");
   }
   const auto leftBar4Joint = model.getJoint("l_f_bar_4_joint");
@@ -192,8 +318,10 @@ void MobileManipulatorDummyVisualization::launchVisualizerNode(ros::NodeHandle& 
   //   eePredictedFrameNames_[i] = "ee_predicted_" + modelInfo_.eeFrames[i];
   // }
   // Get ROS parameter
-  std::string urdfFile, taskFile;
-  nodeHandle.getParam("/urdfFile", urdfFile);
+  std::string taskFile;
+  if (urdfFile.empty()) {
+    nodeHandle.getParam("/urdfFile", urdfFile);
+  }
   nodeHandle.getParam("/taskFile", taskFile);
   // read manipulator type
   ManipulatorModelType modelType = mobile_manipulator::loadManipulatorType(taskFile, "model_information.manipulatorModelType");
