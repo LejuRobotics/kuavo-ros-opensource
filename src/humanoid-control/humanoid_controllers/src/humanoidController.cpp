@@ -1570,6 +1570,21 @@ namespace humanoid_controller
       
       armEefWbcPosePublisher_ = controllerNh_.advertise<std_msgs::Float64MultiArray>("/humanoid_controller/wbc_arm_eef_pose", 10, true);
 
+      // 双手末端 FK 话题：/sensors_data_raw/ee_fk/<末端帧名>
+      {
+        const auto& modelSettings = HumanoidInterface_->modelSettings();
+        handFkFrameNames_ = modelSettings.info.eeFrame;
+        if (handFkFrameNames_.empty())
+          handFkFrameNames_ = modelSettings.contactNames6DoF;
+        if (!modelSettings.info.baseFrame.empty())
+          handFkBaseFrame_ = modelSettings.info.baseFrame;
+        handFkPubs_.resize(handFkFrameNames_.size());
+        for (size_t i = 0; i < handFkFrameNames_.size(); ++i) {
+          handFkPubs_[i] = controllerNh_.advertise<geometry_msgs::PoseStamped>(
+              "/sensors_data_raw/ee_fk/" + handFkFrameNames_[i], 10);
+        }
+      }
+
       standUpCompletePub_ = controllerNh_.advertise<std_msgs::Int8>("/bot_stand_up_complete", 10);
       
       enable_mpc_sub_ = controllerNh_.subscribe("/enable_mpc_flag", 10, &humanoidController::getEnableMpcFlagCallback, this);
@@ -6146,7 +6161,77 @@ void humanoidController::fillHeadJointCmd(kuavo_msgs::jointCmd& msg, int head_st
       setRobotState(measuredRbdStateReal_);
       ros_logger_->publishVector("/state_estimate/measuredRbdStateReal", measuredRbdStateReal_);
 
+      // 对 /sensors_data_raw 读回的关节角做双手末端 FK，发布到 /sensors_data_raw/ee_fk/
+      publishHandEndEffectorFK();
+
       // std::cout << "jointPosWBC_:" << jointPosWBC_.transpose() << std::endl;
+    }
+  }
+
+  // 用 WBC 全关节模型（jointNamesReal）对实测关节角做双手末端 FK，并发布 PoseStamped：
+  //   /sensors_data_raw/ee_fk/zarm_l7_end_effector
+  //   /sensors_data_raw/ee_fk/zarm_r7_end_effector
+  // 浮动基位置/姿态置零后再变到 base_link，得到与轮臂相同的纯关节 FK。
+  void humanoidController::publishHandEndEffectorFK()
+  {
+    if (!pinocchioInterfaceWBCPtr_ || handFkPubs_.empty() || handFkFrameNames_.size() != handFkPubs_.size())
+      return;
+
+    const auto& info = centroidalModelInfoWBC_;
+    if (jointPosWBC_.size() < static_cast<Eigen::Index>(info.actuatedDofNum))
+    {
+      ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] jointPosWBC_ size %ld < actuatedDofNum %zu",
+                        static_cast<long>(jointPosWBC_.size()), info.actuatedDofNum);
+      return;
+    }
+    if (!jointPosWBC_.head(info.actuatedDofNum).allFinite())
+      return;
+
+    const auto& model = pinocchioInterfaceWBCPtr_->getModel();
+    auto& data = pinocchioInterfaceWBCPtr_->getData();
+    if (static_cast<size_t>(model.nq) != info.generalizedCoordinatesNum ||
+        info.generalizedCoordinatesNum < info.actuatedDofNum)
+    {
+      ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] model.nq %d != generalizedCoordinatesNum %zu",
+                        static_cast<int>(model.nq), info.generalizedCoordinatesNum);
+      return;
+    }
+
+    vector_t q = vector_t::Zero(model.nq);
+    q.tail(info.actuatedDofNum) = jointPosWBC_.head(info.actuatedDofNum);
+    pinocchio::framesForwardKinematics(model, data, q);
+
+    const int baseFrameId = model.getFrameId(handFkBaseFrame_);
+    if (baseFrameId < 0 || static_cast<size_t>(baseFrameId) >= model.frames.size()) {
+      ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] baseFrame %s not found in model",
+                        handFkBaseFrame_.c_str());
+      return;
+    }
+    const pinocchio::SE3 basePose = data.oMf[baseFrameId];
+    const ros::Time stamp = ros::Time::now();
+
+    for (size_t i = 0; i < handFkFrameNames_.size(); ++i)
+    {
+      const auto& eeFrame = handFkFrameNames_[i];
+      const int eeFrameId = model.getFrameId(eeFrame);
+      if (eeFrameId < 0 || static_cast<size_t>(eeFrameId) >= model.frames.size()) {
+        ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] eeFrame %s not found in model", eeFrame.c_str());
+        continue;
+      }
+      const pinocchio::SE3 eeInBase = basePose.inverse() * data.oMf[eeFrameId];
+
+      geometry_msgs::PoseStamped msg;
+      msg.header.stamp = stamp;
+      msg.header.frame_id = handFkBaseFrame_;
+      msg.pose.position.x = eeInBase.translation()[0];
+      msg.pose.position.y = eeInBase.translation()[1];
+      msg.pose.position.z = eeInBase.translation()[2];
+      const Eigen::Quaterniond quat(eeInBase.rotation());
+      msg.pose.orientation.x = quat.x();
+      msg.pose.orientation.y = quat.y();
+      msg.pose.orientation.z = quat.z();
+      msg.pose.orientation.w = quat.w();
+      handFkPubs_[i].publish(msg);
     }
   }
 
