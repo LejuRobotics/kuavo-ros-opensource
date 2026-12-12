@@ -83,6 +83,8 @@ class HumanoidWheelInterface final : public RobotInterface {
 
   const ManipulatorModelInfo& getManipulatorModelInfo() const { return manipulatorModelInfo_; }
 
+  const std::string& getUrdfFile() const { return urdfFile_; }
+
  private:
   std::unique_ptr<StateInputCost> getBaseStateInputCost(const std::string& taskFile);
   std::unique_ptr<StateCost> getEndEffectorConstraint(const PinocchioInterface& pinocchioInterface, const std::string& taskFile,
@@ -127,6 +129,7 @@ class HumanoidWheelInterface final : public RobotInterface {
 
   std::unique_ptr<PinocchioInterface> pinocchioInterfacePtr_;
   ManipulatorModelInfo manipulatorModelInfo_;
+  std::string urdfFile_;
 
   vector_t initialState_;
 };

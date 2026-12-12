@@ -217,3 +217,28 @@ target_compile_features(mobile_manipulator_mpc_node PUBLIC cxx_std_17)
 target_compile_features(mobile_manipulator_sqp_mpc_node PUBLIC cxx_std_17)
 target_compile_features(mobile_manipulator_joy_command_node PUBLIC cxx_std_17)
 target_compile_features(chassis_direct_joy_control_node PUBLIC cxx_std_17)
+
+#############
+## Testing ##
+#############
+
+if(CATKIN_ENABLE_TESTING)
+  # 不用 gtest TEST()：cppcheck 1.90 会对 TEST 宏误报 syntaxError，抬高 acs-lint error 基线。
+  add_executable(tf_urdf_source_test
+    test/tf_urdf_source_test.cpp
+  )
+  add_dependencies(tf_urdf_source_test
+    ${PROJECT_NAME}
+    ${catkin_EXPORTED_TARGETS}
+  )
+  target_link_libraries(tf_urdf_source_test
+    ${PROJECT_NAME}
+    ${catkin_LIBRARIES}
+  )
+  target_compile_options(tf_urdf_source_test PRIVATE ${FLAGS})
+  target_compile_definitions(tf_urdf_source_test PRIVATE
+    KUAVO_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kuavo_assets"
+  )
+  target_compile_features(tf_urdf_source_test PUBLIC cxx_std_17)
+  add_test(NAME tf_urdf_source_test COMMAND $<TARGET_FILE:tf_urdf_source_test>)
+endif()

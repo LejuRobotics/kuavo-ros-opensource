@@ -78,11 +78,55 @@ void assignIncreasingId(It firstIt, It lastIt, int startId = 0) {
 /******************************************************************************************************/
 /******************************************************************************************************/
 void MobileManipulatorVisualization::launchVisualizerNode(ros::NodeHandle& nodeHandle) {
-  // load a kdl-tree from the urdf robot description and initialize the robot state publisher
-  const std::string urdfName = "robot_description";
+  // Get ROS parameter first so TF initialization uses the same URDF file as the controller
+  // instead of global /robot_description (which external map/chassis nodes may overwrite).
+  std::string urdfFile, taskFile;
+  nodeHandle.getParam("/mm/urdfFile", urdfFile);
+  nodeHandle.getParam("/mm/taskFile", taskFile);
+
+  // load a kdl-tree from the urdf file (falling back to ROS params only if needed)
   urdf::Model model;
-  if (!model.initParam(urdfName)) {
+  bool urdfLoaded = false;
+  std::string loadedSource;
+  if (!urdfFile.empty() && model.initFile(urdfFile)) {
+    urdfLoaded = true;
+    loadedSource = "file:" + urdfFile;
+  } else {
+    std::string globalUrdfFile;
+    if (nodeHandle.getParam("/urdfFile", globalUrdfFile) && !globalUrdfFile.empty() && model.initFile(globalUrdfFile)) {
+      urdfLoaded = true;
+      loadedSource = "file:" + globalUrdfFile;
+    } else {
+      for (const char* paramName : {"humanoid_description", "robot_description"}) {
+        std::string fullParam;
+        std::string urdfXml;
+        const bool found = nodeHandle.searchParam(paramName, fullParam)
+                               ? nodeHandle.getParam(fullParam, urdfXml)
+                               : nodeHandle.getParam(paramName, urdfXml);
+        if (found && !urdfXml.empty() && model.initString(urdfXml)) {
+          urdfLoaded = true;
+          loadedSource = std::string("param:") + paramName;
+          break;
+        }
+      }
+    }
+  }
+  if (!urdfLoaded) {
     ROS_ERROR("URDF model load was NOT successful");
+  } else {
+    size_t missingCount = 0;
+    for (const auto& jointName : modelInfo_.dofNames) {
+      if (!model.getJoint(jointName)) {
+        ++missingCount;
+      }
+    }
+    if (missingCount > 0) {
+      ROS_ERROR("[MobileManipulatorVisualization] URDF loaded from %s is missing %zu required joint(s).",
+                loadedSource.c_str(), missingCount);
+    } else {
+      ROS_INFO("[MobileManipulatorVisualization] Loaded URDF for TF publisher from %s (model: %s)",
+               loadedSource.c_str(), model.getName().c_str());
+    }
   }
   KDL::Tree tree;
   if (!kdl_parser::treeFromUrdfModel(model, tree)) {
@@ -95,10 +139,6 @@ void MobileManipulatorVisualization::launchVisualizerNode(ros::NodeHandle& nodeH
   stateOptimizedPublisher_ = nodeHandle.advertise<visualization_msgs::MarkerArray>("/mobile_manipulator/optimizedStateTrajectory", 1);
   stateOptimizedPosePublisher_ = nodeHandle.advertise<geometry_msgs::PoseArray>("/mobile_manipulator/optimizedPoseTrajectory", 1);
   targetTrajectoriesPublisher_ = nodeHandle.advertise<visualization_msgs::MarkerArray>("/mobile_manipulator/targetTrajectories", 1);
-  // Get ROS parameter
-  std::string urdfFile, taskFile;
-  nodeHandle.getParam("/mm/urdfFile", urdfFile);
-  nodeHandle.getParam("/mm/taskFile", taskFile);
   // read manipulator type
   ManipulatorModelType modelType = mobile_manipulator::loadManipulatorType(taskFile, "model_information.manipulatorModelType");
   // read the joints to make fixed

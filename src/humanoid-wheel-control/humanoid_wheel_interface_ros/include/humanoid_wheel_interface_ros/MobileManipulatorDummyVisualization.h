@@ -29,6 +29,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
+#include <functional>
+
 #include <robot_state_publisher/robot_state_publisher.h>
 #include <tf/transform_broadcaster.h>
 #include <urdf/model.h>
@@ -50,7 +52,9 @@ namespace mobile_manipulator {
 class MobileManipulatorDummyVisualization final : public DummyObserver {
  public:
   MobileManipulatorDummyVisualization(ros::NodeHandle& nodeHandle, const HumanoidWheelInterface& interface)
-      : pinocchioInterface_(interface.getPinocchioInterface()), modelInfo_(interface.getManipulatorModelInfo()) {
+      : pinocchioInterface_(interface.getPinocchioInterface()),
+        modelInfo_(interface.getManipulatorModelInfo()),
+        urdfFile_(interface.getUrdfFile()) {
     launchVisualizerNode(nodeHandle);
   }
 
@@ -63,6 +67,23 @@ class MobileManipulatorDummyVisualization final : public DummyObserver {
   // 更新头部关节位置
   void updateHeadJointPositions(const Eigen::VectorXd& positions);
 
+  // 优先从本地 URDF 文件加载模型（与动力学同源，避免共享 /robot_description 被外部地图/底盘节点覆写导致 TF 断链）；
+  // 仅当本地文件不可用时，依次回退到 humanoid_description、robot_description。
+  static bool loadUrdfModel(const ros::NodeHandle& nodeHandle,
+                            const std::string& preferredUrdfFile,
+                            const std::vector<std::string>& requiredJoints,
+                            urdf::Model& model,
+                            std::string& resolvedUrdfFile,
+                            std::string& loadedSource);
+
+  static bool loadUrdfModelFromXmlOrFile(
+      const std::string& preferredUrdfFile,
+      const std::function<bool(const std::string&, std::string&)>& getStringParam,
+      const std::vector<std::string>& requiredJoints,
+      urdf::Model& model,
+      std::string& resolvedUrdfFile,
+      std::string& loadedSource);
+
  private:
   void launchVisualizerNode(ros::NodeHandle& nodeHandle);
 
@@ -72,6 +93,7 @@ class MobileManipulatorDummyVisualization final : public DummyObserver {
 
   PinocchioInterface pinocchioInterface_;
   const ManipulatorModelInfo modelInfo_;
+  std::string urdfFile_;
   std::vector<std::string> removeJointNames_;
 
   std::unique_ptr<robot_state_publisher::RobotStatePublisher> robotStatePublisherPtr_;

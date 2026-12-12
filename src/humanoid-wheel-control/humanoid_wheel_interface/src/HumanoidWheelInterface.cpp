@@ -84,7 +84,8 @@ namespace mobile_manipulator {
 /******************************************************************************************************/
 /******************************************************************************************************/
 HumanoidWheelInterface::HumanoidWheelInterface(const std::string& taskFile, const std::string& libraryFolder,
-                                                       const std::string& urdfFile, bool isLoadInitial) {
+                                                       const std::string& urdfFile, bool isLoadInitial)
+    : urdfFile_(urdfFile) {
   // check that task file exists
   boost::filesystem::path taskFilePath(taskFile);
   if (boost::filesystem::exists(taskFilePath)) {
