@@ -677,6 +677,10 @@ namespace humanoid_controller
     ros::Publisher lHandWrenchPub_;
     ros::Publisher rHandWrenchPub_;
     ros::Publisher armEefWbcPosePublisher_;
+    // 双手末端 FK 的 PoseStamped 发布者，对应 /sensors_data_raw/ee_fk/<末端帧名>（与 handFkFrameNames_ 同序）
+    std::vector<ros::Publisher> handFkPubs_;
+    std::vector<std::string> handFkFrameNames_;
+    std::string handFkBaseFrame_{"base_link"};
 
     // 延迟测量: WBC从SHM收到的手臂轨迹原始数据 + 滤波后数据 + 处理延迟
     ros::Publisher armTrajReceivedPub_;   // /vr_incremental/kuavo_arm_traj_shm
@@ -1021,6 +1025,9 @@ namespace humanoid_controller
     std::vector<std::pair<double, double> > waist_joint_limits_ = {{-120, 120}};  // 添加腰部关节限制
 
     void publishWbcArmEndEffectorPose();
+    // 对 /sensors_data_raw 读回的关节角做双手末端 FK，
+    // 发布 base_link 系下的 PoseStamped 到 /sensors_data_raw/ee_fk/<末端帧名>
+    void publishHandEndEffectorFK();
 
     // ==================== RL推理相关成员变量 ====================
 
