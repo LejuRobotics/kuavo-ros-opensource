@@ -1783,7 +1783,7 @@
   </joint>
 
   <joint name="camera_r_base_joint" type="fixed">
-    <origin xyz="0.12576 0.032535 -0.034283" rpy="-1.933 0.75188 2.8883" />
+    <origin xyz="0.12575832 -0.00803400 -0.04515298" rpy="1.208592654 0.75188 2.8883" />
     <parent link="r_camera_link_connect" />
     <child link="camera_r_base" />
   </joint>
