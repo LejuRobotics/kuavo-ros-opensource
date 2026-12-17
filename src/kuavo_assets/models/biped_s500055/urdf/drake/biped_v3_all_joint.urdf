@@ -1488,7 +1488,7 @@
       <inertia ixx="5.22525212160954E-05" ixy="3.06955729584715E-07" ixz="-3.90341166950521E-07" iyy="3.33522349207724E-05" iyz="-7.76680063574627E-07" izz="2.28469461105385E-05" />
     </inertial>
     <visual>
-      <origin xyz="0 0 0.005" rpy="0 0 0" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="package://kuavo_assets/models/biped_s500055/o6/left/meshes/hand_base_link.STL" />
       </geometry>
@@ -1515,7 +1515,7 @@
     </visual>
   </link>
   <joint name="zarm_l7_to_l_hand_base_link" type="fixed">
-    <origin xyz="0 0 -0.05" rpy="3.14159265 0 -1.57079633" />
+    <origin xyz="0 0 -0.065" rpy="3.14159265 0 -1.57079633" />
     <parent link="zarm_l7_link" />
     <child link="l_hand_base_link" />
   </joint>
@@ -1605,7 +1605,7 @@
 
   
   <joint name="zarm_r7_to_r_hand_base_link" type="fixed">
-    <origin xyz="0 0 -0.05" rpy="3.14159265 0 1.57079633" />
+    <origin xyz="0 0 -0.065" rpy="3.14159265 0 1.57079633" />
     <parent link="zarm_r7_link" />
     <child link="r_hand_base_link" />
   </joint>
@@ -1742,7 +1742,7 @@
     <child link="r_camera_link_connect" />
   </joint>
   <joint name="r_hand_camera_joint" type="fixed">
-    <origin xyz="0.12576 0.033035 -0.092883" rpy="-1.933 0.75188 2.8883" />
+    <origin xyz="0.12575832 -0.00753400 -0.10375298" rpy="1.208592654 0.75188 2.8883" />
     <parent link="zarm_r7_link" />
     <child link="camera_r_base" />
   </joint>
@@ -1767,7 +1767,7 @@
     <child link="cam_l_link" />
   </joint>
   <joint name="r_d405_camera_joint" type="fixed">
-    <origin xyz="0.01085 -0.009 0.021" rpy="0 0 0" />
+    <origin xyz="0.01085 0.009 0.021" rpy="0 0 0" />
     <parent link="camera_r_base" />
     <child link="r_d405_camera" />
   </joint>
