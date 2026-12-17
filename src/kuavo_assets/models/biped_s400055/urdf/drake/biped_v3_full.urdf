@@ -1619,7 +1619,7 @@
   <link name="cam_h_link" />
   <joint name="camera_to_realcam_h_frame" type="fixed">
     <origin xyz="0 0 0" rpy="0 0 0" />
-    <parent link="camera" />
+    <parent link="head_camera_depth" />
     <child link="cam_h_link" />
   </joint>
   <link name="camera_base">

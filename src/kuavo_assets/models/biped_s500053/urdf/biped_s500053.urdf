@@ -2668,7 +2668,7 @@
     </inertial>
       </link>
   <joint name="camera" type="fixed">
-    <origin xyz="0.099619 0 0.032844" rpy="0 0.3406 0" />
+    <origin xyz="0.11544198686 0.0475 0.04242041142" rpy="0 0.3406 0" />
     <parent link="zhead_2_link" />
     <child link="camera" />
     <axis xyz="0 0 0" />
@@ -2691,7 +2691,7 @@
   </link>
   <joint name="head_camera_depth_joint" type="fixed">
     <origin xyz="0.011715 0.0475 0.014312" rpy="0 0 0" />
-    <parent link="camera" />
+    <parent link="camera_base" />
     <child link="head_camera_depth" />
     <axis xyz="0 0 0" />
   </joint>
