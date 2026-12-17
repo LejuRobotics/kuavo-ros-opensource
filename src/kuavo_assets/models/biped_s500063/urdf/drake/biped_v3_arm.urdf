@@ -368,7 +368,7 @@
   <!-- 左手 -->
 
   <joint name="zarm_l7_to_l_hand_base_link" type="fixed">
-    <origin xyz="0 0 -0.05" rpy="3.14159265 0 -1.57079633" />
+    <origin xyz="0 0 -0.065" rpy="3.14159265 0 -1.57079633" />
     <parent link="zarm_l7_link" />
     <child link="l_hand_base_link" />
   </joint>
@@ -391,7 +391,7 @@
     </inertial>
     <visual>
       <origin
-        xyz="0 0 0.005"
+        xyz="0 0 0"
         rpy="0 0 0" />
       <geometry>
         <mesh
@@ -872,7 +872,7 @@
 
   <!-- 右手 -->
   <joint name="zarm_r7_to_r_hand_base_link" type="fixed">
-    <origin xyz="0 0 -0.05" rpy="3.14159265 0 1.57079633" />
+    <origin xyz="0 0 -0.065" rpy="3.14159265 0 1.57079633" />
     <parent link="zarm_r7_link" />
     <child link="r_hand_base_link" />
   </joint>

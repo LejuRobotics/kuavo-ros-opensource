@@ -169,7 +169,7 @@
                               <body name="camera_l_depth_link" pos="0.0109 -0.009 0.021"/>
                               <body name="cam_l_link" pos="0.0146 0 0.021"/>
                             </body>
-                            <body name="l_hand_base_link" pos="0 0 -0.05" quat="0 0.70710678 -0.70710678 0">
+                            <body name="l_hand_base_link" pos="0 0 -0.065" quat="0 0.70710678 -0.70710678 0">
                               <inertial pos="-0.00157788568070457 -0.00034876725935859 0.0538452219801211" quat="1 0 0 0" mass="0.0672935238166485" diaginertia="5.22525212160954E-05 3.33522349207724E-05 2.28469461105385E-05"/>
                               <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.75294 0.75294 0.75294 1" mesh="l_hand_base_link"/>
                               <geom type="mesh" rgba="0.75294 0.75294 0.75294 1" mesh="l_hand_base_link"/>
@@ -283,9 +283,9 @@
                             <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="r_hand_pitch"/>
                             <geom size="0.005" pos="0 0 -0.17"/>
                             <geom pos="0 0.0005 -0.0586" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.49804 0.49804 0.49804 1" mesh="r_camera_link_connect"/>
-                            <body name="camera_r_base" pos="0.12576 0.033035 -0.092883" quat="0.232952 0.303616 0.732954 -0.562431">
+                            <body name="camera_r_base" pos="0.12575832 -0.00753400 -0.10375298" quat="0.303616 -0.232952 0.562431 0.732954">
                               <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 0.94118 0.67843 1" mesh="r_d405_camera_base"/>
-                              <body name="r_d405_camera" pos="0.01085 -0.009 0.021">
+                              <body name="r_d405_camera" pos="0.01085 0.009 0.021">
                                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.70588 1 0.65490 1" mesh="r_d405_camera"/>
                               </body>
                               <body name="camera_r_color_link" pos="0.0109 0.009 0.021"/>
@@ -293,7 +293,7 @@
                               <body name="cam_r_link" pos="0.0146 0 0.021"/>
                             </body>
                             <!-- 右手末端执行器 -->
-                            <body name="r_hand_base_link" pos="0 0 -0.05" quat="0 0.70710678 0.70710678 0">
+                            <body name="r_hand_base_link" pos="0 0 -0.065" quat="0 0.70710678 0.70710678 0">
                               <inertial pos="-0.00160320773490556 0.000358462699237561 0.0538002704027215" quat="1 0 0 0" mass="0.06740077960995" diaginertia="5.22359941041901E-05 3.33473043513648E-05 2.28342677422006E-05"/>
                               <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.75294 0.75294 0.75294 1" mesh="r_hand_base_link"/>
                               <geom type="mesh" rgba="0.75294 0.75294 0.75294 1" mesh="r_hand_base_link"/>

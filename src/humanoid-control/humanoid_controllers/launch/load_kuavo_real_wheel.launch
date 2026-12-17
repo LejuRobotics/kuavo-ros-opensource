@@ -77,7 +77,7 @@
     <arg name="with_coredump" value="--with-coredump" if="$(arg coredump)"/>
     <arg name="with_coredump" value="" unless="$(arg coredump)"/>
     <arg name="with_ik" default="true"/>
-    <arg name="with_mm_ik" default="true"/>
+    <arg name="with_mm_ik" default="false"/>
     <arg name="with_led" default="true"/>
     <arg name="led_for_state" default="true" doc="是否启动启动状态灯光监控（启动中绿灯闪烁→准备站立绿灯常亮→站立完成白灯常亮→跌倒红灯闪烁）"/>
     <!-- 使用外部 odom->base_link TF 时设为 true，由外部系统（如 SLAM）发布 -->
