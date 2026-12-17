@@ -20,6 +20,32 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../')))
 import protos.robot_state_pb2 as robot_state_pb2
 
 from udp_server_velocity import UDPServer
+# voice_prompt_slot 在 noitom_hi5_hand_udp_python/scripts 下；本文件第 3 行的
+# legacy_dependencies 已把该目录加入 sys.path（与 ik_ros_velocity.py:78 同一机制）。
+# 两个包版本不一致（wheel_arm_abs_vel 更新而 noitom 未更新）时降级为关闭语音，
+# 与下面 kuavo_msgs 的 try/except 保持同一策略，不让 ImportError 打挂整个节点。
+try:
+    from voice_prompt_slot import (  # type: ignore[import-not-found]
+        VoicePromptSlot, mount_voice, voice_command_available)
+    _VOICE_SLOT_ERROR = None
+except Exception as _slot_exc:  # noqa: BLE001 - 混合版本部署的兜底
+    VoicePromptSlot = None
+    mount_voice = None
+    voice_command_available = None
+    _VOICE_SLOT_ERROR = _slot_exc
+
+# 语音播报的生产入口消息。消息包未重建时降级为「voice 禁用」，绝不让 ImportError
+# 冒泡到 monitor_quest3_velocity.py 的顶层 import —— 那会带走 10019 上行、控制转发
+# 与 15170 三条链路。收窄到 (ImportError, AttributeError, TypeError) 是为了不吞编程错误。
+_VOICE_IMPORT_ERROR = None
+try:
+    # 可选依赖：宿主无 ROS 时静态分析器无法解析，运行期由 except 降级。
+    from kuavo_msgs.msg import VoicePromptEvent  # type: ignore
+    _VOICE_MSG_AVAILABLE = True
+except (ImportError, AttributeError, TypeError) as _voice_exc:
+    VoicePromptEvent = None
+    _VOICE_MSG_AVAILABLE = False
+    _VOICE_IMPORT_ERROR = _voice_exc
 
 
 def get_package_path(package_name):
@@ -164,6 +190,12 @@ class RobotStateServer:
 
     def __init__(self, ee_type="none", host='0.0.0.0', udp_port=15170, publish_rate=20, subscribe_sensor_data=False, client_timeout=60):
         """初始化机器人状态服务器"""
+        # 事件槽必须先构造：若它缺失，_get_robot_state() 里的 mount_voice 会抛
+        # AttributeError，被外层 except 吞成 None，整条 15170 状态流全灭。
+        # 这个顺序不可调换。
+        self.voice_prompt = VoicePromptSlot() if VoicePromptSlot is not None else None
+        self.voice_prompt_sub = None
+
         self.ee_type = ee_type.lower()
         self.host = host
         self.udp_port = udp_port
@@ -182,6 +214,48 @@ class RobotStateServer:
         # 物品质量与力响应队列
         self.item_mass_force_response_queue = queue.Queue(maxsize=100)
 
+    def _start_voice_prompt_subscriber(self):
+        """订阅 /quest3/voice_prompt；失败只关 voice，不影响进程启动。"""
+        if mount_voice is None:
+            rospy.logwarn(
+                "voice prompt 已禁用：noitom_hi5_hand_udp_python 的 "
+                "voice_prompt_slot.py 不可用（多为两个包版本不一致）：%s",
+                _VOICE_SLOT_ERROR,
+            )
+            return
+        if not _VOICE_MSG_AVAILABLE:
+            rospy.logwarn(
+                "voice prompt 已禁用：无法导入 kuavo_msgs/VoicePromptEvent"
+                "（多为消息包未重建，先 `catkin build kuavo_msgs` 并重源 devel）：%s",
+                _VOICE_IMPORT_ERROR,
+            )
+            return
+        try:
+            self.voice_prompt_sub = rospy.Subscriber(
+                '/quest3/voice_prompt', VoicePromptEvent,
+                self._voice_prompt_callback, queue_size=10)
+        except Exception as exc:
+            self.voice_prompt_sub = None
+            rospy.logwarn("voice prompt 订阅失败，已禁用（其余功能不受影响）：%s", exc)
+            return
+
+        # pb2 落后时事件会被静默丢弃（push 恒 False、snapshot 恒 None），
+        # 只有这里能报警：否则现场只能看到「15170 正常但头显没声音」。
+        if not voice_command_available():
+            rospy.logwarn(
+                "voice prompt 已订阅，但 protos/robot_state_pb2.py 缺少 "
+                "VoicePromptCommand，事件会被丢弃（先重新生成 pb2）")
+        else:
+            rospy.loginfo("voice prompt 已启用：/quest3/voice_prompt -> RobotState.voice")
+
+    def _voice_prompt_callback(self, msg):
+        """ROS 回调：把事件投进事件槽（单槽、最后写入胜出）。"""
+        if self.voice_prompt is None:  # 槽缺失时不订阅，这里只是兜底
+            return
+        # 字段由 ROS 消息类型保证已是 int/bool，不做多余转换（转换失败会打挂回调）。
+        self.voice_prompt.push(
+            msg.voice_code, msg.priority, msg.interrupt, msg.ttl_ms, msg.reason)
+
     def start(self):
         """启动服务器
 
@@ -190,6 +264,10 @@ class RobotStateServer:
         """
         try:
             print(f"\033[92mRobot State Server: {self.host}:{self.udp_port}, Rate {self.publish_rate}Hz, ee_type: {self.ee_type}\033[0m")
+
+            # 语音入口必须置于 UDPServer 创建之前：端口占用时 start() 会直接
+            # 早退，订阅分支就完全不走，降级验证的「恰好一条 warn」会变 0 条。
+            self._start_voice_prompt_subscriber()
 
             # 创建UDP服务器
             self.udp_server = UDPServer(host=self.host, port=self.udp_port, client_timeout=self.client_timeout)
@@ -305,6 +383,11 @@ class RobotStateServer:
             arm_force_valid, arm_force = self.robot_subscriber.get_arm_force_feedback()
             if arm_force_valid and arm_force:
                 robot_state.arm_force_feedback.CopyFrom(arm_force)
+
+            # 头显语音播报事件。mount_voice 内部独立兜底，失败只丢 voice 字段，
+            # 关节/末端/力反馈照常下发；不要把这里改成内联 try。
+            if mount_voice is not None and self.voice_prompt is not None:
+                mount_voice(robot_state, self.voice_prompt)
 
             return robot_state
 

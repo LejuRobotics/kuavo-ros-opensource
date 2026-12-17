@@ -185,6 +185,9 @@ add_message_files(
 
   # 底盘接管状态 /odom/chassis_takeover_state
   ChassisTakeoverState.msg
+
+  # Quest 语音播报事件 /quest3/voice_prompt
+  VoicePromptEvent.msg
 )
 
 ## Generate services in the 'srv' folder

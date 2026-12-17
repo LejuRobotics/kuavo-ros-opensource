@@ -30,13 +30,17 @@ namespace Protos {
             "b24YASADKAESEAoIdmVsb2NpdHkYAiADKAESDgoGZWZmb3J0GAMgAygBIkAK",
             "CkpvaW50U3RhdGUSEAoIcG9zaXRpb24YASADKAESEAoIdmVsb2NpdHkYAiAD",
             "KAESDgoGdG9ycXVlGAMgAygBIiUKEEFybUZvcmNlRmVlZGJhY2sSEQoJbWF4",
-            "X2ZvcmNlGAEgAygBIpQCCgpSb2JvdFN0YXRlEh4KBmhlYWRlchgBIAEoCzIO",
-            "LnByb3Rvcy5IZWFkZXISKgoIZWVfc3RhdGUYAiABKAsyGC5wcm90b3MuRW5k",
-            "RWZmZWN0b3JTdGF0ZRInCgtqb2ludF9zdGF0ZRgDIAEoCzISLnByb3Rvcy5K",
-            "b2ludFN0YXRlEj8KGGl0ZW1fbWFzc19mb3JjZV9yZXNwb25zZRgEIAEoCzId",
-            "LnByb3Rvcy5JdGVtTWFzc0ZvcmNlUmVzcG9uc2USOQoSYXJtX2ZvcmNlX2Zl",
-            "ZWRiYWNrGAUgASgLMhgucHJvdG9zLkFybUZvcmNlRmVlZGJhY2tIAIgBAUIV",
-            "ChNfYXJtX2ZvcmNlX2ZlZWRiYWNrYgZwcm90bzM="));
+            "X2ZvcmNlGAEgAygBIoABChJWb2ljZVByb21wdENvbW1hbmQSEQoJZXZlbnRf",
+            "c2VxGAEgASgEEhIKCnZvaWNlX2NvZGUYAiABKA0SEAoIcHJpb3JpdHkYAyAB",
+            "KA0SEQoJaW50ZXJydXB0GAQgASgIEg4KBnR0bF9tcxgFIAEoDRIOCgZyZWFz",
+            "b24YBiABKAkizgIKClJvYm90U3RhdGUSHgoGaGVhZGVyGAEgASgLMg4ucHJv",
+            "dG9zLkhlYWRlchIqCghlZV9zdGF0ZRgCIAEoCzIYLnByb3Rvcy5FbmRFZmZl",
+            "Y3RvclN0YXRlEicKC2pvaW50X3N0YXRlGAMgASgLMhIucHJvdG9zLkpvaW50",
+            "U3RhdGUSPwoYaXRlbV9tYXNzX2ZvcmNlX3Jlc3BvbnNlGAQgASgLMh0ucHJv",
+            "dG9zLkl0ZW1NYXNzRm9yY2VSZXNwb25zZRI5ChJhcm1fZm9yY2VfZmVlZGJh",
+            "Y2sYBSABKAsyGC5wcm90b3MuQXJtRm9yY2VGZWVkYmFja0gAiAEBEi4KBXZv",
+            "aWNlGAYgASgLMhoucHJvdG9zLlZvaWNlUHJvbXB0Q29tbWFuZEgBiAEBQhUK",
+            "E19hcm1fZm9yY2VfZmVlZGJhY2tCCAoGX3ZvaWNlYgZwcm90bzM="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::Protos.HandWrenchSrvReflection.Descriptor, },
           new pbr::GeneratedClrTypeInfo(null, null, new pbr::GeneratedClrTypeInfo[] {
@@ -44,7 +48,8 @@ namespace Protos {
             new pbr::GeneratedClrTypeInfo(typeof(global::Protos.EndEffectorState), global::Protos.EndEffectorState.Parser, new[]{ "Position", "Velocity", "Effort" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Protos.JointState), global::Protos.JointState.Parser, new[]{ "Position", "Velocity", "Torque" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Protos.ArmForceFeedback), global::Protos.ArmForceFeedback.Parser, new[]{ "MaxForce" }, null, null, null, null),
-            new pbr::GeneratedClrTypeInfo(typeof(global::Protos.RobotState), global::Protos.RobotState.Parser, new[]{ "Header", "EeState", "JointState", "ItemMassForceResponse", "ArmForceFeedback" }, new[]{ "ArmForceFeedback" }, null, null, null)
+            new pbr::GeneratedClrTypeInfo(typeof(global::Protos.VoicePromptCommand), global::Protos.VoicePromptCommand.Parser, new[]{ "EventSeq", "VoiceCode", "Priority", "Interrupt", "TtlMs", "Reason" }, null, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Protos.RobotState), global::Protos.RobotState.Parser, new[]{ "Header", "EeState", "JointState", "ItemMassForceResponse", "ArmForceFeedback", "Voice" }, new[]{ "ArmForceFeedback", "Voice" }, null, null, null)
           }));
     }
     #endregion
@@ -816,7 +821,7 @@ namespace Protos {
         = pb::FieldCodec.ForDouble(10);
     private readonly pbc::RepeatedField<double> maxForce_ = new pbc::RepeatedField<double>();
     /// <summary>
-    /// 各手臂 xyz 中最大的力，归一化到 0-255，索引0=左臂, 索引1=右臂，方便扩展
+    /// 各末端 xyz 中最大的力，归一化到 0-255，索引0=左手末端, 索引1=右手末端，方便扩展
     /// </summary>
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
@@ -949,6 +954,402 @@ namespace Protos {
 
   }
 
+  /// <summary>
+  /// 头显语音播报事件（机器人 -> Quest 单向）
+  /// 机器人只发事件码，Quest 端按 voice_code 映射本地音频/TTS
+  /// </summary>
+  public sealed partial class VoicePromptCommand : pb::IMessage<VoicePromptCommand>
+  #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      , pb::IBufferMessage
+  #endif
+  {
+    private static readonly pb::MessageParser<VoicePromptCommand> _parser = new pb::MessageParser<VoicePromptCommand>(() => new VoicePromptCommand());
+    private pb::UnknownFieldSet _unknownFields;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pb::MessageParser<VoicePromptCommand> Parser { get { return _parser; } }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pbr::MessageDescriptor Descriptor {
+      get { return global::Protos.RobotStateReflection.Descriptor.MessageTypes[4]; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    pbr::MessageDescriptor pb::IMessage.Descriptor {
+      get { return Descriptor; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public VoicePromptCommand() {
+      OnConstruction();
+    }
+
+    partial void OnConstruction();
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public VoicePromptCommand(VoicePromptCommand other) : this() {
+      eventSeq_ = other.eventSeq_;
+      voiceCode_ = other.voiceCode_;
+      priority_ = other.priority_;
+      interrupt_ = other.interrupt_;
+      ttlMs_ = other.ttlMs_;
+      reason_ = other.reason_;
+      _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public VoicePromptCommand Clone() {
+      return new VoicePromptCommand(this);
+    }
+
+    /// <summary>Field number for the "event_seq" field.</summary>
+    public const int EventSeqFieldNumber = 1;
+    private ulong eventSeq_;
+    /// <summary>
+    /// 会话内单调递增序号（从 1 开始，仅新语音事件递增，用于去重）
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong EventSeq {
+      get { return eventSeq_; }
+      set {
+        eventSeq_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "voice_code" field.</summary>
+    public const int VoiceCodeFieldNumber = 2;
+    private uint voiceCode_;
+    /// <summary>
+    /// 语音事件码（0 = 不播报）
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint VoiceCode {
+      get { return voiceCode_; }
+      set {
+        voiceCode_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "priority" field.</summary>
+    public const int PriorityFieldNumber = 3;
+    private uint priority_;
+    /// <summary>
+    /// 0=状态切换，1=操作失败，2=停止/异常/恢复
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint Priority {
+      get { return priority_; }
+      set {
+        priority_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "interrupt" field.</summary>
+    public const int InterruptFieldNumber = 4;
+    private bool interrupt_;
+    /// <summary>
+    /// true = 立即打断当前播报并清空待播队列
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Interrupt {
+      get { return interrupt_; }
+      set {
+        interrupt_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "ttl_ms" field.</summary>
+    public const int TtlMsFieldNumber = 5;
+    private uint ttlMs_;
+    /// <summary>
+    /// 有效期 (ms)，默认 2000，接收端本地计时
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint TtlMs {
+      get { return ttlMs_; }
+      set {
+        ttlMs_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "reason" field.</summary>
+    public const int ReasonFieldNumber = 6;
+    private string reason_ = "";
+    /// <summary>
+    /// 事件标签（仅用于日志排查）
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string Reason {
+      get { return reason_; }
+      set {
+        reason_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override bool Equals(object other) {
+      return Equals(other as VoicePromptCommand);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Equals(VoicePromptCommand other) {
+      if (ReferenceEquals(other, null)) {
+        return false;
+      }
+      if (ReferenceEquals(other, this)) {
+        return true;
+      }
+      if (EventSeq != other.EventSeq) return false;
+      if (VoiceCode != other.VoiceCode) return false;
+      if (Priority != other.Priority) return false;
+      if (Interrupt != other.Interrupt) return false;
+      if (TtlMs != other.TtlMs) return false;
+      if (Reason != other.Reason) return false;
+      return Equals(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override int GetHashCode() {
+      int hash = 1;
+      if (EventSeq != 0UL) hash ^= EventSeq.GetHashCode();
+      if (VoiceCode != 0) hash ^= VoiceCode.GetHashCode();
+      if (Priority != 0) hash ^= Priority.GetHashCode();
+      if (Interrupt != false) hash ^= Interrupt.GetHashCode();
+      if (TtlMs != 0) hash ^= TtlMs.GetHashCode();
+      if (Reason.Length != 0) hash ^= Reason.GetHashCode();
+      if (_unknownFields != null) {
+        hash ^= _unknownFields.GetHashCode();
+      }
+      return hash;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override string ToString() {
+      return pb::JsonFormatter.ToDiagnosticString(this);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void WriteTo(pb::CodedOutputStream output) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      output.WriteRawMessage(this);
+    #else
+      if (EventSeq != 0UL) {
+        output.WriteRawTag(8);
+        output.WriteUInt64(EventSeq);
+      }
+      if (VoiceCode != 0) {
+        output.WriteRawTag(16);
+        output.WriteUInt32(VoiceCode);
+      }
+      if (Priority != 0) {
+        output.WriteRawTag(24);
+        output.WriteUInt32(Priority);
+      }
+      if (Interrupt != false) {
+        output.WriteRawTag(32);
+        output.WriteBool(Interrupt);
+      }
+      if (TtlMs != 0) {
+        output.WriteRawTag(40);
+        output.WriteUInt32(TtlMs);
+      }
+      if (Reason.Length != 0) {
+        output.WriteRawTag(50);
+        output.WriteString(Reason);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(output);
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (EventSeq != 0UL) {
+        output.WriteRawTag(8);
+        output.WriteUInt64(EventSeq);
+      }
+      if (VoiceCode != 0) {
+        output.WriteRawTag(16);
+        output.WriteUInt32(VoiceCode);
+      }
+      if (Priority != 0) {
+        output.WriteRawTag(24);
+        output.WriteUInt32(Priority);
+      }
+      if (Interrupt != false) {
+        output.WriteRawTag(32);
+        output.WriteBool(Interrupt);
+      }
+      if (TtlMs != 0) {
+        output.WriteRawTag(40);
+        output.WriteUInt32(TtlMs);
+      }
+      if (Reason.Length != 0) {
+        output.WriteRawTag(50);
+        output.WriteString(Reason);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(ref output);
+      }
+    }
+    #endif
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int CalculateSize() {
+      int size = 0;
+      if (EventSeq != 0UL) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(EventSeq);
+      }
+      if (VoiceCode != 0) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt32Size(VoiceCode);
+      }
+      if (Priority != 0) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt32Size(Priority);
+      }
+      if (Interrupt != false) {
+        size += 1 + 1;
+      }
+      if (TtlMs != 0) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt32Size(TtlMs);
+      }
+      if (Reason.Length != 0) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(Reason);
+      }
+      if (_unknownFields != null) {
+        size += _unknownFields.CalculateSize();
+      }
+      return size;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(VoicePromptCommand other) {
+      if (other == null) {
+        return;
+      }
+      if (other.EventSeq != 0UL) {
+        EventSeq = other.EventSeq;
+      }
+      if (other.VoiceCode != 0) {
+        VoiceCode = other.VoiceCode;
+      }
+      if (other.Priority != 0) {
+        Priority = other.Priority;
+      }
+      if (other.Interrupt != false) {
+        Interrupt = other.Interrupt;
+      }
+      if (other.TtlMs != 0) {
+        TtlMs = other.TtlMs;
+      }
+      if (other.Reason.Length != 0) {
+        Reason = other.Reason;
+      }
+      _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(pb::CodedInputStream input) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      input.ReadRawMessage(this);
+    #else
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+        switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
+            break;
+          case 8: {
+            EventSeq = input.ReadUInt64();
+            break;
+          }
+          case 16: {
+            VoiceCode = input.ReadUInt32();
+            break;
+          }
+          case 24: {
+            Priority = input.ReadUInt32();
+            break;
+          }
+          case 32: {
+            Interrupt = input.ReadBool();
+            break;
+          }
+          case 40: {
+            TtlMs = input.ReadUInt32();
+            break;
+          }
+          case 50: {
+            Reason = input.ReadString();
+            break;
+          }
+        }
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalMergeFrom(ref pb::ParseContext input) {
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+        switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
+            break;
+          case 8: {
+            EventSeq = input.ReadUInt64();
+            break;
+          }
+          case 16: {
+            VoiceCode = input.ReadUInt32();
+            break;
+          }
+          case 24: {
+            Priority = input.ReadUInt32();
+            break;
+          }
+          case 32: {
+            Interrupt = input.ReadBool();
+            break;
+          }
+          case 40: {
+            TtlMs = input.ReadUInt32();
+            break;
+          }
+          case 50: {
+            Reason = input.ReadString();
+            break;
+          }
+        }
+      }
+    }
+    #endif
+
+  }
+
   public sealed partial class RobotState : pb::IMessage<RobotState>
   #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
       , pb::IBufferMessage
@@ -963,7 +1364,7 @@ namespace Protos {
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public static pbr::MessageDescriptor Descriptor {
-      get { return global::Protos.RobotStateReflection.Descriptor.MessageTypes[4]; }
+      get { return global::Protos.RobotStateReflection.Descriptor.MessageTypes[5]; }
     }
 
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
@@ -988,6 +1389,7 @@ namespace Protos {
       jointState_ = other.jointState_ != null ? other.jointState_.Clone() : null;
       itemMassForceResponse_ = other.itemMassForceResponse_ != null ? other.itemMassForceResponse_.Clone() : null;
       armForceFeedback_ = other.armForceFeedback_ != null ? other.armForceFeedback_.Clone() : null;
+      voice_ = other.voice_ != null ? other.voice_.Clone() : null;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -1049,7 +1451,7 @@ namespace Protos {
     public const int ArmForceFeedbackFieldNumber = 5;
     private global::Protos.ArmForceFeedback armForceFeedback_;
     /// <summary>
-    /// 左右臂最大力反馈数据（可选）
+    /// 左右末端最大力反馈数据（可选）
     /// </summary>
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
@@ -1057,6 +1459,21 @@ namespace Protos {
       get { return armForceFeedback_; }
       set {
         armForceFeedback_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "voice" field.</summary>
+    public const int VoiceFieldNumber = 6;
+    private global::Protos.VoicePromptCommand voice_;
+    /// <summary>
+    /// 头显语音播报（可选）
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Protos.VoicePromptCommand Voice {
+      get { return voice_; }
+      set {
+        voice_ = value;
       }
     }
 
@@ -1080,6 +1497,7 @@ namespace Protos {
       if (!object.Equals(JointState, other.JointState)) return false;
       if (!object.Equals(ItemMassForceResponse, other.ItemMassForceResponse)) return false;
       if (!object.Equals(ArmForceFeedback, other.ArmForceFeedback)) return false;
+      if (!object.Equals(Voice, other.Voice)) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -1092,6 +1510,7 @@ namespace Protos {
       if (jointState_ != null) hash ^= JointState.GetHashCode();
       if (itemMassForceResponse_ != null) hash ^= ItemMassForceResponse.GetHashCode();
       if (armForceFeedback_ != null) hash ^= ArmForceFeedback.GetHashCode();
+      if (voice_ != null) hash ^= Voice.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -1130,6 +1549,10 @@ namespace Protos {
         output.WriteRawTag(42);
         output.WriteMessage(ArmForceFeedback);
       }
+      if (voice_ != null) {
+        output.WriteRawTag(50);
+        output.WriteMessage(Voice);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -1160,6 +1583,10 @@ namespace Protos {
         output.WriteRawTag(42);
         output.WriteMessage(ArmForceFeedback);
       }
+      if (voice_ != null) {
+        output.WriteRawTag(50);
+        output.WriteMessage(Voice);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -1184,6 +1611,9 @@ namespace Protos {
       }
       if (armForceFeedback_ != null) {
         size += 1 + pb::CodedOutputStream.ComputeMessageSize(ArmForceFeedback);
+      }
+      if (voice_ != null) {
+        size += 1 + pb::CodedOutputStream.ComputeMessageSize(Voice);
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -1226,6 +1656,12 @@ namespace Protos {
           ArmForceFeedback = new global::Protos.ArmForceFeedback();
         }
         ArmForceFeedback.MergeFrom(other.ArmForceFeedback);
+      }
+      if (other.voice_ != null) {
+        if (voice_ == null) {
+          Voice = new global::Protos.VoicePromptCommand();
+        }
+        Voice.MergeFrom(other.Voice);
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -1277,6 +1713,13 @@ namespace Protos {
             input.ReadMessage(ArmForceFeedback);
             break;
           }
+          case 50: {
+            if (voice_ == null) {
+              Voice = new global::Protos.VoicePromptCommand();
+            }
+            input.ReadMessage(Voice);
+            break;
+          }
         }
       }
     #endif
@@ -1325,6 +1768,13 @@ namespace Protos {
               ArmForceFeedback = new global::Protos.ArmForceFeedback();
             }
             input.ReadMessage(ArmForceFeedback);
+            break;
+          }
+          case 50: {
+            if (voice_ == null) {
+              Voice = new global::Protos.VoicePromptCommand();
+            }
+            input.ReadMessage(Voice);
             break;
           }
         }

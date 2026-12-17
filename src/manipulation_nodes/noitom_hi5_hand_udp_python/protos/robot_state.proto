@@ -32,10 +32,22 @@ message ArmForceFeedback {
   repeated double max_force = 1;  // 各末端 xyz 中最大的力，归一化到 0-255，索引0=左手末端, 索引1=右手末端，方便扩展
 }
 
+// 头显语音播报事件（机器人 -> Quest 单向）
+// 机器人只发事件码，Quest 端按 voice_code 映射本地音频/TTS
+message VoicePromptCommand {
+  uint64 event_seq = 1;   // 单调递增序号（单调时钟派生，跨进程重启不回退，仅新语音事件递增）
+  uint32 voice_code = 2;  // 语音事件码（0 = 不播报；有效区间 100~108 / 201~205 / 301~308）
+  uint32 priority = 3;    // 0=状态切换，1=操作失败，2=停止/异常/恢复
+  bool interrupt = 4;     // true = 立即打断当前播报并清空待播队列
+  uint32 ttl_ms = 5;      // 有效期 (ms)，默认 2000，接收端本地计时
+  string reason = 6;      // 事件标签（仅用于日志排查）
+}
+
 message RobotState {
   Header header = 1;
   EndEffectorState ee_state = 2;
   JointState joint_state = 3;
   ItemMassForceResponse item_mass_force_response = 4;
   optional ArmForceFeedback arm_force_feedback = 5;  // 左右末端最大力反馈数据（可选）
+  optional VoicePromptCommand voice = 6;             // 头显语音播报（可选）
 }

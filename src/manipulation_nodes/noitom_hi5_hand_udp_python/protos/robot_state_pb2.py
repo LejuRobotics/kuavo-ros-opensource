@@ -14,7 +14,7 @@ _sym_db = _symbol_database.Default()
 from protos import hand_wrench_srv_pb2 as protos_dot_hand__wrench__srv__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18protos/robot_state.proto\x12\x06protos\x1a\x1cprotos/hand_wrench_srv.proto\"\'\n\x06Header\x12\x11\n\ttimestamp\x18\x01 \x01(\x03\x12\n\n\x02id\x18\x02 \x01(\x03\"F\n\x10\x45ndEffectorState\x12\x10\n\x08position\x18\x01 \x03(\x01\x12\x10\n\x08velocity\x18\x02 \x03(\x01\x12\x0e\n\x06\x65\x66\x66ort\x18\x03 \x03(\x01\"@\n\nJointState\x12\x10\n\x08position\x18\x01 \x03(\x01\x12\x10\n\x08velocity\x18\x02 \x03(\x01\x12\x0e\n\x06torque\x18\x03 \x03(\x01\"%\n\x10\x41rmForceFeedback\x12\x11\n\tmax_force\x18\x01 \x03(\x01\"\x94\x02\n\nRobotState\x12\x1e\n\x06header\x18\x01 \x01(\x0b\x32\x0e.protos.Header\x12*\n\x08\x65\x65_state\x18\x02 \x01(\x0b\x32\x18.protos.EndEffectorState\x12\'\n\x0bjoint_state\x18\x03 \x01(\x0b\x32\x12.protos.JointState\x12?\n\x18item_mass_force_response\x18\x04 \x01(\x0b\x32\x1d.protos.ItemMassForceResponse\x12\x39\n\x12\x61rm_force_feedback\x18\x05 \x01(\x0b\x32\x18.protos.ArmForceFeedbackH\x00\x88\x01\x01\x42\x15\n\x13_arm_force_feedbackb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18protos/robot_state.proto\x12\x06protos\x1a\x1cprotos/hand_wrench_srv.proto\"\'\n\x06Header\x12\x11\n\ttimestamp\x18\x01 \x01(\x03\x12\n\n\x02id\x18\x02 \x01(\x03\"F\n\x10\x45ndEffectorState\x12\x10\n\x08position\x18\x01 \x03(\x01\x12\x10\n\x08velocity\x18\x02 \x03(\x01\x12\x0e\n\x06\x65\x66\x66ort\x18\x03 \x03(\x01\"@\n\nJointState\x12\x10\n\x08position\x18\x01 \x03(\x01\x12\x10\n\x08velocity\x18\x02 \x03(\x01\x12\x0e\n\x06torque\x18\x03 \x03(\x01\"%\n\x10\x41rmForceFeedback\x12\x11\n\tmax_force\x18\x01 \x03(\x01\"\x80\x01\n\x12VoicePromptCommand\x12\x11\n\tevent_seq\x18\x01 \x01(\x04\x12\x12\n\nvoice_code\x18\x02 \x01(\r\x12\x10\n\x08priority\x18\x03 \x01(\r\x12\x11\n\tinterrupt\x18\x04 \x01(\x08\x12\x0e\n\x06ttl_ms\x18\x05 \x01(\r\x12\x0e\n\x06reason\x18\x06 \x01(\t\"\xce\x02\n\nRobotState\x12\x1e\n\x06header\x18\x01 \x01(\x0b\x32\x0e.protos.Header\x12*\n\x08\x65\x65_state\x18\x02 \x01(\x0b\x32\x18.protos.EndEffectorState\x12\'\n\x0bjoint_state\x18\x03 \x01(\x0b\x32\x12.protos.JointState\x12?\n\x18item_mass_force_response\x18\x04 \x01(\x0b\x32\x1d.protos.ItemMassForceResponse\x12\x39\n\x12\x61rm_force_feedback\x18\x05 \x01(\x0b\x32\x18.protos.ArmForceFeedbackH\x00\x88\x01\x01\x12.\n\x05voice\x18\x06 \x01(\x0b\x32\x1a.protos.VoicePromptCommandH\x01\x88\x01\x01\x42\x15\n\x13_arm_force_feedbackB\x08\n\x06_voiceb\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'protos.robot_state_pb2', globals())
@@ -29,6 +29,8 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _JOINTSTATE._serialized_end=243
   _ARMFORCEFEEDBACK._serialized_start=245
   _ARMFORCEFEEDBACK._serialized_end=282
-  _ROBOTSTATE._serialized_start=285
-  _ROBOTSTATE._serialized_end=561
+  _VOICEPROMPTCOMMAND._serialized_start=285
+  _VOICEPROMPTCOMMAND._serialized_end=413
+  _ROBOTSTATE._serialized_start=416
+  _ROBOTSTATE._serialized_end=750
 # @@protoc_insertion_point(module_scope)

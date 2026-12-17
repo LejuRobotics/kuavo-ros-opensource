@@ -226,6 +226,16 @@ class RobotStateTestClient:
                 print(f"  ║ Arm Force Feedback: 无数据")
                 print(f"  ╚═══════════════════════════════════════════════════════╝")
 
+            # 解析头显语音播报事件（新增）
+            if robot_state.HasField('voice'):
+                voice = robot_state.voice
+                print(f"  Voice Prompt:")
+                print(f"    event_seq: {voice.event_seq}")
+                print(f"    voice_code: {voice.voice_code}"
+                      f"  (priority={voice.priority}, interrupt={voice.interrupt},"
+                      f" ttl_ms={voice.ttl_ms})")
+                print(f"    reason: {voice.reason!r}")
+
         except Exception as e:
             # 如果不是protobuf格式，可能是其他消息
             try:
