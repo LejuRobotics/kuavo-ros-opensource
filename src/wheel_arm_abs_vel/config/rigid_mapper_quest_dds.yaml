@@ -1,0 +1,18 @@
+# QRT1 supplies OpenXR grip poses.
+# Wrist-centered mapping aligns human wrist (-10 cm behind palm along forearm)
+# directly to S62 wrist J7 (wrist_to_tcp_position_ratio=0.0) with symmetric
+# Touch Plus ergonomic RPY calibration ([-15,-12,-10] / [15,-12,10] deg)
+# so natural forward hands center wrist J6/J7 near 0 deg and T-pose calibrates exact arm length.
+mapping_mode: astribot_absolute
+absolute_target_at_tcp: false
+left_controller_to_wrist_offset: [-0.070, 0.020, 0.075]
+right_controller_to_wrist_offset: [-0.070, -0.020, 0.075]
+left_grip_to_tcp_rpy_deg: [-15.0, -12.0, -10.0]
+right_grip_to_tcp_rpy_deg: [15.0, -12.0, 10.0]
+enable_tpose_auto_calibration: true
+shoulder_comp_use_tcp_y: false
+midline_deadband_m: 0.095
+shoulder_comp_full_y_m: 0.395
+midline_inward_allowance_m: 0.028
+radial_soft_knee_m: 0.460
+radial_soft_cap_m: 0.542

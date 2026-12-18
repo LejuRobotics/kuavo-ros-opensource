@@ -11,13 +11,16 @@ namespace ocs2 { namespace mobile_manipulator {
 struct RneaSettings {
   std::string mode = "full";  // gravity | bias | full
   vector_t torqueLimit, torqueRateLimit, accelerationLimit, jerkLimit;
+  double accelerationCutoffHz = 0.;  // Legacy profile bypasses the acceleration filter.
+  vector_t coulombTorque = vector_t::Zero(18);
+  vector_t viscousCoefficient = vector_t::Zero(18);
+  vector_t frictionScale = vector_t::Zero(18);
+  vector_t frictionVelocity = vector_t::Constant(18, .05);
   double velocityCutoffHz = 30.0;
   double dynamicRampSeconds = 0.2;
-  // Optional velocity-gated smooth soft-deadband on post-gain acceleration
-  // feedforward (rad/s^2 at rest, faded via C1 smoothstep to 0 at
-  // |v_ref| >= accelerationDeadbandFullSpeed). Default 0.0 disables deadband.
-  double accelerationRestDeadband = 0.0;
-  double accelerationDeadbandFullSpeed = 0.20;
+  // Optional smooth C1 cosine startup torque ramp from 0 -> full gravity feedforward
+  // (0.0 disables and preserves immediate gravity seeding for unit tests/offline calls).
+  double startupTorqueRampSeconds = 0.0;
 };
 
 // Fixed planar base, free-space rigid-body feedforward. No WBC/QP dependency.
@@ -35,6 +38,8 @@ class RneaBackend final : public DynamicsBackend {
   std::vector<int> velocityIndices_;
   vector_t q_, v_, a_, filteredV_, filteredA_, previousTorque_;
   vector_t gravity_, bias_, full_;
+  vector_t accelerationLowpass_;
+  bool frictionEnabled_ = false;
   bool initialized_ = false;
   double elapsed_ = 0.0, saturationSeconds_ = 0.0;
 };

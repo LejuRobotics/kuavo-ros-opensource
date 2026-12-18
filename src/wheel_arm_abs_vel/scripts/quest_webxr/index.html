@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Kuavo Quest 3 / 3S WebXR Teleop</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <canvas id="xr-canvas"></canvas>
+
+  <div id="overlay">
+    <header class="topbar">
+      <div class="brand">
+        <span class="title">Kuavo 5W · Quest WebXR 刚体遥操</span>
+        <span id="ws-badge" class="badge badge-warn">WS 未连接</span>
+        <span id="xr-badge" class="badge badge-muted">XR 未启动</span>
+      </div>
+      <div class="metrics">
+        <span>帧率 <strong id="stat-hz">0.0</strong> Hz</span>
+        <span>序号 <strong id="stat-seq">0</strong></span>
+        <span>Epoch <strong id="stat-epoch">1</strong></span>
+        <span>时钟域 <strong>PREDICTED_DISPLAY</strong></span>
+      </div>
+    </header>
+
+    <main id="setup-panel" class="panel">
+      <div class="row">
+        <label for="xr-mode">显示模式</label>
+        <select id="xr-mode">
+          <option value="immersive-ar" selected>AR 彩色透视 (immersive-ar · 推荐实机)</option>
+          <option value="immersive-vr">VR 沉浸 (immersive-vr)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="target-hz">目标刷新率</label>
+        <select id="target-hz">
+          <option value="max" selected>自动最高 (120 / 90 Hz)</option>
+          <option value="120">120 Hz</option>
+          <option value="90">90 Hz</option>
+          <option value="72">72 Hz</option>
+        </select>
+      </div>
+      <div class="actions">
+        <button id="btn-start" class="btn-primary" disabled>进入 WebXR 开始推流</button>
+        <button id="btn-reconnect" class="btn-secondary">重连主机</button>
+      </div>
+      <p id="status-msg" class="note">正在检查 WebXR 与主机连接…</p>
+      <div class="hint">
+        <strong>接管与按键（与 Kuavo 5W 刚体控制器一致）：</strong>
+        双手抬至胸前视野内停稳 → 同时扣下双前扳机首次接管 → 松开后扳机控夹爪；
+        <code>X+B</code> 暂停/恢复，<code>X+A</code> 恢复，<code>X+Y</code> 软件急停，
+        右摇杆上/下拉（持续确认）控腰，长按 Meta 键 Recenter 自动递增 Epoch。
+      </div>
+    </main>
+
+    <section id="hud-panel" class="hud hidden">
+      <div class="hud-grid">
+        <div class="card">
+          <div class="card-title">HMD (VIEW)</div>
+          <div id="hmd-status" class="card-flags">--</div>
+          <div id="hmd-pos" class="mono">p: --</div>
+        </div>
+        <div class="card">
+          <div class="card-title">LEFT (GRIP)</div>
+          <div id="left-status" class="card-flags">--</div>
+          <div id="left-pos" class="mono">p: --</div>
+          <div id="left-joy" class="mono">btn: --</div>
+        </div>
+        <div class="card">
+          <div class="card-title">RIGHT (GRIP)</div>
+          <div id="right-status" class="card-flags">--</div>
+          <div id="right-pos" class="mono">p: --</div>
+          <div id="right-joy" class="mono">btn: --</div>
+        </div>
+      </div>
+      <div class="hud-footer">
+        <span id="hud-warn" class="warn-text"></span>
+        <button id="btn-stop" class="btn-danger">退出 WebXR</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="/quest_webxr.js"></script>
+</body>
+</html>

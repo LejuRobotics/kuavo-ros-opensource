@@ -3,6 +3,8 @@
 
 // C++ Standard Library
 #include <atomic>
+#include <array>
+#include <wheel_arm_abs_vel/common/wheel_arm_gains.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -198,6 +200,7 @@ namespace wheel_absolute_control
     double robotPreActionDesiredTime_ = 0.0;
     bool startup_action_started_{false};
     double startup_action_start_time_{0.0};
+    std::chrono::steady_clock::time_point last_pre_update_steady_{};
     double control_elapsed_time_{0.0};
     double pending_control_period_{0.0};
     std::chrono::steady_clock::time_point last_sensor_receive_{};
@@ -228,6 +231,7 @@ namespace wheel_absolute_control
     humanoidController_wheel_wbc::VelocityIkBaseCommand<geometry_msgs::Twist> velocity_ik_base_command_;
     ros::Subscriber velocity_ik_base_sub_;
     bool velocity_ik_base_control_{false};
+    bool use_whole_body_base_reference_{false};
     std::string velocity_ik_base_gate_reason_;
     std::unique_ptr<const mobile_manipulator::VelocityLimiter> base_velocity_limiter_zero_;
     bool base_locked_{true};  // Startup-only final wheel command interlock; not torso locking.
@@ -299,6 +303,8 @@ namespace wheel_absolute_control
     std::unique_ptr<mobile_manipulator::DynamicsBackend> dynamics_backend_;
     std::unique_ptr<mobile_manipulator::DynamicsBackend> shadow_rnea_;
     std::string dynamics_backend_name_{"wbc"};
+    ros::Publisher dynamics_replay_pub_;
+    uint64_t dynamics_replay_cycle_{0};
     bool dynamics_fault_{false};
     std::chrono::steady_clock::time_point dynamics_sensor_receive_{};
     bool computeDynamics(const mobile_manipulator::DynamicsReference& reference,
@@ -310,8 +316,9 @@ namespace wheel_absolute_control
     Eigen::Vector3d base_cmd_vel_max_{1.2, 1.2, 1.2};   // vx, vy, wz 上限 [m/s, m/s, rad/s]
     Eigen::Vector3d base_cmd_vel_min_{-1.2, -1.2, -1.2};  // vx, vy, wz 下限
     bool base_cmd_vel_limit_enable_{false};  // 是否启用 base_cmd_vel 速度限幅
-    double base_cmd_vel_publish_rate_{50.0};  // /move_base/base_cmd_vel 发布频率上限 [Hz]，避免 500Hz 灌满底盘节点
+    double base_cmd_vel_publish_rate_{50.0};  // /move_base/base_cmd_vel 发布频率上限 [Hz]（匹配 urobot 50Hz 消费），避免 500Hz 灌满底盘节点
     std::chrono::steady_clock::time_point last_cmd_vel_pub_time_{};  // 上次发布 /move_base/base_cmd_vel 的时间，用于限频
+    bool last_cmd_vel_stopped_{false};  // 上次已下发零速/锁死状态：仅在运动->停止边沿立即发零，稳态零速保持限频
 
     // ========== 期望力管理器 ==========
     std::unique_ptr<DesiredForceManager> desired_force_manager_;
@@ -401,32 +408,6 @@ namespace wheel_absolute_control
     std::condition_variable lockParameterWake_;
     bool stopLockParameterWorker_{false};  // protected by wait mutex
 
-    struct AsyncHandFkSample {
-      ros::Time stamp;
-      size_t count{0};
-      std::array<std::array<double, 7>, 4> poses{};
-    };
-    struct AsyncArmTrajSample {
-      ros::Time stamp;
-      size_t count{0};
-      std::array<double, 32> pos_deg{};
-      std::array<double, 32> vel_deg{};
-    };
-    struct AsyncCmdPrepareSample {
-      std::array<double, 12> data{};
-    };
-    static constexpr size_t kAsyncTelemetryCapacity = 128;
-    std::array<AsyncHandFkSample, kAsyncTelemetryCapacity> asyncHandFkRing_{};
-    std::atomic<size_t> asyncHandFkRead_{0}, asyncHandFkWrite_{0};
-    std::array<AsyncArmTrajSample, kAsyncTelemetryCapacity> asyncArmTrajRing_{};
-    std::atomic<size_t> asyncArmTrajRead_{0}, asyncArmTrajWrite_{0};
-    std::array<AsyncCmdPrepareSample, kAsyncTelemetryCapacity> asyncCmdPrepareRing_{};
-    std::atomic<size_t> asyncCmdPrepareRead_{0}, asyncCmdPrepareWrite_{0};
-    std::atomic<bool> stopAsyncTelemetryWorker_{false};
-    std::thread asyncTelemetryWorker_;
-    bool last_cmd_vel_was_locked_{false};
-    bool last_cmd_vel_was_stopped_{false};
-
     // ========== 运动学计算 ==========
     std::shared_ptr<humanoid_controller::WaistKinematics> waistKinematics_;
 
@@ -450,8 +431,16 @@ namespace wheel_absolute_control
     bool consistent_arm_reference_applied_this_cycle_{false};
     bool arm_acceleration_feedforward_applied_this_cycle_{false};
     // Stateless gain on ddq from the atomic velocity-IK reference.
-    double arm_ddq_feedforward_gain_{0.25};
-    double arm_inertia_feedforward_scale_{1.0};
+    Eigen::Matrix<double, 18, 1> effective_ddq_gains_;
+    bool rigid_rnea_profile_{false};
+    double j3_torque_limit_{31.9};
+    std::array<double, 14> arm_torque_limits_{{
+        65.0, 48.0, 31.9, 48.0, 14.0, 14.0, 14.0,
+        65.0, 48.0, 31.9, 48.0, 14.0, 14.0, 14.0}};
+    std::array<double, 2> lower_torque_limits_{{467.6, 467.6}};
+    std::array<HighlyDynamic::Pa60J3Guard, 2> pa60_j3_guards_{};
+    std::array<HighlyDynamic::MotorevoArmPtmGuard, 14> arm_ptm_guards_{};
+    std::array<HighlyDynamic::SagittalPendulumDamper, 2> sagittal_pendulum_dampers_{};
     double consistent_arm_reference_timeout_sec_{0.05};
     ArmTrajectoryInterpolator armTrajectoryInterpolator_;
     int armInterpSeenMode_{-1};

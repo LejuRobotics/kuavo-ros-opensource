@@ -1,0 +1,35 @@
+# S62 (kuavo5w-v2 / UCore 4-wheel swerve chassis) 21-DOF real-hardware dynamics overlay.
+# Auto-loaded in rigid_controller.launch after reachability_base / synergy overlays
+# when real:=true, robot_version % 100 == 62, and 21D base motion is enabled.
+#
+# Calibrated from real S62 (400062) UCore chassis identification (2026-12-12-14-36/37 bags):
+# - UCore firmware hard-caps accel/decel ~1.0 m/s^2; commanding 1.6-1.7 m/s^2 caused +14% VX step
+#   overshoot, suspension rebound (+0.028 m/s on brake), and 51.5 rad/s^2 yaw whip.
+# - Effective transport + servo lag (/move_base/base_cmd_vel -> /odom):
+#     VX: 120-140 ms (coast-down ~130 ms)
+#     VY:  80-100 ms (4-wheel swerve alignment)
+#     WZ: 260-320 ms from standstill while 4 swerve pods swivel 0 -> +-45 deg (~250 ms tracking lag)
+# - Critically damped gains + swerve-matched coast leads eliminate bounce, yaw lag-whip, and slam.
+# S62 UCore/Jaten /ukf_odom (e.g. 5.111) publishes child_frame_id:="base_footprint" (co-planar with base_link).
+strict_base_state_frame: false
+reachability_base:
+  base_speed_cap: [0.50, 0.34, 0.50]
+  manual_base_speed_cap: [0.50, 0.34, 0.50]
+  base_accel_limit: [0.85, 0.70, 0.72]
+  base_brake_accel: [0.95, 0.78, 0.80]
+  planner:
+    velocity_kp_xy: 1.65
+    velocity_kp_yaw: 1.35
+    min_effective_vel_xy: 0.035
+    min_effective_vel_yaw: 0.045
+  continuous_footprint:
+    xy_kp: 1.75
+    xy_ff_gain: 0.85
+    xy_coast_lead_s: 0.145
+    yaw_kp: 1.50
+    yaw_ff_gain: 0.65
+    yaw_coast_lead_s: 0.280
+    hand_comfort_kp: 1.65
+    low_retreat_kp: 1.45
+    vel_filter_tau_rise_s: 0.052
+    vel_filter_tau_fall_s: 0.040

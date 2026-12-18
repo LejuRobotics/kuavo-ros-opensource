@@ -54,8 +54,12 @@ class ModelPinocchio {
   Eigen::VectorXd GetPositions(const ModelContext&) const;
   void SetPositions(ModelContext*, const Eigen::VectorXd&) const;
   Joint GetJointByName(const std::string&) const;
+  bool hasFrame(const std::string& name) const;
+  double chainTranslationBound(const std::string& ancestor, const std::string& tip) const;
   const Frame& GetFrameByName(const std::string&) const;
   const Frame& world_frame() const;
+  Eigen::Vector3d centerOfMassInFrame(const ModelContext&, const Frame&) const;
+  double totalMass() const;
   Pose pose(const ModelContext&, const Frame&, const Frame&) const;
   // Spatial rows are explicitly [angular; linear], expressed in expressed.
   // Relative point velocity includes the moving-reference rotation term.

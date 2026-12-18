@@ -282,12 +282,39 @@ private:
         kuavo_e2e::Deadline e2eDeadline(1000000);
         // uint64_t cycle_count = 0;
 
+        // Pace preUpdate() on the same fixed monotonic grid as update() (default 500 Hz).
+        // Previously, once preUpdate() returned true, this SCHED_FIFO prio-90 loop spun
+        // unthrottled (~20 kHz), flooding /joint_cmd (~40,000 msgs in 2s), starving hardware_node,
+        // triggering 25-56 ms Linux RT-throttle stalls, and fast-forwarding RneaBackend::elapsed_ 40x.
+        const double prePeriodSec = 1.0 / std::max(controlFrequency, 1.0);
+        auto advancePreNextTime = [&](struct timespec& t) {
+            t.tv_nsec += static_cast<long>(prePeriodSec * 1e9);
+            while (t.tv_nsec >= 1000000000L) {
+                t.tv_sec += 1;
+                t.tv_nsec -= 1000000000L;
+            }
+        };
+        clock_gettime(CLOCK_MONOTONIC, &next_time);
         while (is_running && ros::ok() && !controller_wheel_real_ptr_->preUpdateComplete())
         {
             if (!controller_wheel_real_ptr_->preUpdate(ros::Time::now())) {
                 ROS_INFO_THROTTLE(1.0, "Waiting for measured startup state...");
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                clock_gettime(CLOCK_MONOTONIC, &next_time);
+                continue;
             }
+            if (controller_wheel_real_ptr_->preUpdateComplete()) break;
+            advancePreNextTime(next_time);
+            struct timespec pre_now;
+            clock_gettime(CLOCK_MONOTONIC, &pre_now);
+            const int64_t pre_lag_ns =
+                (static_cast<int64_t>(pre_now.tv_sec) - static_cast<int64_t>(next_time.tv_sec)) * 1000000000LL +
+                (static_cast<int64_t>(pre_now.tv_nsec) - static_cast<int64_t>(next_time.tv_nsec));
+            if (pre_lag_ns > static_cast<int64_t>(prePeriodSec * 2.0 * 1e9)) {
+                next_time = pre_now;
+                advancePreNextTime(next_time);
+            }
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_time, nullptr);
         }
         // Preparation may take seconds. Anchor the first cycle after it completes.
         lastTime = Clock::now();

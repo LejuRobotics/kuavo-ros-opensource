@@ -1,0 +1,133 @@
+# 500 Hz demand-driven 21-DOF mobile-base overlay for RIGID_WORLD_6D.
+# Loaded after rigid_controller_18d.yaml when enable_reachability_base:=true.
+# Limit-Triggered + HMD-Posture-Gated rule:
+#   1) Fixed current base must be certified infeasible (workspace, 3D link clearance,
+#      approach path, joint/decoupled-waist limits, or static CoM support).
+#   2) Live HMD posture must confirm operator intent (bend-over/crouch for floor pickup,
+#      co-directional chest lead, or large yaw turn) within the local assist radius.
+#   3) A verified nearest planar base pose (x*, y*, yaw*) minimizing swerve-aware cost
+#      dx_b^2 + w_lat * dy_b^2 + (r * dyaw)^2 must complete the SAME task safely.
+# Otherwise base velocity is strictly constrained to IEEE 0.0 (or braked to 0.0).
+world_frame: odom
+enable_base_motion: true
+base_state_timeout: 0.20
+base_session_x_half_range: 5.0
+base_session_y_half_range: 5.0
+base_session_yaw_half_range: 3.14
+
+reachability_base:
+  enabled: true
+  # Calibrated to real kuavo5w-v2 chassis hardware (2026-12-10-19-17..25 bags):
+  # Firmware hard-caps acc=1.0/dec=1.0; VX lag=120ms (80ms delay + 60ms tau), VY lag=100ms,
+  # WZ lag=140ms (BW=0.99Hz, ~0.47 rad/s^2 startup ramp). Keeping command accel inside firmware
+  # envelope eliminates 450ms phase-lag collapse, zero-crossing stall, and parasitic yaw kick.
+  base_speed_cap: [0.66, 0.40, 0.54]
+  base_brake_accel: [1.70, 1.15, 1.25]
+  manual_base_speed_cap: [0.64, 0.40, 0.54]
+  base_accel_limit: [1.60, 1.05, 1.15]
+  base_weight_relocation: 180.0
+  base_weight_manual: 200.0
+  torso_x_weight_scale_relocating: 0.15
+  guide_nullspace_weight: 0.04
+  replan_period_s: 0.016
+  odom_blend_alpha: 0.18
+
+  # HMD posture intent gate & small-range local compensation radius
+  hmd_gate_enabled: true
+  hmd_bend_pitch_trigger_rad: 0.240
+  hmd_bend_pitch_release_rad: 0.170
+  hmd_crouch_z_trigger_m: -0.085
+  hmd_crouch_z_release_m: -0.050
+  hmd_low_pick_hand_z_m: 0.48
+  hmd_low_pick_pitch_trigger_rad: 0.220
+  hmd_low_pick_crouch_z_m: -0.075
+  hmd_codir_xy_trigger_m: 0.105
+  hmd_codir_xy_release_m: 0.050
+  hmd_yaw_cascade_trigger_rad: 0.58
+  hmd_yaw_cascade_release_rad: 0.34
+  max_auto_assist_radius_xy_m: 2.50
+  max_auto_assist_yaw_rad: 1.57
+  live_saturation_pos_err_m: 0.028
+
+  planner:
+    pos_tol_m: 0.025
+    ori_tol_rad: 0.22
+    clearance_margin_trigger_m: 0.004
+    clearance_margin_release_m: 0.008
+    clearance_margin_goal_m: 0.014
+    path_clearance_margin_m: 0.010
+    com_min_margin_m: 0.0
+    equivalent_footprint_radius_m: 0.45
+    max_relocation_xy_m: 2.00
+    max_relocation_yaw_rad: 1.20
+    object_floor_clearance_radius_m: 0.08
+    low_object_height_threshold_m: 0.45
+    approach_pregrasp_lift_m: 0.05
+    prev_goal_hysteresis_cost: 0.0012
+    ik_max_iters: 26
+    path_samples: 8
+    max_fixed_seeds: 8
+    max_candidate_seeds: 4
+    max_search_budget_ms: 14.0
+    velocity_kp_xy: 2.25
+    velocity_kp_yaw: 1.4
+    stop_tol_xy_m: 0.012
+    stop_tol_yaw_rad: 0.025
+    lateral_relocation_cost_scale: 3.0
+    min_effective_vel_xy: 0.035
+    min_effective_vel_yaw: 0.050
+    low_pick_clamp_min_z_m: 0.260
+    low_pick_clearance_trigger_m: 0.032
+    low_pick_clearance_release_m: 0.036
+    low_pick_clearance_goal_m: 0.044
+    comfort_reach_margin_m: 0.055
+    enable_best_effort_fallback: true
+
+  # Continuous 500 Hz URR soft-zone footprint follow + velocity/yaw-rate feedforward
+  # + early continuous bend-squat & unified bumper-standoff retreat (strict IEEE 0.0 inside deadzone).
+  continuous_footprint:
+    enabled: true
+    # Demand-first dual-track XY deadzone:
+    # - When arms are comfortable: strict 0.0 inside +-20 cm workstation zone (zero distraction!)
+    # - When arms near reach/elbow/clearance pressure: early smooth assist from 11 cm (never locks elbows!)
+    xy_deadzone_m: 0.11
+    xy_walk_deadzone_m: 0.20
+    xy_release_m: 0.020
+    xy_ramp_width_m: 0.10
+    xy_kp: 3.5
+    xy_ff_gain: 0.96
+    xy_coast_lead_s: 0.085
+    # Wide in-place torso-twist deadzone (+-33 deg) + real-chassis 1Hz-BW overdamped yaw loop
+    yaw_deadzone_rad: 0.58
+    yaw_release_rad: 0.15
+    yaw_ramp_width_rad: 0.24
+    yaw_turn_intent_rad: 0.24
+    yaw_kp: 2.00
+    yaw_ff_gain: 0.72
+    yaw_coast_lead_s: 0.195
+    walk_yaw_align_deadzone_rad: 0.28
+    # Early Z-fold bend squat + wide hysteretic low-pick calm band [0.49 m, 0.86 m] (37 cm calm width!)
+    low_squat_start_hand_z_m: 0.68
+    low_retreat_hand_z_m: 0.56
+    low_retreat_standoff_near_m: 0.42
+    low_retreat_standoff_low_m: 0.49
+    low_retreat_goal_margin_m: 0.10
+    low_approach_enter_m: 0.86
+    low_approach_goal_m: 0.74
+    low_retreat_deadband_m: 0.024
+    low_retreat_kp: 2.15
+    standup_reanchor_guard_s: 0.85
+    vel_filter_tau_rise_s: 0.024
+    vel_filter_tau_fall_s: 0.018
+    hmd_vel_tau_s: 0.028
+    hmd_vel_stop_timeout_s: 0.045
+    hmd_vel_deadband_mps: 0.035
+    hmd_yaw_vel_deadband_rps: 0.090
+
+  clearance_barrier:
+    enabled: true
+    activation_m: 0.045
+    safe_m: 0.015
+    alpha: 6.0
+    slack_weight: 20000.0
+    payload_mass_kg: 0.0

@@ -29,6 +29,17 @@ class PrivateSimulationSourceTest(unittest.TestCase):
         self.assertLess(callback.index("lock(queueMutex)"), callback.index("absolute_servo.encode"))
         self.assertIn("absolute_servo.configure", generated)
 
+    def test_control_subscribers_disable_nagle_delay(self):
+        generated = prepare(self.source)
+        self.assertIn(
+            'g_nh_ptr->subscribe("/joint_cmd", 1, jointCmdCallback, ros::TransportHints().tcpNoDelay());',
+            generated,
+        )
+        self.assertIn(
+            'g_nh_ptr->subscribe("/move_base/base_cmd_vel", 1, cmdVelCallback, ros::TransportHints().tcpNoDelay());',
+            generated,
+        )
+
     def test_upstream_command_drift_fails_closed(self):
         with self.assertRaises(ValueError):
             prepare(self.source.replace("  // controlCommands.push(tau);", ""))

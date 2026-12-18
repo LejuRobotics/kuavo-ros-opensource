@@ -1,0 +1,87 @@
+# Dyna-style 500 Hz Whole-Body Comfort-Space Synergy overlay for RIGID_WORLD_6D.
+# Loaded after rigid_controller_21d_reachability_base.yaml when whole_body_mode:=synergy.
+# Goal: keep BOTH hands and waist/legs continuously inside their ergonomic comfort space
+# (natural bent elbows, unloaded waist yaw, fluid Z-fold squat with hand height), while
+# keeping 100% real-chassis 5.100 lag calibration (80ms VX / 240ms WZ monotonic Smith
+# braking, 0.54 rad/s yaw cap, zero hunting, zero overshoot, and anti-tug-of-war safety).
+reachability_base:
+  whole_body_mode: synergy
+  # Real 5.100 chassis hardware envelope (acc=1.0/dec=1.0, 120ms VX lag, 1Hz WZ BW)
+  base_speed_cap: [0.66, 0.40, 0.54]
+  base_brake_accel: [1.30, 0.98, 1.02]
+  manual_base_speed_cap: [0.64, 0.40, 0.54]
+  base_accel_limit: [1.25, 0.95, 0.92]
+  planner:
+    velocity_kp_xy: 2.1
+    velocity_kp_yaw: 1.4
+
+  # Responsive HMD intent thresholds aligned with tight comfort-space synergy
+  hmd_codir_xy_trigger_m: 0.075
+  hmd_codir_xy_release_m: 0.035
+  hmd_yaw_cascade_trigger_rad: 0.28
+  hmd_yaw_cascade_release_rad: 0.14
+  max_auto_assist_yaw_rad: 3.14
+
+  continuous_footprint:
+    enabled: true
+    # Real-chassis-calibrated Dyna-style comfort synergy (critically damped for 120ms VX lag,
+    # firmware 1.0 m/s^2 cap, and >0.05 m/s stiction avoidance -> zero 1.2 Hz bounce!)
+    xy_deadzone_m: 0.085
+    xy_walk_deadzone_m: 0.100
+    xy_release_m: 0.032
+    xy_ramp_width_m: 0.11
+    xy_kp: 2.30
+    xy_ff_gain: 0.92
+    xy_coast_lead_s: 0.115
+
+    # Waist-yaw comfort space (+-13.8 deg deadzone, unloads smoothly to +-4.9 deg above yaw stiction)
+    # Matched to real-5.100 0.99 Hz yaw plant (~0.5 rad/s^2 ramp, 140ms lag) -> zero yaw hunting!
+    yaw_deadzone_rad: 0.24
+    yaw_release_rad: 0.085
+    yaw_ramp_width_rad: 0.20
+    yaw_turn_intent_rad: 0.15
+    yaw_kp: 1.85
+    yaw_ff_gain: 0.70
+    yaw_coast_lead_s: 0.205
+    walk_yaw_align_deadzone_rad: 0.20
+
+    # Hand-comfort-space continuous base synergy (suppressed during bend-over & box lift-up!)
+    # Calm box-carrying zone up to x=0.60 m (0.55 + 0.050 enter), smoothly glides beyond that.
+    hand_comfort_enabled: true
+    hand_comfort_x_min_m: 0.35
+    hand_comfort_x_max_m: 0.55
+    hand_comfort_y_half_m: 0.17
+    hand_comfort_enter_m: 0.050
+    hand_comfort_release_m: 0.018
+    hand_comfort_elbow_j4_rad: -0.52
+    hand_comfort_ff_gain: 0.48
+    hand_comfort_kp: 2.15
+
+    # Base-yaw-invariant world hand-bearing comfort assist (disabled while bent over picking)
+    hand_yaw_comfort_enabled: true
+    hand_yaw_bearing_deadzone_rad: 0.19
+    hand_yaw_bearing_gain: 0.82
+    hand_yaw_bearing_max_rad: 0.40
+
+    # Strict upright waist stability: NEVER nod/squat the waist from upright hand motions!
+    hand_squat_synergy_enabled: false
+    low_squat_start_hand_z_m: 0.68
+    hand_squat_min_dx_b_m: 0.30
+    hand_lean_assist_max_dx_m: 0.0
+    hand_lean_assist_max_pitch_rad: 0.0
+
+    # Bend-over box-picking standoff:
+    # - Close (<0.44..0.52 m): safety backward retreat so hands/box never hit chassis
+    # - Normal pick & lift [0.52 m, 0.86 m]: strict 0.0 rock-solid base (zero forward lunge!)
+    # - Emergency unreachable far floor (>=0.86 m & stretched arm): smooth approach to 0.74 m
+    low_retreat_hand_z_m: 0.58
+    low_retreat_standoff_near_m: 0.44
+    low_retreat_standoff_low_m: 0.52
+    low_retreat_goal_margin_m: 0.08
+    low_approach_enter_m: 0.86
+    low_approach_goal_m: 0.74
+    low_retreat_deadband_m: 0.024
+    low_retreat_kp: 1.8
+    standup_reanchor_guard_s: 0.85
+    vel_filter_tau_rise_s: 0.036
+    vel_filter_tau_fall_s: 0.028

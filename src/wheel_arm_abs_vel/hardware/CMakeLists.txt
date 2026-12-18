@@ -80,10 +80,10 @@ set(PRIVATE_SOURCES ${CAN_SOURCES} ${MOTOR_SOURCES} ${CLAW_SOURCES} ${DEX_SOURCE
   ${PRIVATE_SDK}/canbus_sdk/src/canbus_ctrl.cpp
   ${PRIVATE_SDK}/leju_claw_driver/src/lejuclaw_can_customed.cpp
   hardware_node/src/hardware_node.cc hardware_node/src/sg100_hand_driver.cpp
-  ${HW_BASE}/hardware_node/src/sg100_joint_limit_monitor.cpp
   ${HW_BASE}/hardware_node/include/hardware_node/touch_dexhand_ros1.cpp
   ${HW_BASE}/hardware_node/src/revo2_dexhand_ros.cpp
-  sg100/src/SG100GestureLibrary.cpp sg100/src/SG100HandBridge.cpp ${MOTION}/src/SG100JointLimits.cpp
+  sg100/src/SG100GestureLibrary.cpp sg100/src/SG100HandBridge.cpp
+  sg100/src/SG100CommandLimits.cpp ${MOTION}/src/SG100JointLimits.cpp
   hardware_plant/src/hardware_plant.cc hardware_plant/src/lejuclaw_controller.cc)
 foreach(name actuators_interface.cpp Kalman.cpp kalman_estimate.cc utils.cpp motor_status_manager.cpp touch_hand_controller.cpp linker_hand_mapping.cpp revo2_hand_controller.cpp ec_firmware_param_check.cpp)
   list(APPEND PRIVATE_SOURCES ${PLANT}/src/${name})
@@ -130,7 +130,7 @@ target_compile_options(nodelet_absolute_hardware PRIVATE -fvisibility=hidden -fv
 target_link_options(nodelet_absolute_hardware PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--exclude-libs,ALL)
 install(TARGETS nodelet_absolute_hardware LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
 if(CATKIN_ENABLE_TESTING)
-  foreach(name sg100_control_policy sg100_initialization_retry sg100_command_parameters can_feedback_regression rt_send_limiter)
+  foreach(name sg100_control_policy sg100_initialization_retry sg100_command_parameters sg100_command_limits can_feedback_regression rt_send_limiter)
     add_executable(absolute_${name}_test ../test/${name}_test.cpp)
     target_compile_options(absolute_${name}_test PRIVATE -UNDEBUG)
     target_link_libraries(absolute_${name}_test PRIVATE absolute_hardware_impl gtest_main gtest)

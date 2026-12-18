@@ -7,6 +7,7 @@ namespace velocity_ik {
 struct ForearmRollSettings {
   bool enabled{false};
   double max_shoulder_roll_assist_rad_s{0.};
+  double transient_roll_assist_rad_s{-1.};
   double saturated_roll_weight_scale{.15};
   double position_limit_roll_assist_scale{0.};
   double weight_transition_rad_s{.35};
@@ -18,6 +19,8 @@ struct ForearmRollSettings {
   double roll_pivot_radius_extension_m{0.};
   double wrist_pivot_radius_m{.22};
   double wrist_pivot_onset_rad_s{.9};
+  double wrist_quiet_speed_onset_m_s{0.};
+  double wrist_quiet_speed_full_m_s{0.};
   double elbow_quiet_speed_onset_m_s{0.};
   double elbow_quiet_speed_full_m_s{0.};
   double elbow_quiet_error_onset_m{0.};
@@ -48,7 +51,8 @@ inline ProximalRollWeights proximalRollWeights(
   const double onset = settings.wrist_pivot_onset_rad_s;
   if (speed <= onset) return weights;
   const double turning = rollSmoothStep((speed - onset) / onset);
-  const double radius = (linear_ff - angular_ff.cross(wrist_to_tcp)).norm() / speed;
+  const double wrist_speed = (linear_ff - angular_ff.cross(wrist_to_tcp)).norm();
+  const double radius = wrist_speed / speed;
   const auto pivot = [&](double limit) {
     return turning * rollSmoothStep((limit - radius) / (.5 * limit));
   };
@@ -57,6 +61,14 @@ inline ProximalRollWeights proximalRollWeights(
     const double fraction = roll_axis.dot(angular_ff) / speed;
     weights.axial_pivot = settings.wrist_pivot_proximal_weight * fraction * fraction *
         pivot(settings.wrist_pivot_radius_m + settings.roll_pivot_radius_extension_m);
+  }
+  if (settings.wrist_quiet_speed_onset_m_s > 0.) {
+    const double full = settings.wrist_quiet_speed_full_m_s > settings.wrist_quiet_speed_onset_m_s
+        ? settings.wrist_quiet_speed_full_m_s : 2. * settings.wrist_quiet_speed_onset_m_s;
+    const double wrist_quiet = 1. - rollSmoothStep(
+        (wrist_speed - settings.wrist_quiet_speed_onset_m_s) / (full - settings.wrist_quiet_speed_onset_m_s));
+    weights.pivot *= wrist_quiet;
+    weights.axial_pivot *= wrist_quiet;
   }
   // A large unresolved axial orientation error during a turn can recruit J2
   // even when the source wrist center also translates. Keep the position task
@@ -87,7 +99,7 @@ struct ForearmRollTask {
   Eigen::Vector3d velocity;
   Eigen::Matrix3d sqrt_weight{Eigen::Matrix3d::Identity()};
   bool saturated{false};
-  double feasible_joint_speed{0.}, activation{0.};
+  double feasible_joint_speed{0.}, desired_joint_speed{0.}, activation{0.};
 };
 
 // The one-step box can exclude zero, especially during reversals. Keep its
@@ -112,8 +124,12 @@ inline ForearmRollTask forearmRollTask(const Eigen::Vector3d& velocity,
 
   const bool upper_saturated = joint_request > hi;
   const double outward = upper_saturated ? upper_outward_scale : lower_outward_scale;
-  const double assist = settings.max_shoulder_roll_assist_rad_s *
-      (outward + (1. - outward) * settings.position_limit_roll_assist_scale);
+  const double pos_lim_assist =
+      settings.max_shoulder_roll_assist_rad_s * settings.position_limit_roll_assist_scale;
+  const double free_assist = settings.transient_roll_assist_rad_s >= 0.
+      ? settings.transient_roll_assist_rad_s
+      : settings.max_shoulder_roll_assist_rad_s;
+  const double assist = outward * free_assist + (1. - outward) * pos_lim_assist;
   // Same-direction proximal roll has already spent part of the assist budget.
   // Opposite-direction roll can be necessary for translation with a level hand.
   const double direction = upper_saturated ? 1. : -1.;
@@ -123,7 +139,8 @@ inline ForearmRollTask forearmRollTask(const Eigen::Vector3d& velocity,
   task.activation = rollSmoothStep((excess - settings.excess_deadband_rad_s) / settings.weight_transition_rad_s);
   const double scale = 1. - (1. - settings.saturated_roll_weight_scale) * task.activation;
   task.saturated = true;
-  task.feasible_joint_speed = std::clamp(joint_request / norm, lower, upper);
+  task.desired_joint_speed = joint_request / norm;
+  task.feasible_joint_speed = std::clamp(task.desired_joint_speed, lower, upper);
   task.velocity += (command - requested) * axis;
   task.sqrt_weight += (std::sqrt(scale) - 1.) * axis * axis.transpose();
   return task;

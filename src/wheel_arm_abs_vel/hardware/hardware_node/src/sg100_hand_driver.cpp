@@ -14,7 +14,7 @@
  *
  * roslaunch 示例:
  *   roslaunch motion_capture_ik sg100_hand_control.launch
- *     sg100_left_port:=/dev/LJ485A sg100_right_port:=/dev/LJ485B
+ *     sg100_left_port:=/dev/lefthand sg100_right_port:=/dev/righthand
  *     sg100_baudrate:=1000000 sg100_control_rate:=100.0 sg100_cmd_filter_alpha:=0.2
  *
  * 命令位置在话题上为弧度,下发 SDK 时换算为度(rad * 180/pi → deg);
@@ -31,8 +31,8 @@
  */
 
 #include "hardware_node/sg100_hand_driver.h"
-#include "motion_capture_ik/SG100RuntimeConfig.h"
 #include "hardware_node/sg100_command_encoding.h"
+#include "motion_capture_ik/SG100RuntimeConfig.h"
 
 #include "wheel_arm_abs_vel/sg100/SG100HandBridge.h"
 
@@ -44,7 +44,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -243,8 +245,8 @@ SG100HandROSNode::~SG100HandROSNode() {
 
 bool SG100HandROSNode::initialize() {
     // Load parameters
-    pnh_.param<std::string>("sg100_left_port", left_port_, "/dev/LJ485A");
-    pnh_.param<std::string>("sg100_right_port", right_port_, "/dev/LJ485B");
+    pnh_.param<std::string>("sg100_left_port", left_port_, "/dev/lefthand");
+    pnh_.param<std::string>("sg100_right_port", right_port_, "/dev/righthand");
     pnh_.param<int>("sg100_baudrate", baudrate_, 1000000);
     // SG100 参数统一加 sg100_ 前缀：避免 /control_rate、/position_kp 这类泛名与其它模块撞车。
     // 驱动只在 end_effector_type == heiman 时被创建（见 hardware_node.cc），故这些参数仅黑漫机型生效。
@@ -281,8 +283,16 @@ bool SG100HandROSNode::initialize() {
     imp_kp_ = std::min(imp_kp_, 10.0f);
     pnh_.param<bool>("sg100_debug_state", sg100_debug_state_, false);
     ROS_INFO("SG100 Hand ROS Node initializing...");
-    ROS_INFO("  Left hand: %s on %s", left_hand_name_.c_str(), left_port_.c_str());
-    ROS_INFO("  Right hand: %s on %s", right_hand_name_.c_str(), right_port_.c_str());
+    auto formatPort = [](const std::string& p) -> std::string {
+        if (p.empty()) return "(disabled)";
+        char resolved[PATH_MAX];
+        if (::realpath(p.c_str(), resolved) != nullptr && p != resolved) {
+            return p + " -> " + resolved;
+        }
+        return p;
+    };
+    ROS_INFO("  Left hand: %s on %s", left_hand_name_.c_str(), formatPort(left_port_).c_str());
+    ROS_INFO("  Right hand: %s on %s", right_hand_name_.c_str(), formatPort(right_port_).c_str());
     ROS_INFO("  Baudrate: %d", baudrate_);
     ROS_INFO("  Control rate: %.1f Hz", control_hz_);
     ROS_INFO("  Output limit SDK: %.3f (direct encoding)  PID kp/ki/kd: %.4f / %.4f / %.4f",
@@ -368,7 +378,6 @@ int SG100HandROSNode::getHandJointsNum() const {
 }
 
 void SG100HandROSNode::shutdown() {
-    joint_limit_timer_.stop();
     gesture_.reset();
     if (!is_running_ && !sdk_initialized_) {
         HighlyDynamic::unlockSg100Config(angle_map_lock_fd_);
@@ -405,7 +414,6 @@ void SG100HandROSNode::shutdown() {
 }
 
 void SG100HandROSNode::setupROSInterfaces() {
-    setupJointLimitMonitor();
     // Subscribe to hand commands
     cmd_sub_ = nh_.subscribe("/sg100_hand_command", 256,
                              &SG100HandROSNode::handCommandCallback, this);
@@ -855,6 +863,30 @@ bool SG100HandROSNode::readPhysicalUserAngles(unsigned side,
             return false;
         }
         out_user_deg[i] = user_deg;
+    }
+    // Sanity check: left and right SG100 joint_angle_map.json have exact opposite
+    // signs (a_L = -a_R, b = 0) with identical [min, max] bounds. If udev rules swap
+    // /dev/lefthand and /dev/righthand, unidirectional joints (notably J9/thumb in
+    // [0, 180] deg) read deeply negative (e.g. -50..-70 deg) and drive into hard stops.
+    float current_viol_deg = 0.0f;
+    float flipped_viol_deg = 0.0f;
+    for (int i = 0; i < JOINT_COUNT; ++i) {
+        const float lo_deg = safe.lower[i] * kRadToDeg;
+        const float hi_deg = safe.upper[i] * kRadToDeg;
+        auto viol = [lo_deg, hi_deg](float v) {
+            return (v < lo_deg ? lo_deg - v : 0.0f) + (v > hi_deg ? v - hi_deg : 0.0f);
+        };
+        current_viol_deg += viol(out_user_deg[i]);
+        flipped_viol_deg += viol(-out_user_deg[i]);
+    }
+    if (current_viol_deg > 35.0f && current_viol_deg > flipped_viol_deg + 25.0f) {
+        const std::string& port = side ? right_port_ : left_port_;
+        ROS_ERROR("SG100 %s (%s) raw resting angles appear SIGN-INVERTED "
+                  "(limit_violation=%.1f deg vs sign_flipped=%.1f deg, J9=%.1f deg)! "
+                  "/dev/lefthand and /dev/righthand are likely SWAPPED — check "
+                  "/etc/udev/rules.d/98-sg100-hands.rules or override sg100_left_port/sg100_right_port.",
+                  side ? "right" : "left", port.c_str(),
+                  current_viol_deg, flipped_viol_deg, out_user_deg[8]);
     }
     return true;
 }
@@ -1365,7 +1397,6 @@ void SG100HandROSNode::publishState() {
                               warnings.c_str());
         }
     }
-    checkJointPositionLimits();
     state_pub_.publish(state_msg);
 
     // Publish filtered command (the exact values sent to SDK this cycle, after low-pass filtering)

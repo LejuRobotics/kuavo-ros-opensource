@@ -20,6 +20,19 @@ int main(){
  WeightedQp qp;Eigen::MatrixXd empty(0,1);Eigen::VectorXd ev(0),solution;g<<-.5;int code;WeightedQp::Stats stats;
  bool ok=qp.solve(H,g,lo,hi,empty,ev,ev,&solution,&code,&stats);
  assert(ok&&code==0&&stats.native_status==0&&stats.primal<=1e-6);++count;
+ // Repeated feasible solves must return the exact locked coordinate while
+ // the coupled free coordinate tracks its changing task.
+ Eigen::Matrix2d coupled_h;
+ coupled_h << 2., .5, .5, 1.;
+ Eigen::Vector2d fixed_lo(0., -1.), fixed_hi(0., 1.);
+ Eigen::MatrixXd no_rows(0,2);
+ for (int i = 0; i < 64; ++i) {
+   const double target = i % 2 ? .31 : -.27;
+   const Eigen::Vector2d drive(.7, -target);
+   ok = qp.solve(coupled_h,drive,fixed_lo,fixed_hi,no_rows,ev,ev,&solution,&code,&stats);
+   assert(ok && solution(0) == 0. && std::abs(solution(1) - target) < 1.e-7);
+ }
+ ++count;
  Eigen::VectorXd cl(1),cu(1);cl<<2.;cu<<3.;
  ok=qp.solve(H,g,lo,hi,C,cl,cu,&solution,&code,&stats);
  assert(!ok && code!=0);++count;

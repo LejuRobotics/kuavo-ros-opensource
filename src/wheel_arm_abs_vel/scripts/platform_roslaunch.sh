@@ -5,7 +5,7 @@ absolute_entry=false
 fence_entry=false
 if [[ "$1" == wheel_arm_abs_vel ]]; then
   case "$2" in
-    load_kuavo_real_velocity_ik.launch|load_kuavo_mujoco_velocity_ik.launch|load_kuavo_absolute_sim_base.launch|quest_velocity_ik.launch|quest_windows_udp.launch|pico_velocity_ik.launch)
+    load_kuavo_real_velocity_ik.launch|load_kuavo_mujoco_velocity_ik.launch|load_kuavo_absolute_sim_base.launch|quest_rigid_controller.launch|quest_dds_rigid_controller.launch|pico_rigid_controller.launch|quest_webxr_rigid_controller.launch|rigid_controller.launch)
       absolute_entry=true ;;
     control.launch)
       selector=legacy
@@ -25,6 +25,34 @@ elif [[ "$1" == noitom_hi5_hand_udp_python ]]; then
     launch_quest3_ik.launch|launch_quest3_ik_videostream_orbbec.launch|launch_dual_quest3_ik.launch)
       fence_entry=true ;;
   esac
+fi
+# On UCore chassis hosts (e.g. S62/400062), promote ROS_IP to 192.168.26.1 BEFORE
+# roslaunch starts rosmaster so rosmaster itself (and all non-wrapped nodes like
+# /rosout and /nodelet_rosbag) advertise 192.168.26.1 instead of kuavo_master,
+# matching leju-robot-core-beta run_mobile_base_bridge.sh.
+if [[ "$1" == wheel_arm_abs_vel ]]; then
+  _cli_ros_ip=""
+  for _arg in "$@"; do
+    case "$_arg" in
+      ros_ip:=*) _cli_ros_ip="${_arg#*:=}" ;;
+    esac
+  done
+  if [[ -n "$_cli_ros_ip" && "$_cli_ros_ip" != auto ]]; then
+    unset ROS_HOSTNAME
+    export ROS_IP="$_cli_ros_ip"
+  else
+    _explicit_ipv4=false
+    for _v in "${ROS_IP:-}" "${ROS_HOSTNAME:-}"; do
+      if [[ "$_v" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        _explicit_ipv4=true
+      fi
+    done
+    _ip_bin="$(command -v ip 2>/dev/null || echo /sbin/ip)"
+    if [[ "$_explicit_ipv4" == false && -x "$_ip_bin" ]] && "$_ip_bin" -4 -o addr show 2>/dev/null | grep -q ' 192\.168\.26\.1/'; then
+      unset ROS_HOSTNAME
+      export ROS_IP=192.168.26.1
+    fi
+  fi
 fi
 if [[ "$absolute_entry" != true && "$fence_entry" != true ]]; then
   exec roslaunch "$@"

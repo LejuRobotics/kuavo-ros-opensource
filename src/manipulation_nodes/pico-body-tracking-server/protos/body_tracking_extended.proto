@@ -13,6 +13,7 @@ message VRData {
   optional RobotData robot_data = 5;
   optional VrCommandData vr_command = 6;
   optional DelayDiagnosticCommand delayed_diagnosis_command = 7; // 开启延迟诊断命令
+  optional RigidTeleopFrame rigid_frame = 8;
 }
 
 message Header{
@@ -55,6 +56,20 @@ message ControllerState {
   double grip_value = 5;
   double trigger_value = 6;
   repeated double thumbstick = 7;
+  bool primary_touched = 8;     // X (left) / A (right) capacitive touch
+  bool secondary_touched = 9;   // Y (left) / B (right) capacitive touch
+}
+
+message HapticCommand {
+  uint64 event_seq = 1;         // Monotonic sequence per session (trigger once when event_seq > last_seq)
+  uint32 hand_mask = 2;         // 1=left, 2=right, 3=both
+  uint32 pattern = 3;           // 1=short1, 2=short2, 3=weak_short1, 4=weak_short2(base_linkage_on), 5=strong_short2(reject/limit), 6=long1(stop/tracking_loss/comm_fault)
+  float amplitude = 4;          // [0.0, 1.0]
+  uint32 pulse_ms = 5;          // Single pulse duration (ms)
+  uint32 gap_ms = 6;            // Inter-pulse gap (ms) when pulse_count > 1
+  uint32 pulse_count = 7;       // 1 or 2
+  uint32 priority = 8;          // 0=confirm, 1=warn/limit, 2=fault/stop (preempts lower priority)
+  string reason = 9;            // Machine-readable tag (mode_work, base_linkage_on, base_linkage_off, fold_enabled, arm_limit_left, soft_stop, tracking_loss, comm_fault)
 }
 
 message RobotData {
@@ -63,6 +78,7 @@ message RobotData {
   repeated double eef_cur = 3;
   ControlMode control_mode = 4;
   optional DelayedDiagnosisResult delayed_diagnosis_result = 5; // 延迟诊断结果
+  optional HapticCommand haptic = 6;                            // 下行手柄触觉震动指令
 }
 
 message VrCommandData {
@@ -76,4 +92,45 @@ message ControlMode {
 
 message DelayDiagnosticCommand {
   bool run = 1; // True  启动 // False 停止/取消
+}
+
+message Vec3d {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+message RigidDeviceState {
+  Pose pose = 1;
+  Vec3d linear_velocity = 2;
+  Vec3d angular_velocity = 3;
+  bool pose_valid = 4;
+  bool velocity_valid = 5;
+}
+
+enum ControllerPoseSpace {
+  CONTROLLER_POSE_UNKNOWN = 0;
+  CONTROLLER_POSE_GRIP = 1;
+  CONTROLLER_POSE_AIM = 2;
+  CONTROLLER_POSE_BODY_HAND = 3;
+}
+
+enum PoseTimeDomain {
+  POSE_TIME_DOMAIN_UNKNOWN = 0;
+  POSE_TIME_PREDICTED_DISPLAY = 1;
+  POSE_TIME_MONOTONIC_NOW = 2;
+}
+
+// All devices are sampled in one OpenXR Stage/LocalFloor coordinate system.
+message RigidTeleopFrame {
+  int64 pose_time_ns = 1;
+  int64 send_time_ns = 2;
+  PoseTimeDomain pose_time_domain = 3;
+  uint64 frame_seq = 4;
+  uint32 tracking_epoch = 5;
+  ControllerPoseSpace pose_space = 6;
+  float nominal_rate_hz = 7;
+  RigidDeviceState hmd = 8;
+  RigidDeviceState left_controller = 9;
+  RigidDeviceState right_controller = 10;
 }

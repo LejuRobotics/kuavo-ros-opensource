@@ -1,0 +1,40 @@
+# S63 (kuavo5w-v3 / Jaten chassis) 21-DOF dynamics overlay.
+# Auto-loaded in rigid_controller.launch after reachability_base / synergy overlays
+# when robot_version == 63 and 21D base motion is enabled.
+#
+# Calibrated from real S63 Jaten chassis identification (2026-12-11, Stages 0-4):
+# - /odom (60 Hz) vs /move_base/odom_twist (50 Hz): 0 ms extra lag (~13 ms fresher on /odom).
+# - Stiction deadband: VX/VY ~0.04 m/s, WZ ~0.03 rad/s.
+# - Bode sweep (0.4-1.5 Hz):
+#     VX: -3 dB BW ~1.40 Hz, +1.73 dB resonance @ 0.8 Hz, eq lag ~180-215 ms.
+#     VY: -3 dB BW ~1.38 Hz, +1.41 dB resonance @ 0.8 Hz, eq lag ~180-225 ms.
+#     WZ: -3 dB BW >1.50 Hz, no resonance, eq lag ~110-120 ms.
+# - /leju_node clamps base_cmd_vel_max_acc=1.0; unfiltered steps excite 0.8 Hz ring/bounce.
+# - Stage 4 closed-loop Smith stop verified 0.00 overshoot & 0 reversals on VX, VY, WZ:
+#     VX/VY: kp=1.65, coast_lead=0.21 s, brake_accel=0.90 m/s^2
+#     WZ:    kp=2.00, coast_lead=0.14 s, brake_accel=1.00 rad/s^2
+# S63 Jaten /odom publishes child_frame_id:="base_footprint" (whereas v2 ucore uses "base_link").
+# Disable strict child_frame_id check so rigid_velocity_ik accepts S63 /odom directly.
+strict_base_state_frame: false
+
+reachability_base:
+  base_speed_cap: [0.45, 0.32, 0.54]
+  manual_base_speed_cap: [0.45, 0.32, 0.54]
+  base_accel_limit: [0.85, 0.75, 0.90]
+  base_brake_accel: [0.95, 0.85, 1.00]
+  planner:
+    velocity_kp_xy: 1.65
+    velocity_kp_yaw: 1.80
+    min_effective_vel_xy: 0.040
+    min_effective_vel_yaw: 0.035
+  continuous_footprint:
+    xy_kp: 1.65
+    xy_ff_gain: 0.85
+    xy_coast_lead_s: 0.210
+    yaw_kp: 2.00
+    yaw_ff_gain: 0.78
+    yaw_coast_lead_s: 0.140
+    hand_comfort_kp: 1.65
+    low_retreat_kp: 1.50
+    vel_filter_tau_rise_s: 0.048
+    vel_filter_tau_fall_s: 0.036

@@ -44,7 +44,7 @@ struct ContinuousRotation {
       const Eigen::Vector3d next=v+a*h, rotation=.5*(v+next)*h;
       if(rotation.norm()>1e-12)
         q=Eigen::Quaterniond(Eigen::AngleAxisd(rotation.norm(),rotation.normalized()))*q;
-      q.normalize();v=next;
+      q.normalize();v=next;this->a=a;
     }
   }
 };

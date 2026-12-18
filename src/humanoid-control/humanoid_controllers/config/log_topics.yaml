@@ -17,6 +17,9 @@ topics:
   - /waist_yaw_kinematic
   - /pose
   - /quest_joystick_data
+  - /wheel_arm/vr_rigid_frame
+  - /wheel_arm/rigid_teleop_target
+  - /wheel_arm/rigid_anchor
   - /rosout
   - /rosout_agg
   - /stop_robot

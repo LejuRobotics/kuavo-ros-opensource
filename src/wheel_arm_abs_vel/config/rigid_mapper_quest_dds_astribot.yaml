@@ -1,0 +1,16 @@
+# Astribot S1 WebXR grip-to-tool pose, expressed in QRT1 axes (forward, left, up).
+mapping_mode: astribot_absolute
+absolute_target_at_tcp: true
+rigid_tool_registration: true
+left_controller_to_wrist_offset: [0.02990381, 0.030, -0.045]
+right_controller_to_wrist_offset: [0.02990381, -0.030, -0.045]
+left_grip_to_tcp_rpy_deg: [0.0, -60.0, 0.0]
+right_grip_to_tcp_rpy_deg: [0.0, -60.0, 0.0]
+robot_neck_offset_from_torso: [0.08, 0.0, 0.25]
+hmd_to_neck_pivot_local: [0.0, 0.0, -0.20]
+position_scale: 1.0
+tracking_correction_speed: 0.08
+catchup_linear_speed: 0.35
+catchup_angular_speed: 1.60
+keymap_profile: dual_mode_grip
+enable_vr_stop_robot: true

@@ -1,0 +1,21 @@
+#include "std_msgs/msgs/Header.idl"
+
+module leju { module msg { module dds_ {
+
+struct QuestHapticCommand_ {
+    std_msgs::msg::dds_::Header_ header;
+    uint64 command_seq;
+    octet hand;
+    octet pattern;
+    octet priority;
+    float amplitude;
+    float duration_s;
+    float gap_s;
+    uint16 repeat_count;
+    string<96> reason;
+    uint32 voice_code;
+    boolean voice_interrupt;
+    uint32 voice_ttl_ms;
+};
+
+}; }; };

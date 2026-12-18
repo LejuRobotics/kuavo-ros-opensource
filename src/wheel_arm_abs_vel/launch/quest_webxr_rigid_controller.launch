@@ -1,0 +1,67 @@
+<launch>
+  <arg name="robot_version" default="$(optenv ROBOT_VERSION 62)"/>
+  <arg name="real" default="false"/>
+  <arg name="webxr_host" default="0.0.0.0"/>
+  <arg name="webxr_port" default="8443"/>
+  <arg name="webxr_https" default="false" doc="Enable self-signed HTTPS/WSS for LAN Wi-Fi; keep false for USB adb reverse localhost"/>
+  <arg name="webxr_adb" default="true" doc="Automatically maintain USB adb reverse tcp:PORT tcp:PORT"/>
+  <arg name="webxr_record_csv" default="" doc="Optional path to record 66-column Quest native v1 CSV"/>
+  <arg name="dynamic_bandwidth_hz" default="10.0"/>
+  <arg name="stiffness" default="Flexible"/>
+  <arg name="rnea_profile" default="rigid"/>
+  <arg name="start_controller" default="true"/>
+  <arg name="teleop_mode" default="absolute" doc="Teleop mode: absolute (1:1 global pose, X+A start/reset, auto-follow &amp; joint-interp on Grip) or incremental (Side Grip direct start &amp; incremental wrist/position)"/>
+  <arg name="dynamics_backend" default="rnea" doc="executing dynamics backend, wbc or rnea"/>
+  <arg name="record_acceptance" default="false" doc="500 Hz IK trace, diagnostics and formal reference mirror"/>
+  <arg name="mapper_config" default=""/>
+  <arg name="position_scale" default=""/>
+  <arg name="wrist_to_tcp_position_ratio" default=""/>
+  <arg name="ee_type" default="auto"/>
+  <arg name="sg100_enabled" default="true"/>
+  <arg name="dexhand_front_trigger" default="true"/>
+  <arg name="head_control_mode" default="track_hand"/>
+  <arg name="head_track_target" default="both_hands_midpoint"/>
+  <arg name="enable_torso_follow" default="false"/>
+  <arg name="enable_vr_stop_robot" default=""/>
+  <arg name="waist_limit_profile" default="standard" doc="Waist/IK bend limit profile: standard | deep | floor_pick"/>
+  <arg name="whole_body_mode" default="default"/>
+  <arg name="enable_reachability_base" default="true"/>
+  <arg name="base_locked" default="false"/>
+  <arg name="default_work_base_linkage_enabled" default="false"/>
+  <arg name="ros_ip" default="auto"/>
+  <arg name="scene_xml" default=""/>
+
+  <node pkg="wheel_arm_abs_vel" type="quest_webxr_bridge.py" name="quest_webxr_bridge" output="screen" required="true"
+        launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background"
+        args="$(eval '--host ' + arg('webxr_host') + ' --port ' + str(arg('webxr_port')) + ' --udp-bind 127.0.0.1 --udp-port 10019' + (' --https' if arg('webxr_https') else '') + ('' if arg('webxr_adb') else ' --no-adb') + ((' --record-csv ' + arg('webxr_record_csv')) if arg('webxr_record_csv') != '' else ''))"/>
+
+  <include file="$(find wheel_arm_abs_vel)/launch/quest_rigid_controller.launch">
+    <arg name="robot_version" value="$(arg robot_version)"/>
+    <arg name="real" value="$(arg real)"/>
+    <arg name="peer_ip" value="127.0.0.1"/>
+    <arg name="dynamic_bandwidth_hz" value="$(arg dynamic_bandwidth_hz)"/>
+    <arg name="stiffness" value="$(arg stiffness)"/>
+    <arg name="rnea_profile" value="$(arg rnea_profile)"/>
+    <arg name="start_controller" value="$(arg start_controller)"/>
+    <arg name="teleop_mode" value="$(arg teleop_mode)"/>
+    <arg name="dynamics_backend" value="$(arg dynamics_backend)"/>
+    <arg name="record_acceptance" value="$(arg record_acceptance)"/>
+    <arg name="mapper_config" value="$(arg mapper_config)"/>
+    <arg name="position_scale" value="$(arg position_scale)"/>
+    <arg name="wrist_to_tcp_position_ratio" value="$(arg wrist_to_tcp_position_ratio)"/>
+    <arg name="ee_type" value="$(arg ee_type)"/>
+    <arg name="sg100_enabled" value="$(arg sg100_enabled)"/>
+    <arg name="dexhand_front_trigger" value="$(arg dexhand_front_trigger)"/>
+    <arg name="head_control_mode" value="$(arg head_control_mode)"/>
+    <arg name="head_track_target" value="$(arg head_track_target)"/>
+    <arg name="enable_torso_follow" value="$(arg enable_torso_follow)"/>
+    <arg name="enable_vr_stop_robot" value="$(arg enable_vr_stop_robot)"/>
+    <arg name="waist_limit_profile" value="$(arg waist_limit_profile)"/>
+    <arg name="whole_body_mode" value="$(arg whole_body_mode)"/>
+    <arg name="enable_reachability_base" value="$(arg enable_reachability_base)"/>
+    <arg name="base_locked" value="$(arg base_locked)"/>
+    <arg name="default_work_base_linkage_enabled" value="$(arg default_work_base_linkage_enabled)"/>
+    <arg name="ros_ip" value="$(arg ros_ip)"/>
+    <arg name="scene_xml" value="$(arg scene_xml)"/>
+  </include>
+</launch>

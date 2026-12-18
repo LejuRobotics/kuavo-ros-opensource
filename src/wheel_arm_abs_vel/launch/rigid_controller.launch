@@ -1,0 +1,155 @@
+<launch>
+  <arg name="input_source"/>
+  <arg name="robot_version"/>
+  <arg name="real"/>
+  <arg name="peer_ip"/>
+  <arg name="dynamic_bandwidth_hz"/>
+  <arg name="stiffness"/>
+  <arg name="rnea_profile"/>
+
+  <arg name="start_controller" default="true"/>
+  <arg name="teleop_mode" default="absolute" doc="Teleop mode: absolute (1:1 global pose, X+A start/reset, auto-follow &amp; joint-interp on Grip) or incremental (Side Grip direct start &amp; incremental wrist/position)"/>
+  <arg name="dynamics_backend" default="rnea" doc="executing dynamics backend, wbc or rnea"/>
+  <arg name="record_acceptance" default="false" doc="500 Hz IK trace, diagnostics and formal reference mirror"/>
+  <arg name="mapper_config" default=""/>
+  <arg name="position_scale" default=""/>
+  <arg name="catchup_linear_speed" default=""/>
+  <arg name="catchup_angular_speed" default=""/>
+  <arg name="wrist_to_tcp_position_ratio" default=""/>
+  <arg name="ee_type" default="auto"/>
+  <arg name="sg100_enabled" default="true"/>
+  <arg name="dexhand_front_trigger" default="true"/>
+  <arg name="head_control_mode" default="track_hand"/>
+  <arg name="head_track_target" default="both_hands_midpoint"/>
+  <arg name="hmd_mount_mode" default="chest" doc="chest (hung on neck/chest; overrides hmd_to_shoulder_center) or head (worn on head)"/>
+  <arg name="enable_torso_follow" default="false" doc="Start with waist/torso following unlocked immediately on engage (can still toggle live via Both Grips + Y)"/>
+  <arg name="enable_vr_stop_robot" default=""/>
+  <arg name="keymap_profile" default="" doc="Optional override: dual_mode_grip (YAML default) or legacy"/>
+  <arg name="waist_limit_profile" default="standard" doc="Waist/IK bend limit profile: standard (default desktop), deep (low table/box, knee up to 48 deg, dz down to -0.34m, pitch up to 75 deg), or floor_pick (floor bottle pickup, knee up to 65 deg, dz down to -0.48m, pitch up to 90 deg)"/>
+  <arg name="waist_limit_profile_valid" value="$(eval {'standard': True, 'deep': True, 'floor_pick': True}[arg('waist_limit_profile')])"/>
+  <arg name="whole_body_mode" default="default" doc="Whole-body coordination mode: default (18D fixed base, or workstation demand-first 21D when enable_reachability_base:=true) or synergy (Dyna-style continuous 21D whole-body comfort-space linkage keeping hands, waist and base in their ergonomic sweet spot; auto-enables 21D base &amp; torso follow, still requires base_locked:=false)"/>
+  <arg name="enable_reachability_base" default="true" doc="Enable 21-DOF mobile base channel (press B for Move-mode left-stick driving; Work-mode auto-linkage still defaults OFF)"/>
+  <arg name="base_locked" default="false" doc="Final wheel command interlock; default false so Move-mode (B) works out of the box, set true to hard-lock wheels"/>
+  <arg name="default_work_base_linkage_enabled" default="false" doc="Start Work-mode 21D base auto-linkage already ON on engage (can still toggle live via Both Grips + X)"/>
+  <arg name="is_whole_body_synergy" value="$(eval arg('whole_body_mode') == 'synergy')"/>
+  <arg name="effective_enable_reachability_base" value="$(eval arg('enable_reachability_base') or arg('is_whole_body_synergy'))"/>
+  <arg name="effective_enable_torso_follow" value="$(eval arg('enable_torso_follow') or arg('is_whole_body_synergy'))"/>
+  <arg name="effective_default_work_base_linkage_enabled" value="$(eval arg('default_work_base_linkage_enabled') or arg('is_whole_body_synergy'))"/>
+  <arg name="ros_ip" default="auto" doc="ROS IP reachable by chassis (e.g. 192.168.26.1 on UCore); auto promotes non-IP hostnames to 192.168.26.1 on real UCore hosts"/>
+  <env name="ROS_IP" value="$(arg ros_ip)" if="$(eval arg('ros_ip') not in ['', 'auto'])"/>
+  <env name="ROS_HOSTNAME" value="$(arg ros_ip)" if="$(eval arg('ros_ip') not in ['', 'auto'])"/>
+  <env name="KUAVO_AUTO_UCORE_ROS_IP" value="1" if="$(eval arg('real') and arg('ros_ip') in ['', 'auto'])"/>
+  <arg name="dds_domain_id" default="$(optenv DOMAIN_ID 0)" doc="CycloneDDS domain ID when input_source=quest_dds"/>
+  <arg name="dds_topic" default="rt/teleoperation/quest/motion_frame" doc="QRT1 QuestMotionFrame DDS topic when input_source=quest_dds"/>
+  <arg name="dds_network_interface" default="" doc="Optional CycloneDDS NIC override when input_source=quest_dds"/>
+  <arg name="scene_xml" default=""/>
+  <arg name="publish_legacy_arm_traj" default="true"/>
+  <arg name="publish_incremental_bag_topics" default="true"/>
+  <arg name="publish_absolute_bag_topics" default="$(arg publish_incremental_bag_topics)"/>
+  <arg name="output_prefix" default="/velocity_ik_shadow"/>
+  <arg name="source_config" value="$(eval arg('mapper_config') or (find('wheel_arm_abs_vel') + '/config/rigid_mapper_' + ('quest' if arg('input_source') == 'quest_dds' else arg('input_source')) + '.yaml'))"/>
+  <arg name="ee_config" value="$(find kuavo_assets)/config/kuavo_v$(arg robot_version)/kuavo.json"/>
+  <arg name="effective_head_control_mode" value="$(eval 'fixed' if (arg('hmd_mount_mode') == 'chest' and arg('head_control_mode') == 'vr_follow') else arg('head_control_mode'))"/>
+  <include if="$(arg start_controller)" file="$(eval find('wheel_arm_abs_vel') + '/launch/' + ('load_kuavo_real_velocity_ik' if arg('real') else 'load_kuavo_absolute_sim_base') + '.launch')">
+    <arg name="robot_version" value="$(arg robot_version)"/>
+    <arg name="with_ik" value="false"/>
+    <arg name="dynamics_backend" value="$(arg dynamics_backend)"/>
+    <arg name="rnea_profile" value="$(arg rnea_profile)"/>
+    <arg name="ee_type" value="$(arg ee_type)"/>
+    <arg name="head_control_mode" value="$(arg effective_head_control_mode)"/>
+    <arg name="head_track_target" value="$(arg head_track_target)"/>
+    <arg name="base_locked" value="$(arg base_locked)"/>
+    <arg name="use_whole_body_base_reference" value="$(arg effective_enable_reachability_base)"/>
+    <arg name="scene_xml" value="$(arg scene_xml)" if="$(eval not arg('real') and arg('scene_xml') != '')"/>
+    <arg name="rviz" value="false"/>
+    <arg name="ros_ip" value="$(arg ros_ip)" if="$(arg real)"/>
+  </include>
+  <include unless="$(arg start_controller)" file="$(find wheel_arm_abs_vel)/launch/velocity_model_contract.launch">
+    <arg name="robot_version" value="$(arg robot_version)"/>
+  </include>
+  <param name="/dynamics/record_rigid_inputs" type="bool" value="$(arg record_acceptance)" if="$(arg start_controller)"/>
+  <param name="/vr_ik/enable_velocity_ik_takeover" value="true"/>
+  <param name="/vr_ik/teleop_mode" value="$(arg teleop_mode)" type="str"/>
+  <param unless="$(arg start_controller)" name="/absolute/head_control_mode" value="$(arg effective_head_control_mode)"/>
+  <param unless="$(arg start_controller)" name="/absolute/head_mode_service" value="$(eval '/head_control_node/set_head_control_mode' if arg('effective_head_control_mode') == 'track_hand' else '/quest3/set_head_control_mode')"/>
+  <node if="$(eval arg('input_source') == 'quest')" pkg="wheel_arm_abs_vel" type="quest_rigid_monitor_node" name="quest_rigid_monitor" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background" output="screen" required="true">
+    <param name="peer_ip" value="$(arg peer_ip)" type="str"/>
+    <param name="robot_version" value="$(arg robot_version)" type="int"/>
+  </node>
+  <node if="$(eval arg('input_source') == 'quest' and arg('real'))" pkg="wheel_arm_abs_vel" type="robot_state_server_velocity.py" name="robot_state_server" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background" output="screen">
+    <env name="ROBOT_VERSION" value="$(arg robot_version)"/>
+  </node>
+  <node if="$(eval arg('input_source') == 'quest_dds')" pkg="wheel_arm_abs_vel" type="quest_dds_rigid_bridge_node" name="quest_dds_rigid_bridge" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background" output="screen" required="true">
+    <param name="dds_domain_id" value="$(arg dds_domain_id)" type="int"/>
+    <param name="dds_topic" value="$(arg dds_topic)" type="str"/>
+    <param name="dds_network_interface" value="$(arg dds_network_interface)" type="str"/>
+  </node>
+  <node if="$(eval arg('input_source') == 'pico')" pkg="wheel_arm_abs_vel" type="monitor_pico.py" args="--rigid" name="pico_rigid_monitor" output="screen" required="true"
+        launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background">
+    <param name="peer_ip" value="$(arg peer_ip)" type="str"/>
+  </node>
+  <node pkg="wheel_arm_abs_vel" type="rigid_controller_mapper_node" name="rigid_controller_mapper" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh rigid_mapper" output="screen" required="true">
+    <rosparam command="load" file="$(arg source_config)"/>
+    <rosparam if="$(eval arg('input_source') == 'quest_dds' and arg('mapper_config') == '')"
+              command="load" file="$(find wheel_arm_abs_vel)/config/rigid_mapper_quest_dds.yaml"/>
+    <rosparam if="$(eval arg('hmd_mount_mode') == 'chest')" param="hmd_to_shoulder_center">[-0.155, 0.0, 0.10]</rosparam>
+    <rosparam if="$(eval arg('hmd_mount_mode') == 'chest')" param="torso_gains">[0.0, 1.00, 1.00, 1.00]</rosparam>
+    <param if="$(eval arg('hmd_mount_mode') == 'chest')" name="pitch_deadband_degrees" value="2.8" type="double"/>
+    <param if="$(eval arg('hmd_mount_mode') == 'chest')" name="torso_yaw_deadband_degrees" value="0.0" type="double"/>
+    <param name="chest_mount_live_shoulder_follow" value="$(eval arg('hmd_mount_mode') == 'chest')" type="bool"/>
+    <param name="position_scale" value="$(arg position_scale)" type="double" if="$(eval arg('position_scale') != '')"/>
+    <param name="catchup_linear_speed" value="$(eval float(arg('catchup_linear_speed')) if arg('catchup_linear_speed') != '' else 0.55)" type="double" if="$(eval arg('catchup_linear_speed') != '' or arg('real'))"/>
+    <param name="catchup_angular_speed" value="$(eval float(arg('catchup_angular_speed')) if arg('catchup_angular_speed') != '' else 2.00)" type="double" if="$(eval arg('catchup_angular_speed') != '' or arg('real'))"/>
+    <param name="enable_torso_follow" value="$(arg effective_enable_torso_follow)" type="bool"/>
+    <param name="enable_vr_stop_robot" value="$(arg enable_vr_stop_robot)" type="bool" if="$(eval arg('enable_vr_stop_robot') != '')"/>
+    <param name="keymap_profile" value="$(arg keymap_profile)" type="str" if="$(eval arg('keymap_profile') != '')"/>
+    <param name="teleop_mode" value="$(arg teleop_mode)" type="str"/>
+    <param name="input_source" value="$(arg input_source)"/>
+    <param name="stiffness" value="$(arg stiffness)"/>
+    <param name="enable_reachability_base" value="$(arg effective_enable_reachability_base)" type="bool"/>
+    <param name="default_work_base_linkage_enabled" value="$(arg effective_default_work_base_linkage_enabled)" type="bool"/>
+  </node>
+  <node pkg="wheel_arm_abs_vel" type="pinocchio_velocity_ik_node" name="rigid_velocity_ik" output="screen" required="true"
+        launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh ik" clear_params="true">
+    <rosparam command="load" file="$(find wheel_arm_abs_vel)/config/fixed_base_18d.yaml"/>
+    <rosparam command="load" file="$(find wheel_arm_abs_vel)/config/rigid_controller_18d.yaml"/>
+    <rosparam if="$(arg effective_enable_reachability_base)" command="load" file="$(find wheel_arm_abs_vel)/config/rigid_controller_21d_reachability_base.yaml"/>
+    <rosparam if="$(arg is_whole_body_synergy)" command="load" file="$(find wheel_arm_abs_vel)/config/rigid_controller_21d_whole_body_synergy.yaml"/>
+    <rosparam if="$(eval arg('effective_enable_reachability_base') and arg('real') and int(arg('robot_version')) % 100 == 62)" command="load" file="$(find wheel_arm_abs_vel)/config/rigid_controller_21d_s62_chassis.yaml"/>
+    <rosparam if="$(eval arg('effective_enable_reachability_base') and int(arg('robot_version')) % 100 == 63)" command="load" file="$(find wheel_arm_abs_vel)/config/rigid_controller_21d_s63_chassis.yaml"/>
+    <rosparam if="$(eval arg('waist_limit_profile') == 'deep')" command="load" file="$(find wheel_arm_abs_vel)/config/waist_limit_deep.yaml"/>
+    <rosparam if="$(eval arg('waist_limit_profile') == 'floor_pick')" command="load" file="$(find wheel_arm_abs_vel)/config/waist_limit_floor_pick.yaml"/>
+    <param name="waist_limit_profile" value="$(arg waist_limit_profile)" type="str"/>
+    <param name="reachability_base/whole_body_mode" value="$(arg whole_body_mode)" type="str"/>
+    <param name="robot_version" value="$(arg robot_version)" type="int"/>
+    <param name="teleop_mode" value="$(arg teleop_mode)" type="str"/>
+    <param name="base_state_allow_clock_offset" value="true" type="bool" if="$(arg real)"/>
+    <param name="wrist_to_tcp_position_ratio" value="$(arg wrist_to_tcp_position_ratio)" type="double" if="$(eval arg('wrist_to_tcp_position_ratio') != '')"/>
+    <param if="$(arg record_acceptance)" name="rigid_layer_trace" value="true"/>
+    <param if="$(arg record_acceptance)" name="diagnostic_rate_hz" value="500.0"/>
+    <param if="$(arg record_acceptance)" name="formal_reference_mirror_rate_hz" value="500.0"/>
+    <param name="dynamic_bandwidth_hz" value="$(arg dynamic_bandwidth_hz)" type="double"/>
+    <param name="publish_legacy_arm_traj" value="$(arg publish_legacy_arm_traj)" type="bool"/>
+    <param name="publish_absolute_bag_topics" value="$(arg publish_absolute_bag_topics)" type="bool"/>
+    <param name="output_prefix" value="$(arg output_prefix)" type="str"/>
+  </node>
+  <node pkg="wheel_arm_abs_vel" type="rigid_end_effector_bridge.py" name="rigid_end_effector" output="screen"
+        launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background">
+    <param name="config" value="$(arg ee_config)"/>
+    <param name="ee_type" value="$(arg ee_type)"/>
+    <param name="sg100_enabled" value="$(arg sg100_enabled)"/>
+    <param name="dexhand_front_trigger" value="$(arg dexhand_front_trigger)"/>
+  </node>
+  <node if="$(arg sg100_enabled)" pkg="wheel_arm_abs_vel" type="absolute_end_effector.py" name="sg100_mapper_bridge"
+        args="--bridge --config $(arg ee_config) --ee-type=$(arg ee_type) --machine-mode=auto"
+        launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background"/>
+  <node unless="$(eval arg('effective_head_control_mode') == 'track_hand')" pkg="wheel_arm_abs_vel" type="rigid_head_follow_node.py"
+        name="rigid_head_follow" output="screen" launch-prefix="$(find wheel_arm_abs_vel)/scripts/whole_body_ik_runtime.sh background">
+    <param name="mode" value="$(arg effective_head_control_mode)"/>
+    <param name="robot_version" value="$(arg robot_version)"/>
+  </node>
+  <include if="$(eval not arg('start_controller') and arg('effective_head_control_mode') == 'track_hand')" file="$(find wheel_arm_abs_vel)/launch/absolute_head_control.launch">
+    <arg name="head_control_mode" value="track_hand"/>
+    <arg name="head_track_target" value="$(arg head_track_target)"/>
+  </include>
+</launch>

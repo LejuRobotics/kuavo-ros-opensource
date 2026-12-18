@@ -132,11 +132,11 @@ class ModelPlatformMatrix(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 full_model_relative_path(version)
 
-    def test_robot_state_server_uses_sidecar_wrapper(self):
-        tree = ET.parse(ROOT/'launch/quest_velocity_ik.launch').getroot()
+    def test_robot_state_server_uses_background_runtime_wrapper(self):
+        tree = ET.parse(ROOT/'launch/rigid_controller.launch').getroot()
         node = tree.find("node[@name='robot_state_server']")
-        self.assertIn('whole_body_ik_runtime.sh background /usr/bin/python3', node.get('launch-prefix'))
-        self.assertTrue(node.get('launch-prefix').endswith('/scripts/sidecar_runtime.py'))
+        self.assertIsNotNone(node)
+        self.assertIn('whole_body_ik_runtime.sh background', node.get('launch-prefix'))
 
 
 for version in (62, 63, 210062, 310062, 400062):

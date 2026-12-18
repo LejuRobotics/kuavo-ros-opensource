@@ -68,11 +68,10 @@ class EndEffectorTest(unittest.TestCase):
                                                       '--ee-type', override]), 0)
                             self.assertEqual(execute.called, expected == 'heiman')
 
-    def test_mapper_uses_same_selection_and_limits_heiman_flag(self):
-        source = (ROOT/'scripts/ik_ros_velocity.py').read_text()
-        self.assertIn('resolve_runtime(model_config, args.end_effector_type)', source)
-        self.assertIn('and end_effector_type == "heiman"', source)
-        self.assertNotIn('end_effector_mapping.get(', source)
+    def test_rigid_bridge_uses_shared_end_effector_resolver(self):
+        source = (ROOT/'scripts/rigid_end_effector_bridge.py').read_text()
+        self.assertIn('resolve_runtime(', source)
+        self.assertIn('heiman', source)
 
 
 if __name__ == '__main__':

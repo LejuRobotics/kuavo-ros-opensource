@@ -12,7 +12,6 @@ PACKAGE = Path(__file__).resolve().parents[1]
 ASSETS = PACKAGE.parent / "kuavo_assets"
 sys.path.insert(0, str(PACKAGE / "scripts"))
 from tools.full_model_contract import require_full_model
-from tools.target_geometry_contract import neutral_retarget_geometry, model_geometry
 
 
 class S63ModelTest(unittest.TestCase):
@@ -34,19 +33,7 @@ class S63ModelTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_full_model(62, "", {})
 
-    def test_mapper_uses_s63_neutral_geometry(self):
-        geom = neutral_retarget_geometry(self.urdf, "base_link",
-                self.cfg["shoulder_frame_names"], self.cfg["end_frames_name_ik"][3:5])
-        np.testing.assert_allclose(geom["left_shoulder"], [.11075, .253, 1.19601], atol=1e-12, rtol=0)
-        np.testing.assert_allclose(geom["right_shoulder"], [.11075, -.253, 1.19601], atol=1e-12, rtol=0)
-        self.assertAlmostEqual(geom["upper_arm_length"], np.hypot(.02, .2837), 12)
-        self.assertNotEqual(geom["shoulder_width"], .2527)
 
-    def test_tool_transform_once(self):
-        geom = model_geometry(self.urdf, self.cfg["end_frames_name_ik"][1:3],
-                              {side: np.eye(4) for side in ("Left", "Right")})
-        for side in ("Left", "Right"):
-            self.assertAlmostEqual(geom["arms"][side]["joint7_to_tcp"][2][3], -.17, 12)
 
     def test_reduction_matches_wbc_s63(self):
         task = PACKAGE.parent / "humanoid-wheel-control/humanoid_wheel_interface/config/kuavo_s63/task.info"

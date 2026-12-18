@@ -1,0 +1,12 @@
+// Copied verbatim from leju-robot-core (zhongxu/feat/quest-qrt1-protocol, f2e426f4).
+
+module geometry_msgs { module msg { module dds_ {
+
+    @final
+    struct Point_ {
+        double x;
+        double y;
+        double z;
+    };
+
+}; }; };

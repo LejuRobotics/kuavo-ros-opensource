@@ -1,0 +1,154 @@
+syntax = "proto3";
+package leju.teleop.v1;
+option csharp_namespace = "Leju.Teleop.Protocol";
+
+// QRT1：头显与实体手柄运动观测协议，不用于旧版26关节骨骼数据。
+// UDP载荷 = 4字节ASCII "QRT1" + 序列化Datagram，总长最多1200字节，无长度前缀。
+// 接收端用同一UDP socket向Quest:10019直接发送QRT1 Hello和ReceiverStatus，并接收回包。
+// Quest回传到该socket的源IP:port，不要求机器人侧也绑定10019。
+// 当前只支持观测；握手成功不代表机器人接管或电机使能。
+message Datagram {
+  uint32 version = 1;       // 协议版本，当前固定为1，不兼容版本须拒收。
+  bytes session_id = 2;     // 机器人/接收端生成的随机会话标识，必须为16字节；新会话更新。
+  bytes stream_id = 3;      // Quest生成的随机流标识，16字节；仅Hello中为空，用于隔离旧流。
+  // 消息体，每个Datagram只携带以下一种消息。
+  oneof body {
+    Hello hello = 10;                    // 接收端→Quest：申请运动观测流。
+    HelloAck hello_ack = 11;             // Quest→接收端：握手结果和流标识。
+    MotionFrame motion = 12;             // Quest→接收端：一帧位姿、速度及按钮/轴状态。
+    ReceiverStatus receiver_status = 13; // 接收端→Quest：接收进度和真实接管状态，兼作心跳。
+    ConfigRequest config_request = 14;   // 预留配置消息；当前参数GET/SET仍走旧UDP10019通道。
+  }
+}
+
+// 向共用的Quest UDP10019直接发送QRT1 Hello；ASCII hi仅用于原参数／骨骼触发。
+message Hello {
+  uint32 requested_hz = 1; // 请求的名义采样频率，单位Hz；V1只接受120。
+}
+
+// accepted=false表示尚未接受观测流，不能据此开始使用运动数据。
+message HelloAck {
+  bool accepted = 1;     // 是否接受观测流，要求原生数据源及名义120Hz条件就绪。
+  string reason = 2;     // 结果原因，UTF-8最多128字节，如observation_only、waiting_native_120hz_routes。
+  float nominal_hz = 3;  // 运行时查询到的头显名义刷新率，单位Hz；不是实测采样率、发送率或接收率。
+}
+
+// 三维向量，单位由使用字段决定：位置m、线速度m/s、角速度rad/s。
+// 网络数据使用原生右手地面坐标系：+X向右、+Y向上、+Z向后。
+message Vec3 {
+  float x = 1; // X轴分量。
+  float y = 2; // Y轴分量。
+  float z = 3; // Z轴分量。
+}
+
+// 单位四元数，顺序xyzw，表示设备相对于本帧参考空间的朝向。
+message Quat {
+  float x = 1; // 四元数向量部分X。
+  float y = 2; // 四元数向量部分Y。
+  float z = 3; // 四元数向量部分Z。
+  float w = 4; // 四元数标量部分；单位旋转为(0,0,0,1)。
+}
+
+// 本帧设备位姿和速度所使用的OpenXR地面参考空间。
+enum ReferenceSpace {
+  SPACE_UNKNOWN = 0; // 未知/未就绪；有效运动帧不能使用此值。
+  LOCAL_FLOOR = 1;   // LOCAL_FLOOR_EXT地面空间，当前优先使用。
+  STAGE = 2;         // STAGE场地空间，LOCAL_FLOOR不可用时使用。
+}
+
+// 数据实际来源路径；不依据历史值或数值质量猜测来源。
+enum SourceRoute {
+  ROUTE_NONE = 0; // 无可唯一选定的来源，结合selection判断原因。
+  VIEW = 1;      // 头显VIEW空间原点，仅用于hmd。
+  HAND = 2;      // /user/hand/left|right上的实体控制器grip，不是裸手骨骼追踪。
+  DETACHED = 3;  // /user/detached_controller_meta/left|right上的实体控制器grip。
+}
+
+// 来源选择结果；SELECTED只说明来源已选定，数据仍须检查各valid字段。
+enum SelectionState {
+  UNAVAILABLE = 0; // 路由快照、会话或必要能力不可用，无法可靠选择。
+  SELECTED = 1;    // 已选定来源：头显为VIEW，手柄为HAND/DETACHED之一。
+  NO_ACTIVE = 2;   // 两条手柄路由观测完整，但均未报告活跃的实体控制器。
+  AMBIGUOUS = 3;   // HAND和DETACHED同时活跃，无法唯一选择。
+  INCOMPLETE = 4;  // 路由观测不完整，例如空间未就绪、同步未覆盖或查询失败。
+}
+
+// 单个设备在本帧共同查询时刻/参考空间下的状态；位姿和速度分别判断有效性。
+// 无唯一来源时：source=ROUTE_NONE、active=false、locate_result=-1、flags=0。
+message DeviceState {
+  SourceRoute source = 1;       // 实际选中的来源路径，无来源为ROUTE_NONE。
+  SelectionState selection = 2; // 来源选择结果及无法选择的原因。
+  bool active = 3;              // 原生来源是否活跃，不等同于位姿或速度有效。
+  int32 locate_result = 4;      // 原生定位查询的XrResult；0为XR_SUCCESS，无来源时为-1占位。
+  uint64 location_flags = 5;    // 位姿位掩码：0x1朝向VALID、0x2位置VALID、0x4朝向TRACKED、0x8位置TRACKED。
+  uint64 velocity_flags = 6;    // 速度位掩码：0x1线速度VALID、0x2角速度VALID。
+  bool pose_valid = 7;          // 位姿可用：来源有效、active、查询成功、四个位姿标志齐全且数值合法。
+  bool velocity_valid = 8;      // 速度可用：来源有效、active、查询成功、线/角速度标志齐全且数值有限；独立于pose_valid。
+  Vec3 position = 9;            // 设备原点位置，单位m；位姿无效时为(0,0,0)占位，不能当真实位置。
+  Quat orientation = 10;        // 设备朝向，四元数xyzw；位姿无效时为(0,0,0,1)占位。
+  Vec3 linear_velocity = 11;    // 设备原点线速度，单位m/s，按参考空间表达；速度无效时全零占位。
+  Vec3 angular_velocity = 12;   // 设备角速度，单位rad/s，按参考空间表达；速度无效时全零占位。
+}
+
+// 每侧按钮/轴的当前状态快照，随MotionFrame发送，不是按下/松开事件队列。
+// 当前仅对HAND来源读取Unity XR输入；DETACHED尚无已验证输入映射，保持无效。
+// valid=false时轴值全零、按钮全false、sync_generation=0；占位不代表操作者已松手。
+message ControllerInput {
+  bool valid = 1;           // 同步代次一致、HAND位姿有效，且全部必需输入读取成功并通过范围检查时为true。
+  float stick_x = 2;        // 摇杆横轴[-1,1]，向左为负、向右为正；仅valid=true时可用。
+  float stick_y = 3;        // 摇杆纵轴[-1,1]，向下为负、向上为正；仅valid=true时可用。
+  float trigger = 4;        // 食指扳机模拟量[0,1]，0未按，1完全按下。
+  float grip = 5;           // 侧面握把扳机模拟量[0,1]，0未按，1完全按下；不是grip位姿。
+  bool first_pressed = 6;   // 第一主按钮是否按下：左手X，右手A。
+  bool second_pressed = 7;  // 第二主按钮是否按下：左手Y，右手B。
+  bool first_touched = 8;   // 是否触摸第一主按钮：左手X，右手A；触摸不要求按下。
+  bool second_touched = 9;  // 是否触摸第二主按钮：左手Y，右手B；触摸不要求按下。
+  uint64 sync_generation = 10; // 输入所属原生动作同步代次；有效时须等于MotionFrame.sync_generation。
+}
+
+// 一帧共同查询时刻和参考空间下的头显、左右实体手柄及输入。
+// 网络数据不经过Unity显示变换，不增加旧版+1.3m偏移，不做滤波或推算骨骼。
+// Quest单调时钟不能直接与机器人/主机单调时钟相减计算网络延迟。
+message MotionFrame {
+  uint64 sample_seq = 1;     // 当前流内进入发送流程的新样本序号，从1递增；发送前丢弃也可造成缺号。
+  uint64 tx_seq = 2;         // 当前流内通过时效检查后的发送尝试序号，从1递增；不保证提交成功或对端收到。
+  int64 pose_time_ns = 3;    // 位姿查询目标时刻，Quest CLOCK_MONOTONIC纳秒，NOW语义，不是预测显示时刻。
+  int64 send_time_ns = 4;    // 编码/发送前读取的Quest CLOCK_MONOTONIC纳秒；与pose_time_ns之差为Quest内部源年龄。
+  int64 xr_time = 5;         // pose_time_ns转换到OpenXR XrTime域的查询时刻，仅供诊断，不与主机时钟直接相减。
+  uint64 sync_generation = 6; // 原生动作同步代次，同一流内须严格递增，避免重复或跨代次混合样本。
+  uint32 tracking_epoch = 7; // 跟踪空间代次，重定位/空间重建时更新；不能把跨代次数据直接当连续轨迹。
+  ReferenceSpace reference_space = 8; // 本帧所有设备的地面参考空间，只能为LOCAL_FLOOR或STAGE。
+  DeviceState hmd = 9;       // 头显VIEW原点位姿和速度，分别检查pose_valid、velocity_valid。
+  DeviceState left_grip = 10; // 左实体手柄握持原点位姿和速度，不是推算手腕/肘部或裸手骨骼。
+  DeviceState right_grip = 11; // 右实体手柄握持原点位姿和速度，来源可为HAND或DETACHED。
+  ControllerInput left_input = 12; // 左手柄摇杆、扳机、握把及X/Y按钮状态，使用前检查valid。
+  ControllerInput right_input = 13; // 右手柄摇杆、扳机、握把及A/B按钮状态，使用前检查valid。
+  int64 query_end_ns = 14;   // 原生查询结束的Quest CLOCK_MONOTONIC纳秒；须满足pose_time_ns <= query_end_ns <= send_time_ns。
+}
+
+// 下行手柄触觉震动命令（机器人→VR端，Quest QRT1 与 PICO 共用同一字段语义）。
+// VR 端仅在 event_seq > last_event_seq 时触发一次；priority=2 立即抢占正在播放的低优先级震动。
+message HapticCommand {
+  uint64 event_seq = 1;    // 会话内严格单调递增序号（从 1 开始；用于去重及防重放）。
+  uint32 hand_mask = 2;    // 目标手柄位掩码：1=左手，2=右手，3=双手。
+  uint32 pattern = 3;      // 震动波形枚举：1=短震1次，2=短震2次，3=轻短震1次，4=轻短震2次(底盘联动开启)，5=强短震2次(拒绝/限位)，6=长震1次(急停/追踪丢失/通信故障)。
+  float amplitude = 4;     // 归一化振幅 [0.0, 1.0]。
+  uint32 pulse_ms = 5;     // 单次脉冲持续时长（ms）。
+  uint32 gap_ms = 6;       // 多脉冲间隔时长（ms，pulse_count>1 时生效）。
+  uint32 pulse_count = 7;  // 脉冲次数（1 或 2）。
+  uint32 priority = 8;     // 优先级：0=确认，1=告警/限位，2=故障/急停（高优先级抢占低优先级）。
+  string reason = 9;       // 机器可读事件标签（如 mode_work, base_linkage_on, base_linkage_off, fold_enabled, arm_limit_left, soft_stop, tracking_loss, comm_fault）。
+}
+
+// 接收端定期回报会话状态；每0.5秒心跳发送，产生新震动事件时立即异步推送。Quest连续3秒无合法状态会关闭流。
+message ReceiverStatus {
+  uint64 last_tx_seq = 1;  // 最后接受的MotionFrame.tx_seq，未接受运动帧时为0，不得超过Quest发送序号。
+  bool takeover_active = 2; // 机器人控制器真实接管状态，不是socket连接状态；当前只观测实现要求false，true会使Quest关闭会话。
+  HapticCommand haptic = 3; // 最新手柄震动指令（可选；旧版APK自动忽略未知字段3，新版按 haptic.event_seq > last_seq 去重执行）。
+}
+
+// 预留消息，当前未接入QRT1参数发送或执行链路。
+// 实际参数GET/SET仍经Quest UDP10019连接发送旧field7封装，响应走15170。
+message ConfigRequest {
+  bytes item_mass_force_request = 1; // 预留承载原ItemMassForceRequest序列化字节，不是JSON或嵌套Datagram。
+}

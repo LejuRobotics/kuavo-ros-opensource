@@ -3,18 +3,8 @@ project(wheel_arm_abs_vel LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-find_package(catkin REQUIRED COMPONENTS message_generation roscpp rospy roslib std_msgs std_srvs sensor_msgs geometry_msgs nav_msgs visualization_msgs nodelet pluginlib kuavo_msgs kuavo_assets kuavo_common leju_utils humanoid_controllers humanoid_interface humanoid_interface_drake humanoid_interface_ros humanoid_wheel_interface humanoid_wheel_interface_ros humanoid_wheel_wbc motion_capture_ik noitom_hi5_hand_udp_python leju_mobile_base_msgs ocs2_core ocs2_msgs)
+find_package(catkin REQUIRED COMPONENTS message_generation roscpp rospy roslib rosbag std_msgs std_srvs sensor_msgs geometry_msgs nav_msgs visualization_msgs nodelet pluginlib kuavo_msgs kuavo_assets kuavo_common leju_utils humanoid_controllers humanoid_interface humanoid_interface_drake humanoid_interface_ros humanoid_wheel_interface humanoid_wheel_interface_ros humanoid_wheel_wbc motion_capture_ik noitom_hi5_hand_udp_python leju_mobile_base_msgs ocs2_core ocs2_msgs)
 find_package(Eigen3 REQUIRED)
-find_package(nlohmann_json REQUIRED)
-find_package(pybind11 CONFIG REQUIRED)
-pybind11_add_module(_mapper_numeric_hands scripts/tools/native/mapper_numeric.cpp)
-target_link_libraries(_mapper_numeric_hands PRIVATE Eigen3::Eigen)
-target_compile_options(_mapper_numeric_hands PRIVATE -ffp-contract=off -fno-fast-math)
-target_compile_definitions(_mapper_numeric_hands PRIVATE EIGEN_DONT_PARALLELIZE)
-set_target_properties(_mapper_numeric_hands PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY "${CATKIN_DEVEL_PREFIX}/${CATKIN_GLOBAL_PYTHON_DESTINATION}")
-install(TARGETS _mapper_numeric_hands LIBRARY DESTINATION ${CATKIN_GLOBAL_PYTHON_DESTINATION})
-
 find_package(pinocchio REQUIRED)
 find_package(drake REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -22,16 +12,15 @@ find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONCPP REQUIRED jsoncpp)
 add_message_files(FILES
-  DualQuestSample.msg IncrementalTeleopTcpTarget.msg IncrementalVelocityIkMapperStatus.msg
-  DirectControllerInput.msg AbsoluteIkCommitDebug.msg QuestTcpMappingDebug.msg TeleopTcpTarget.msg
-  VelocityIkFeasibilityDebug.msg VelocityIkInputDebug.msg VelocityIkMapperStatus.msg
-  VelocityIkShadow.msg WholeBodyIkReference.msg)
-add_service_files(FILES ManualLowerBody.srv)
-generate_messages(DEPENDENCIES geometry_msgs std_msgs noitom_hi5_hand_udp_python)
+  VrRigidTeleopFrame.msg RigidTeleopTarget.msg RigidTeleopAnchor.msg RigidDynamicsSample.msg
+  VrHapticEvent.msg
+  VelocityIkFeasibilityDebug.msg VelocityIkShadow.msg WholeBodyIkReference.msg)
+add_service_files(FILES CalibrateRigidArmScale.srv)
+generate_messages(DEPENDENCIES geometry_msgs std_msgs kuavo_msgs)
 catkin_package(INCLUDE_DIRS include
   LIBRARIES wheel_absolute_controllers wheel_absolute_dynamics
   CATKIN_DEPENDS message_runtime roscpp rospy roslib std_msgs std_srvs sensor_msgs geometry_msgs nav_msgs visualization_msgs nodelet pluginlib kuavo_msgs kuavo_assets kuavo_common leju_utils humanoid_controllers humanoid_interface humanoid_interface_drake humanoid_interface_ros humanoid_wheel_interface humanoid_wheel_interface_ros humanoid_wheel_wbc motion_capture_ik noitom_hi5_hand_udp_python leju_mobile_base_msgs ocs2_core ocs2_msgs)
-include_directories(include "${CATKIN_DEVEL_PREFIX}/include" ../manipulation_nodes/motion_capture_ik/include ../kuavo_common/include ${catkin_INCLUDE_DIRS} ${JSONCPP_INCLUDE_DIRS})
+include_directories(include "\${CATKIN_DEVEL_PREFIX}/include" ../manipulation_nodes/motion_capture_ik/include ../kuavo_common/include ${catkin_INCLUDE_DIRS} ${JSONCPP_INCLUDE_DIRS})
 # Pinocchio exports MPL arity 30; Boost's preprocessed headers assume 20.
 # Set this before all ROS/OCS2 headers, independent of include order.
 add_compile_definitions(KUAVO_HAS_DRAKE HUMANOID_CONTROLLERS_HAS_DRAKE
@@ -44,13 +33,114 @@ if(DEFINED ENV{KUAVO_STAGE_ABSOLUTE_HARDWARE})
   add_subdirectory(hardware)
   return()
 endif()
+find_package(Protobuf REQUIRED)
+set(quest_package "${CMAKE_CURRENT_SOURCE_DIR}/../manipulation_nodes/noitom_hi5_hand_udp_python")
+set(rigid_proto_dir "${CMAKE_CURRENT_BINARY_DIR}/rigid_proto")
+foreach(name hand_pose hand_wrench_srv robot_info robot_state)
+  list(APPEND rigid_proto_sources "${rigid_proto_dir}/${name}.pb.cc")
+  list(APPEND rigid_proto_inputs "${quest_package}/protos/${name}.proto")
+endforeach()
+set(qrt1_proto_input "${CMAKE_CURRENT_SOURCE_DIR}/protos/quest_teleop.proto")
+set(qrt1_proto_cc "${rigid_proto_dir}/quest_teleop.pb.cc")
+set(qrt1_proto_h "${rigid_proto_dir}/quest_teleop.pb.h")
+add_custom_command(OUTPUT ${rigid_proto_sources}
+  COMMAND ${CMAKE_COMMAND} -E env PROTOC=${Protobuf_PROTOC_EXECUTABLE}
+    bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_rigid_protos.sh ${quest_package}/protos ${rigid_proto_dir}
+  DEPENDS ${rigid_proto_inputs} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_rigid_protos.sh VERBATIM)
+add_custom_command(OUTPUT ${qrt1_proto_cc} ${qrt1_proto_h}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${rigid_proto_dir}
+  COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+    -I ${CMAKE_CURRENT_SOURCE_DIR}/protos --cpp_out=${rigid_proto_dir} ${qrt1_proto_input}
+  DEPENDS ${qrt1_proto_input} VERBATIM)
+add_library(rigid_quest_proto STATIC ${rigid_proto_sources} ${qrt1_proto_cc})
+target_include_directories(rigid_quest_proto PUBLIC ${rigid_proto_dir})
+target_link_libraries(rigid_quest_proto PUBLIC protobuf::libprotobuf)
+add_executable(wheel_arm_s62_family src/wheel_arm_s62_family.cpp)
+add_executable(quest_rigid_monitor_node src/quest_rigid_monitor_node.cpp)
+target_link_libraries(quest_rigid_monitor_node rigid_quest_proto Eigen3::Eigen ${catkin_LIBRARIES})
+add_executable(rigid_controller_mapper_node src/rigid_controller_mapper_node.cpp)
+target_link_libraries(rigid_controller_mapper_node Eigen3::Eigen ${catkin_LIBRARIES})
+foreach(node quest_rigid_monitor_node rigid_controller_mapper_node)
+  add_dependencies(${node} ${VELOCITY_IK_MESSAGE_TARGETS})
+endforeach()
+install(TARGETS wheel_arm_s62_family quest_rigid_monitor_node rigid_controller_mapper_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+
+# Optional CycloneDDS bridge for leju-robot-core QRT1 QuestMotionFrame_
+# (topic: rt/teleoperation/quest/motion_frame, branch zhongxu/feat/quest-qrt1-protocol).
+find_package(CycloneDDS-CXX QUIET)
+find_program(CYCLONEDDS_IDLC idlc)
+set(_qrt1_ddscxx_target "")
+set(_qrt1_ddscxx_extra_inc "")
+set(_qrt1_idlc_env "")
+if(CycloneDDS-CXX_FOUND AND CYCLONEDDS_IDLC)
+  set(_qrt1_ddscxx_target CycloneDDS-CXX::ddscxx)
+  set(_qrt1_ddscxx_extra_inc /usr/local/include/ddscxx)
+else()
+  find_package(leju_dds_mw_3rd_party QUIET)
+  if(leju_dds_mw_3rd_party_FOUND AND LEJU_DDS_MW_3RD_PARTY_IDLC)
+    set(CYCLONEDDS_IDLC "${LEJU_DDS_MW_3RD_PARTY_IDLC}")
+    set(_qrt1_ddscxx_target CycloneDDS::ddscxx)
+    get_target_property(_qrt1_ddsc_loc CycloneDDS::ddsc IMPORTED_LOCATION)
+    if(_qrt1_ddsc_loc)
+      get_filename_component(_qrt1_dds_lib_dir "${_qrt1_ddsc_loc}" DIRECTORY)
+      set(_qrt1_idlc_env ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${_qrt1_dds_lib_dir}:$ENV{LD_LIBRARY_PATH}")
+    endif()
+  endif()
+endif()
+if(_qrt1_ddscxx_target AND CYCLONEDDS_IDLC)
+  set(qrt1_idl_root "${CMAKE_CURRENT_SOURCE_DIR}/idl/leju_qrt1")
+  set(qrt1_idl_gen "${CMAKE_CURRENT_BINARY_DIR}/qrt1_idl_gen")
+  set(qrt1_idl_rel_files
+    builtin_interfaces/msgs/Time.idl
+    std_msgs/msgs/Header.idl
+    geometry_msgs/msgs/Point.idl
+    geometry_msgs/msgs/Quaternion.idl
+    geometry_msgs/msgs/Vector3.idl
+    low_level/msgs/QuestMotionFrame.idl
+    low_level/msgs/QuestHapticCommand.idl)
+  set(qrt1_idl_sources "")
+  set(qrt1_idl_headers "")
+  foreach(rel_idl ${qrt1_idl_rel_files})
+    get_filename_component(idl_dir "${rel_idl}" DIRECTORY)
+    get_filename_component(idl_stem "${rel_idl}" NAME_WE)
+    set(out_dir "${qrt1_idl_gen}/${idl_dir}")
+    file(MAKE_DIRECTORY "${out_dir}")
+    set(out_hpp "${out_dir}/${idl_stem}.hpp")
+    set(out_cpp "${out_dir}/${idl_stem}.cpp")
+    add_custom_command(
+      OUTPUT "${out_hpp}" "${out_cpp}"
+      COMMAND ${_qrt1_idlc_env} "${CYCLONEDDS_IDLC}" -l cxx -I "${qrt1_idl_root}" "${qrt1_idl_root}/${rel_idl}"
+      WORKING_DIRECTORY "${out_dir}"
+      DEPENDS "${qrt1_idl_root}/${rel_idl}"
+      COMMENT "idlc [leju_qrt1] ${rel_idl}")
+    list(APPEND qrt1_idl_headers "${out_hpp}")
+    list(APPEND qrt1_idl_sources "${out_cpp}")
+  endforeach()
+  add_custom_target(rigid_quest_dds_idl_gen DEPENDS ${qrt1_idl_headers})
+  add_library(rigid_quest_dds_idl STATIC ${qrt1_idl_sources})
+  add_dependencies(rigid_quest_dds_idl rigid_quest_dds_idl_gen)
+  target_include_directories(rigid_quest_dds_idl PUBLIC
+    "${qrt1_idl_gen}"
+    ${_qrt1_ddscxx_extra_inc})
+  target_link_libraries(rigid_quest_dds_idl PUBLIC ${_qrt1_ddscxx_target})
+
+  add_executable(quest_dds_rigid_bridge_node src/quest_dds_rigid_bridge_node.cpp)
+  target_link_libraries(quest_dds_rigid_bridge_node rigid_quest_dds_idl Eigen3::Eigen ${catkin_LIBRARIES})
+  add_dependencies(quest_dds_rigid_bridge_node ${VELOCITY_IK_MESSAGE_TARGETS})
+  install(TARGETS quest_dds_rigid_bridge_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+else()
+  message(STATUS "CycloneDDS-CXX or idlc not found; skipping quest_dds_rigid_bridge_node")
+endif()
 add_subdirectory(velocity_ik)
-add_subdirectory(incremental_velocity)
 add_library(wheel_absolute_dynamics
   src/absolute/AbsoluteWbcBase.cpp src/absolute/AbsoluteWeightedWbc.cpp
   src/absolute/AbsoluteContactForceWbc.cpp src/RneaBackend.cpp)
-target_link_libraries(wheel_absolute_dynamics ${catkin_LIBRARIES} pinocchio::pinocchio nlohmann_json::nlohmann_json)
+target_link_libraries(wheel_absolute_dynamics ${catkin_LIBRARIES} pinocchio::pinocchio)
 add_dependencies(wheel_absolute_dynamics ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+add_executable(replay_rigid_rnea src/replay_rigid_rnea.cpp)
+target_link_libraries(replay_rigid_rnea wheel_absolute_dynamics yaml-cpp)
+add_dependencies(replay_rigid_rnea ${${PROJECT_NAME}_EXPORTED_TARGETS})
+install(TARGETS replay_rigid_rnea RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 add_library(wheel_absolute_controllers
   src/absolute/humanoidController_wheel_absolute.cpp
   src/absolute/ControlDataManager.cpp src/absolute/ArmTrajReceiver.cpp
@@ -68,27 +158,132 @@ endforeach()
 add_executable(fixed_ik_reference_services_node src/FixedIkReferenceServicesNode.cpp)
 target_link_libraries(fixed_ik_reference_services_node ${catkin_LIBRARIES} pinocchio::pinocchio)
 add_dependencies(fixed_ik_reference_services_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-add_executable(humanoid_quest_absolute_control src/QuestAbsoluteControlFSMNode.cpp)
-# Reuse the existing inline utility without copying or editing its implementation.
-target_include_directories(humanoid_quest_absolute_control PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../humanoid-control/humanoid_interface_ros/src)
-target_link_libraries(humanoid_quest_absolute_control ${catkin_LIBRARIES} drake::drake)
-add_dependencies(humanoid_quest_absolute_control ${catkin_EXPORTED_TARGETS})
 add_executable(sg100_mapper_bridge src/mapper_bridge.cpp)
 target_link_libraries(sg100_mapper_bridge ${catkin_LIBRARIES})
 add_dependencies(sg100_mapper_bridge ${catkin_EXPORTED_TARGETS})
 install(TARGETS wheel_absolute_dynamics wheel_absolute_controllers nodelet_wheel_absolute_controller
-  fixed_ik_reference_services_node humanoid_quest_absolute_control sg100_mapper_bridge
+  fixed_ik_reference_services_node sg100_mapper_bridge
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(FILES README.md DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 install(DIRECTORY include/ DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
-install(DIRECTORY config launch plugins docs scripts migration_rules DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+install(DIRECTORY config launch plugins docs scripts DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
   USE_SOURCE_PERMISSIONS PATTERN "__pycache__" EXCLUDE)
 file(GLOB runtime_scripts scripts/*.py scripts/*.sh)
 install(PROGRAMS ${runtime_scripts} DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+install(FILES scripts/tools/__init__.py scripts/tools/full_model_contract.py scripts/tools/background_fence.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}/tools)
+install(DIRECTORY scripts/pico_input DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+  PATTERN "__pycache__" EXCLUDE)
+# Message presence is intrinsic in proto3. Focal protoc 3.6 only needs the
+# later optional spelling removed from message-valued fields in its build copy.
+set(pico_source "${CMAKE_CURRENT_SOURCE_DIR}/../manipulation_nodes/pico-body-tracking-server/protos")
+set(pico_stage "${CMAKE_CURRENT_BINARY_DIR}/pico_proto")
+file(MAKE_DIRECTORY "${pico_stage}")
+foreach(name body_tracking_extended hand_wrench_srv delayed_diagnosis)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pico_source}/${name}.proto")
+  file(READ "${pico_source}/${name}.proto" schema)
+  string(REGEX REPLACE "optional ([A-Z][A-Za-z0-9_]* )" "\\1" schema "${schema}")
+  file(GENERATE OUTPUT "${pico_stage}/${name}.proto" CONTENT "${schema}")
+  list(APPEND pico_schemas "${pico_stage}/${name}.proto")
+  list(APPEND pico_cpp "${pico_stage}/${name}.pb.cc")
+endforeach()
+add_custom_command(OUTPUT ${pico_cpp} COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+  -I ${pico_stage} --cpp_out=${pico_stage} ${pico_schemas} DEPENDS ${pico_schemas} VERBATIM)
+add_library(rigid_pico_proto STATIC ${pico_cpp})
+target_include_directories(rigid_pico_proto PUBLIC ${pico_stage})
+target_link_libraries(rigid_pico_proto PUBLIC protobuf::libprotobuf)
 if(CATKIN_ENABLE_TESTING)
+  enable_testing()
+  find_package(PythonInterp 3 REQUIRED)
+  add_executable(rigid_pico_wire test/rigid_pico_wire.cpp)
+  target_link_libraries(rigid_pico_wire rigid_pico_proto)
+  add_test(NAME rigid_protocol_test COMMAND ${PYTHON_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_protocol_test.py $<TARGET_FILE:rigid_pico_wire>)
+  foreach(input quest pico)
+    add_test(NAME rigid_udp_mapper_${input} COMMAND /usr/bin/python3
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_udp_mapper_test.py 62 rigid_udp ${input})
+  endforeach()
+  foreach(test rigid_calibration_tools rigid_bag_acceptance)
+    add_test(NAME ${test} COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/${test}_test.py)
+  endforeach()
+  add_test(NAME rigid_csv_udp_ik COMMAND /usr/bin/python3
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_csv_udp_ik_test.py 62 rigid_csv)
+  add_test(NAME rigid_peripherals COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_peripherals_test.py)
+  add_test(NAME quest_webxr_bridge COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/quest_webxr_bridge_test.py)
+  add_test(NAME rigid_launch_profiles COMMAND /usr/bin/python3 ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_launch_test.py)
+  add_executable(rigid_bandwidth_test test/rigid_bandwidth_test.cpp)
+  target_compile_options(rigid_bandwidth_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_bandwidth_test Eigen3::Eigen)
+  add_test(NAME rigid_bandwidth_test COMMAND rigid_bandwidth_test)
+  add_executable(rigid_forearm_roll_test test/rigid_forearm_roll_test.cpp)
+  target_compile_options(rigid_forearm_roll_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_forearm_roll_test Eigen3::Eigen)
+  add_test(NAME rigid_forearm_roll_test COMMAND rigid_forearm_roll_test)
+  add_executable(rigid_natural_elbow_swivel_test test/rigid_natural_elbow_swivel_test.cpp)
+  target_compile_options(rigid_natural_elbow_swivel_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_natural_elbow_swivel_test Eigen3::Eigen)
+  add_test(NAME rigid_natural_elbow_swivel_test COMMAND rigid_natural_elbow_swivel_test)
+  add_executable(rigid_dual_mode_keymap_test test/rigid_dual_mode_keymap_test.cpp)
+  target_compile_options(rigid_dual_mode_keymap_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_dual_mode_keymap_test Eigen3::Eigen)
+  add_test(NAME rigid_dual_mode_keymap_test COMMAND rigid_dual_mode_keymap_test)
+  add_test(NAME rigid_dual_mode_e2e COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_dual_mode_e2e_test.py)
+  add_test(NAME rigid_s63_odom_fallback_e2e COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_s63_odom_fallback_e2e_test.py)
+  set_tests_properties(rigid_s63_odom_fallback_e2e PROPERTIES TIMEOUT 120)
+  add_test(NAME robot_state_server_15170_test COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/robot_state_server_15170_test.py)
+  add_executable(rigid_quest_dds_bridge_test test/rigid_quest_dds_bridge_test.cpp)
+  target_compile_options(rigid_quest_dds_bridge_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_quest_dds_bridge_test Eigen3::Eigen ${catkin_LIBRARIES})
+  add_dependencies(rigid_quest_dds_bridge_test ${VELOCITY_IK_MESSAGE_TARGETS})
+  add_test(NAME rigid_quest_dds_bridge_test COMMAND rigid_quest_dds_bridge_test)
+  add_executable(quest_handshake_test test/quest_handshake_test.cpp)
+  target_compile_options(quest_handshake_test PRIVATE -UNDEBUG)
+  target_link_libraries(quest_handshake_test Eigen3::Eigen ${catkin_LIBRARIES})
+  add_dependencies(quest_handshake_test ${VELOCITY_IK_MESSAGE_TARGETS})
+  add_test(NAME quest_handshake_test COMMAND quest_handshake_test)
+  add_test(NAME quest_monitor_reconnect_e2e COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/quest_monitor_reconnect_e2e_test.py)
+  set_tests_properties(quest_monitor_reconnect_e2e PROPERTIES TIMEOUT 60)
+  if(TARGET rigid_quest_dds_idl)
+    add_executable(rigid_quest_dds_test_publisher test/rigid_quest_dds_test_publisher.cpp)
+    target_link_libraries(rigid_quest_dds_test_publisher rigid_quest_dds_idl)
+    add_test(NAME rigid_quest_dds_e2e COMMAND /usr/bin/python3 -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_quest_dds_e2e_test.py
+      $<TARGET_FILE:rigid_quest_dds_test_publisher>)
+    set_tests_properties(rigid_quest_dds_e2e PROPERTIES TIMEOUT 60)
+  endif()
+  add_executable(rigid_controller_mapper_test test/rigid_controller_mapper_test.cpp)
+  target_link_libraries(rigid_controller_mapper_test Eigen3::Eigen)
+  add_test(NAME rigid_controller_mapper_test COMMAND rigid_controller_mapper_test)
+  add_executable(rigid_pose_jump_guard_test test/rigid_pose_jump_guard_test.cpp)
+  target_compile_options(rigid_pose_jump_guard_test PRIVATE -UNDEBUG)
+  target_link_libraries(rigid_pose_jump_guard_test Eigen3::Eigen)
+  add_test(NAME rigid_pose_jump_guard_test COMMAND rigid_pose_jump_guard_test)
+  add_executable(world_18d_torso_ik_test velocity_ik/world_18d_torso_ik_test.cpp)
+  target_link_libraries(world_18d_torso_ik_test velocity_ik_model velocity_ik_qp rigid_quest_proto ${catkin_LIBRARIES})
+  add_dependencies(world_18d_torso_ik_test ${VELOCITY_IK_MESSAGE_TARGETS})
+  foreach(ratio 0.0 0.35)
+    add_test(NAME world_18d_torso_ik_${ratio} COMMAND ${PYTHON_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+      $<TARGET_FILE:world_18d_torso_ik_test> 62 rigid_world ${ratio})
+  endforeach()
+  add_test(NAME world_18d_torso_ik_floor_pick COMMAND ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+    $<TARGET_FILE:world_18d_torso_ik_test> 62 rigid_world_floor_pick)
+  add_executable(world_21d_reachability_base_test velocity_ik/world_21d_reachability_base_test.cpp)
+  target_link_libraries(world_21d_reachability_base_test velocity_ik_model velocity_ik_qp ${catkin_LIBRARIES})
+  add_dependencies(world_21d_reachability_base_test ${VELOCITY_IK_MESSAGE_TARGETS})
+  add_test(NAME world_21d_reachability_base_s62 COMMAND ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+    $<TARGET_FILE:world_21d_reachability_base_test> 62 rigid_world_21d)
+  set_tests_properties(world_21d_reachability_base_s62 PROPERTIES TIMEOUT 120)
+  add_test(NAME world_21d_whole_body_synergy_s62 COMMAND ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
+    $<TARGET_FILE:world_21d_reachability_base_test> 62 rigid_world_21d_synergy)
+  set_tests_properties(world_21d_whole_body_synergy_s62 PROPERTIES TIMEOUT 120)
   add_executable(end_effector_settings_test test/end_effector_settings_test.cpp)
   target_include_directories(end_effector_settings_test BEFORE PRIVATE test/stubs)
   target_link_libraries(end_effector_settings_test Eigen3::Eigen)
@@ -110,13 +305,9 @@ if(CATKIN_ENABLE_TESTING)
   add_test(NAME whole_body_arm_record_test COMMAND whole_body_arm_record_test)
   add_test(NAME head_activity_slim_test COMMAND ${PYTHON_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/head_activity_slim_test.py)
-  add_test(NAME mapper_scheduling_test COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/mapper_scheduling_test.py)
-  add_test(NAME mapper_math_optimization_test COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/mapper_math_optimization_test.py)
-  add_test(NAME optical_follow_entry_test COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/optical_follow_entry_test.py)
-  add_test(NAME tail_filter_frequency_test COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/tail_filter_frequency_test.py)
-  enable_testing()
-  find_package(PythonInterp 3 REQUIRED)
-  foreach(name runtime_library_path control_clock_step model_forearm_mapping skeleton_filter_alignment startup_gesture_order torso_stick_controls pose_velocity_kalman trunk_rate_sync shared_model_resolution arm_hold_base pico_receive_isolation fixed_pipeline_hold startup_arm_action pico_head_follow arm_torso_hold torso_controls absolute_control_mechanism fixed_follow_operation absolute_sim_source pico_discovery pico_input_parity terminal_initial_start runtime_partition runtime_topology x86_topology model_platform_matrix absolute_robot_version absolute_end_effector wheel_base_command velocity_ik_base_command)
+  add_test(NAME absolute_head_control_test COMMAND ${PYTHON_EXECUTABLE}
+    -B ${CMAKE_CURRENT_SOURCE_DIR}/test/absolute_head_control_test.py)
+  foreach(name runtime_library_path control_clock_step shared_model_resolution fixed_pipeline_hold startup_arm_action absolute_sim_source pico_discovery runtime_partition runtime_topology x86_topology model_platform_matrix absolute_robot_version absolute_end_effector velocity_ik_base_command wheel_base_linkage_controller end_effector_machine power_board_diagnostics)
     add_test(NAME ${name}_test COMMAND ${PYTHON_EXECUTABLE}
       -B ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}_test.py)
   endforeach()
@@ -129,21 +320,15 @@ if(CATKIN_ENABLE_TESTING)
   target_compile_options(execution_reference_regression PRIVATE -UNDEBUG)
   add_test(NAME execution_reference_regression COMMAND execution_reference_regression)
   add_executable(rnea_backend_test test/rnea_backend_test.cpp)
-  target_link_libraries(rnea_backend_test wheel_absolute_dynamics velocity_ik_model)
+  target_link_libraries(rnea_backend_test wheel_absolute_dynamics velocity_ik_model yaml-cpp)
   target_compile_options(rnea_backend_test PRIVATE -UNDEBUG)
   add_test(NAME rnea_backend_test COMMAND rnea_backend_test ${CMAKE_CURRENT_SOURCE_DIR}/../..)
-  foreach(model 63 210062 310062 400062)
+  foreach(model 63 210062 300062 310062 400062 400063)
     add_test(NAME rnea_backend_s${model}_test COMMAND rnea_backend_test ${CMAKE_CURRENT_SOURCE_DIR}/../.. ${model})
   endforeach()
   add_executable(full_model_contract_test test/full_model_contract_test.cpp)
   add_test(NAME full_model_contract_test COMMAND full_model_contract_test
     ${CMAKE_CURRENT_SOURCE_DIR}/../kuavo_assets)
-  add_test(NAME quest_startup_config_test COMMAND ${PYTHON_EXECUTABLE}
-    -B ${CMAKE_CURRENT_SOURCE_DIR}/test/quest_startup_config_test.py
-    $<TARGET_FILE:humanoid_quest_absolute_control>)
-  set_tests_properties(quest_startup_config_test PROPERTIES TIMEOUT 240)
-  add_test(NAME launch_model_contract_test COMMAND ${PYTHON_EXECUTABLE}
-    -B ${CMAKE_CURRENT_SOURCE_DIR}/test/launch_model_contract_test.py)
   add_test(NAME s63_model_contract_test COMMAND ${PYTHON_EXECUTABLE}
     -B ${CMAKE_CURRENT_SOURCE_DIR}/test/s63_model_contract_test.py)
   foreach(name whole_body_motion_policy whole_body_dof_layout whole_body_recruitment)
@@ -157,11 +342,3 @@ endif()
 include(cmake/absolute_simulation.cmake)
 
 add_subdirectory(hardware)
-
-add_subdirectory(direct_tcp)
-
-if(CATKIN_ENABLE_TESTING)
-  foreach(name leg_joint_tui leg_joint_tui_terminal end_effector_machine power_board_diagnostics)
-    add_test(NAME ${name}_test COMMAND ${PYTHON_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}_test.py)
-  endforeach()
-endif()

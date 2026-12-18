@@ -1,0 +1,16 @@
+#ifndef LEJU_COMMON_BUILTIN_INTERFACES_TIME_IDL
+#define LEJU_COMMON_BUILTIN_INTERFACES_TIME_IDL
+
+// Copied verbatim from leju-robot-core (zhongxu/feat/quest-qrt1-protocol, f2e426f4).
+
+module builtin_interfaces { module msg { module dds_ {
+
+    @final
+    struct Time_ {
+        int32  sec;
+        uint32 nanosec;
+    };
+
+}; }; };
+
+#endif

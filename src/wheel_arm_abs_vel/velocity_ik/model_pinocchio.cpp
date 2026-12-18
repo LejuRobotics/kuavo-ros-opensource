@@ -1,6 +1,7 @@
 #include "model_pinocchio.h"
 #include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/algorithm/frames.hpp>
+#include <pinocchio/algorithm/center-of-mass.hpp>
 #include <urdf_parser/urdf_parser.h>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
@@ -21,6 +22,7 @@ ModelContext::ModelContext()=default;
 ModelContext::~ModelContext()=default;
 struct ModelPinocchio::Impl {
   pinocchio::Model model;
+  ::urdf::ModelInterfaceSharedPtr urdf;
   std::map<std::string,Frame> frames;
 };
 ModelPinocchio::ModelPinocchio(const std::string& urdf,const std::string& root,
@@ -40,6 +42,7 @@ ModelPinocchio::ModelPinocchio(const std::string& urdf,const std::string& root,
   xml.insert(pos,chain);
   auto tree = ::urdf::parseURDF(xml);
   if (!tree) throw std::runtime_error("Cannot parse URDF: " + urdf);
+  impl_->urdf = tree;
   // Match WBC: fix the named wheel/head joints in the parsed URDF before
   // building Pinocchio. This also retains URDF joint/link frame identities.
   std::set<std::string> locked;
@@ -87,7 +90,30 @@ Joint ModelPinocchio::GetJointByName(const std::string& name)const{
   return {j.idx_q(),j.idx_v(),j.nq(),j.nv(),m.lowerPositionLimit.segment(j.idx_q(),j.nq()),m.upperPositionLimit.segment(j.idx_q(),j.nq())};
 }
 const Frame& ModelPinocchio::GetFrameByName(const std::string& name)const{return impl_->frames.at(name);}
+bool ModelPinocchio::hasFrame(const std::string& name) const { return impl_->model.existFrame(name); }
+double ModelPinocchio::chainTranslationBound(const std::string& ancestor, const std::string& tip) const {
+  double length = 0.;
+  auto link = impl_->urdf->getLink(tip);
+  while (link && link->name != ancestor) {
+    const auto joint = link->parent_joint;
+    if (!joint || (joint->type != ::urdf::Joint::REVOLUTE && joint->type != ::urdf::Joint::CONTINUOUS &&
+                   joint->type != ::urdf::Joint::FIXED))
+      throw std::invalid_argument("invalid rotational arm chain from " + ancestor + " to " + tip);
+    const auto& p = joint->parent_to_joint_origin_transform.position;
+    length += Eigen::Vector3d(p.x, p.y, p.z).norm();
+    link = link->getParent();
+  }
+  if (!link) throw std::invalid_argument("disconnected arm chain from " + ancestor + " to " + tip);
+  return length;
+}
 const Frame& ModelPinocchio::world_frame()const{return impl_->frames.at("universe");}
+Eigen::Vector3d ModelPinocchio::centerOfMassInFrame(const ModelContext& c,const Frame& ref)const{
+  const Eigen::Vector3d com_world=pinocchio::centerOfMass(impl_->model,c.impl->data,c.impl->q,false);
+  return c.impl->data.oMf[ref.index].inverse().act(com_world);
+}
+double ModelPinocchio::totalMass()const{
+  return pinocchio::computeTotalMass(impl_->model);
+}
 Pose ModelPinocchio::pose(const ModelContext& c,const Frame& f,const Frame& a)const{
   const auto p=c.impl->data.oMf[a.index].inverse()*c.impl->data.oMf[f.index];
   return {p.translation(),{p.rotation()}};

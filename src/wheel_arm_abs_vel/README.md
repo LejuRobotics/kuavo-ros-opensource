@@ -1,7 +1,5 @@
 # Wheel-arm absolute velocity IK
 
-[拳师手套与 Quest3 全身速度 IK 使用说明](docs/qianshi_glove.md)
-
 > 2026-10-31 复核：本 MR 最终仅修改绝对式私有包，共享/增量改动已撤回。当前规则：手柄首次只用双前扳机，首次成功后只用 X+A 重新启动；首次失败仍用双前扳机重试。X+B 仅续接已有活动会话；裸手 OK 启动保留，初始躯干权限统一由 `control_torso` 控制。详见[功能迁移与验证说明](docs/test_beta_port_20261031.md)，下文旧入口描述以此为准。
 
 This additive package contains the S62, S63 and 400062 absolute teleoperation mode. Its source
@@ -10,24 +8,6 @@ was extracted from a145c974e3b475d0740acd24cd36346b1723573b onto official dev
 incremental/humanoid sources are unchanged from the target dev branch.
 
 ## 使用与启动 / Getting started
-
-### 构建依赖
-
-本包使用 `nlohmann_json`，已在 `package.xml` 声明对应 rosdep 依赖
-`nlohmann-json-dev`。Ubuntu 20.04 对应的开发包为 `nlohmann-json3-dev`，
-需同时提供头文件与 CMake 配置；仓库其他目录中的 `json.hpp` 不能替代开发包。
-
-标准系统安装后可直接构建：
-
-```bash
-sudo apt-get install nlohmann-json3-dev
-catkin build wheel_arm_abs_vel
-```
-
-无 sudo 权限时，可将该发行版开发包解包到用户目录，再使用
-`--cmake-args -Dnlohmann_json_DIR=<解包目录>/usr/lib/cmake/nlohmann_json`
-指定包含 `nlohmann_jsonConfig.cmake` 的实际目录。该路径仅用于本机构建，
-不要提交到工作空间的共享构建配置中。
 
 完整中文使用指南见 [研扬 / AGX 自动识别与启动](docs/platform_runtime_adaptation.md)。
 包含5.19可复制的两终端命令、机型一次性配置、14/16核研扬与12核AGX分配、
@@ -46,50 +26,7 @@ bash src/wheel_arm_abs_vel/scripts/platform_roslaunch.sh wheel_arm_abs_vel quest
 
 底盘默认锁定；上述 `base_locked:=false` 仅在ACTIVE跟随时启用左摇杆平移（各轴0.40 m/s）和右摇杆转向（0.45 rad/s）。暂停、失去正式参考或指令超时0.20秒即清零；详细操作和底盘网段说明见完整指南。
 
-新版输入操作说明见 [Quest / Pico 按键、头控与终端 o](docs/pico_quest_controls.md)。
-
-### 绝对式折叠臂锁定
-
-在绝对式全身 IK 的 Quest 或 Pico 启动命令后加 `lock_knee_leg:=true`（默认 `false`）。躯干跟随时，1 号底部铰链（`knee_joint`）和 2 号折叠铰链（`leg_joint`）固定，3 号腰部俯仰和 4 号腰部偏航继续跟随。运动中开启时，前两轴按原有加速度限制减速停住。运行中可用以下命令切换。
-
-```bash
-rosservice call /quest3/set_lock_knee_leg "data: true"
-```
-
-将 `true` 改为 `false` 即可恢复。这项设置仅约束遥操跟随，`X+A` 仍按全身准备姿态复位。
-
-### 绝对式腰部限位档位 (`waist_limit_mode`)
-
-绝对式全身速度 IK 的 Quest / Pico 启动命令支持通过 `waist_limit_mode` 调整躯干工作空间限位（默认 `default`，保持原有限位不变；仅支持 `teleop_mode:=absolute`）：
-
-- `waist_limit_mode:=default`：沿用 `fixed_base_18d.yaml` 默认耦合躯干包络（`x ∈ ready_x + [-0.18, +0.40] m`、`z ∈ ready_z + [-0.22, +0.34] m`、`pitch ∈ [-30°, +50°]`、`yaw ∈ [-90°, +90°]`），由 QP 结合当前向外速度与关节可用减速度提前连续减速，将参考轨迹守在标称边界内（依赖旧版超调的深弯工况请改选 `extended`）。
-- `waist_limit_mode:=extended`：面向地面低托盘深弯腰等工况的宽包络（`x ∈ ready_x + [-0.25, +0.60] m`、`z ∈ ready_z + [-0.45, +0.45] m`、`pitch ∈ [-30°, +90°]`、`yaw ∈ [-90°, +90°]`），同样带提前离散制动，可在 `fixed_base_18d.yaml` 的 `torso_workspace_extended_*_offset` 中微调。
-- `waist_limit_mode:=mechanical`：关闭 QP 中的 4 维耦合躯干工作空间约束，仅保留 URDF 关节机械硬限位、安全边距、速度/加速度与离散制动包络；诊断消息（`VelocityIkShadow` 与 `VelocityIkFeasibilityDebug`）会明确记录 `waist_limit_mode="mechanical"` 与 `torso_workspace_enabled=false`，工作空间边界与余量字段置为 `NaN`（不适用）。**真机启用 `extended` / `mechanical` 前须确认底盘防撞余量、大前探防倾覆与腰部线束余量。**
-
-`TeleopTcpTarget` 增加了一个字段。Mapper 和 IK 分机运行时，两端都需重新编译 `wheel_arm_abs_vel`。回放旧版 `/mm/teleop_tcp_target` 消息时，可在工作区根目录用 `rosbag fix old.bag updated.bag src/wheel_arm_abs_vel/migration_rules/TeleopTcpTarget.bmr` 转换，旧帧采用默认的解锁状态。
-
-## TEST 增量速度 IK
-
-在 ROS Noetic 工作区安装仓库要求的 Drake、Pinocchio 和 catkin_tools 后，于仓库根目录编译。已编译过的工作区可以复用现有构建产物。
-
-```bash
-source /opt/ros/noetic/setup.bash
-bash src/wheel_arm_abs_vel/scripts/build_workspace.sh
-source devel/setup.bash
-```
-
-两个终端都加载工作区环境，并将 `ROBOT_VERSION` 设为实际轮臂机型。第一个终端按原流程启动全身 IK 主控。第二个终端选择头显入口，例如 Quest 自动发现：
-
-```bash
-roslaunch wheel_arm_abs_vel quest_velocity_ik.launch ip_address:=auto teleop_mode:=incremental
-```
-
-Pico 使用 `pico_velocity_ik.launch teleop_mode:=incremental`（`pico_velocity_ik.launch` 为薄传输层封装，直接透传 `quest_velocity_ik.launch` 的全部功能参数）。双 Quest 使用 `dual_quest_incremental_velocity_ik.launch`，传入两台头显各自的 `left_ip` 和 `right_ip`。单头显入口省略 `teleop_mode` 时使用绝对式。增量模式按住对应手柄侧扳机，以腕部锚点计算位移；松开后可单手重握，默认姿态采用绝对跟随。增量式躯干工作空间默认启用俯仰上限 `+65°`、前探上限 `+0.53 m` 及多关节协同离散提前制动。
-
-### D4 前臂滚转解耦与 Quest 躯干同步
-
-- **D4 肘腕同步与翻腕解耦（`use_d4_profile`）**：绝对式与增量式默认 `use_d4_profile:=true`，启用前臂滚转解耦（`forearm_roll_decoupling`）与 `J3 = 4.0 rad/s`、`J5 = 7.5 rad/s` 运动包络（控制器侧继续保留 `wbc_arm_ddq_feedforward_gain = 0.10` 与 S62/S63 电机增益 `kp = 250, j3_kd = 18`）。如需回退旧版保守包络（`J3 = 2.2, J5 = 4.5`），启动时传 `use_d4_profile:=false` 即可。
-- **Quest 30 Hz 躯干与 120 Hz 四肢同步（`vr_trunk_sync_enabled`）**：Quest 入口默认开启 4 帧躯干陷波与四肢等群延迟对齐（12.5 ms）及胸部姿态跳变率限幅（`3.5 rad/s`），同时 Quest 默认 `hold_on_input_timeout:=false`（避免 Wi-Fi 瞬时丢包锁死在保持态；Pico 仍默认 `true`）。
+新版输入操作说明见 [Quest / Pico 按键、头控与终端 o](docs/usage_reference_zh.md)。
 
 ## Selection
 
@@ -291,10 +228,10 @@ hand_side 为 0=左手、1=右手、2=双手。服务会选择服务控制并执
 服务接收成功表示目标已接受，实际到位请查看 /sg100_hand_state。
 
 全身 IK 的 `quest_velocity_ik.launch` / `pico_velocity_ik.launch` 在 heiman 机型默认启用摸键切换：
-仅轻触 Y+A 持续 800 ms 切下一个，轻触 Y+B 持续 800 ms 切上一个；四个摇杆轴原始值必须在 ±0.1 内。切换或取消后完全松开 X/Y/A/B 才能重试。
+摸 X+A 持续 300 ms 切下一个，摸 X+B 持续 300 ms 切上一个；松开后才能再次切换。
 Quest 躯干控制仅使用右摇杆：X+下拉全部锁定，X+上推全部解锁；单独下拉只保留腰部 yaw，单独上推全部解锁。沿用超过 0.8、连续超过 100 个新样本的确认条件，操作后须回中。原触摸 X+Y 后按 B 的躯干入口已删除。
-`control_torso` 启动参数保留，默认首次有效跟随开启躯干。Pico 仍用 Y+RT 切换躯干／手臂模式。X+A 执行腰部、折叠臂与双臂全身复位并清除手动躯干选择，恢复时应用启动参数；X+B 仅暂停／恢复双臂。Pico 建议先按 Y 再捏 RT，避免先单独捏 RT 控制夹爪。操作、松开后的夹爪接管及复位行为见 [Quest/Pico 操作说明](docs/pico_quest_controls.md)。
-触摸 X、按下任一 X/Y/A/B、同时触摸 A/B 或摇杆偏转都取消手势切换，避免复位／解锁及松键残留触摸误触；原有按键和摇杆控制保持原行为。
+`control_torso` 启动参数保留，默认首次有效跟随开启躯干。Pico 仍用 Y+RT 切换躯干／手臂模式。X+A 执行腰部、折叠臂与双臂全身复位并清除手动躯干选择，恢复时应用启动参数；X+B 仅暂停／恢复双臂。Pico 建议先按 Y 再捏 RT，避免先单独捏 RT 控制夹爪。操作、松开后的夹爪接管及复位行为见 [Quest/Pico 操作说明](docs/usage_reference_zh.md)。
+同时按下组合键不触发手势切换，避免与手臂解锁冲突。
 VR 使用 `/sg100/vr_step_gesture`（同 SG100StepGesture 类型），要求新鲜扳机输入，
 切换双手手势并接管 VR 控制；松开扳机使用 YAML 第一列，捏住扳机向第二列插值。
 普通 `/sg100/step_gesture` 和 `/sg100/switch_gesture` 仍独立执行服务目标。
@@ -304,12 +241,12 @@ VR 使用 `/sg100/vr_step_gesture`（同 SG100StepGesture 类型），要求新�
 
 ## 头部控制
 
-全身 IK 的实机、仿真入口默认由 Quest/Pico 接收器发布 `/robot_head_motion_data`，沿用 TEST 的 VR 头控。传 `head_track_hand:=true` 或 `head_control_mode:=track_hand` 时才启动独立 `head_control_node`，接收器让出头部指令和模式发布权。
+全身 IK 的实机、仿真入口默认由独立 `head_control_node` 执行 `track_hand`（头跟手，默认 `both_hands_midpoint`）并发布 `/robot_head_motion_data`，Quest/Pico 接收器自动让出头部指令和模式发布权。如需改为 VR 头控或固定朝前，可显式传入 `head_control_mode:=vr_follow` 或 `head_control_mode:=fixed`。
 
 | 参数 | 默认 | 取值 |
 | --- | --- | --- |
-| head_control_mode | vr_follow | vr_follow / track_hand / fixed |
-| head_track_hand | false | 显式启用独立手部跟随节点 |
+| head_control_mode | track_hand | track_hand / vr_follow / fixed |
+| head_track_hand | false | 兼容参数：显式启用独立手部跟随节点 |
 | head_track_target | both_hands_midpoint | 仅 track_hand：both_hands_midpoint / left_hand / right_hand / active_hand |
 
 `vr_follow` 跟随 Quest 骨骼 `Chest` 相对 `Head` 的姿态。只启动机器、不启动 VR 时没有这组 TF，节点不发布头角，头保持不动。`fixed` 平滑回到正前方（yaw = 0，pitch = 0）。这两个模式不使用 `head_track_target`。
@@ -358,9 +295,11 @@ roslaunch noitom_hi5_hand_udp_python test_head_midpoint_arm_traj.launch
 
 ## S62 映射与 AGX 启动兼容
 
-Quest 无手柄跟随适用于所有通过完整轮臂模型校验的机型，不受 S62 映射范围限制。状态机按显式机型配置及 14 臂关节、4 躯干关节布局校验，沿用该机型的 URDF、reference/gait 文件和关节限制。启动与光学来源参数回归覆盖 60、61、62、63、200062、210062、300062、310062、400062、400063；裸手 OK/停止与无手柄心跳跟随走公共入口。当前 Pico 协议仍没有裸手追踪字段。详细操作及验证边界见 `docs/pico_quest_controls.md`。
+胸相对手腕 6D 的启动参数、源帧偏置、C++ 单测和同一 rosbag 的双模式回放见[刚体手柄遥操调试说明](docs/rigid_controller_commissioning.md)。
 
-62 / 63 / 400062 / 400063 等全轮臂机型默认使用 `LEGACY_PALM_6D`（`velocity_tcp_forearm_length = 0.45` m，沿人体肘到手掌方向重映射）以保证双手合拢可达性。显式设置 `velocity_target_geometry_mode:=MODEL_FOREARM_DIRECTION_6D`（或通过 `velocity_tcp_geometry_file`）可切换为从当前 URDF 推导肘到 J7 长度与旋转工具偏置的模型前臂映射；模型映射下遗留的 `velocity_tcp_forearm_length` 参数只记录、不参与计算。
+Quest 无手柄跟随适用于所有通过完整轮臂模型校验的机型，不受 S62 映射范围限制。状态机按显式机型配置及 14 臂关节、4 躯干关节布局校验，沿用该机型的 URDF、reference/gait 文件和关节限制。启动与光学来源参数回归覆盖 60、61、62、63、200062、210062、300062、310062、400062、400063；裸手 OK/停止与无手柄心跳跟随走公共入口。当前 Pico 协议仍没有裸手追踪字段。详细操作及验证边界见 `docs/usage_reference_zh.md`。
+
+62 / 400062 等末两位为 62 的机型默认使用 `MODEL_FOREARM_DIRECTION_6D`：肘到 J7 的长度和旋转工具偏置从当前 URDF 推导，不再把固定 0.45 m 当前臂长度。其他机型保留原映射。显式设置 `velocity_target_geometry_mode` 可覆盖默认；模型映射下遗留的 `velocity_tcp_forearm_length` 参数只记录、不参与计算。
 
 AGX 沿用 beta 的 EtherCAT SDK 3.3.3.01，运行包装器优先加载同版本的 `EC_Master_arm64/Bin/Linux/aarch64` 驱动。
 

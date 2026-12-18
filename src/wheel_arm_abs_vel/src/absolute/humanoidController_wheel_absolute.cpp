@@ -1,3 +1,4 @@
+#include <wheel_arm_abs_vel/RigidDynamicsSample.h>
 #include "wheel_arm_abs_vel/hardware/end_effector_settings.h"
 #include <wheel_arm_abs_vel/common/wheel_arm_gains.h>
 #include "wheel_arm_abs_vel/model/FullModelContract.h"
@@ -149,6 +150,7 @@ namespace wheel_absolute_control
     if (!fixed_velocity_ik_pipeline_) { ROS_ERROR("Absolute controller requires explicit absolute mode"); return false; }
     controllerNh_.param<bool>("/base_locked", base_locked_, fixed_velocity_ik_pipeline_);
     controllerNh_.param<bool>("/vr_ik/enable_base_control", velocity_ik_base_control_, false);
+    controllerNh_.param<bool>("/vr_ik/use_whole_body_base_reference", use_whole_body_base_reference_, false);
     if (velocity_ik_base_control_ && !base_locked_) {
       velocity_ik_base_sub_ = controllerNh_.subscribe<geometry_msgs::Twist>(
           "/whole_body_velocity_ik/base_cmd_vel", 1,
@@ -165,6 +167,8 @@ namespace wheel_absolute_control
       ROS_FATAL("dynamics_backend must be wbc or rnea");
       return false;
     }
+    if (controllerNh_.param("/dynamics/record_rigid_inputs",false))
+      dynamics_replay_pub_=controllerNh_.advertise<wheel_arm_abs_vel::RigidDynamicsSample>("/dynamics/rigid_replay_input",128);
     ros_logger_ = new humanoid::TopicLogger(controllerNh_);
     // Diagnostic serialization and ROS publish locks are not control work.
     // All control/reference/command publishers remain on their existing path.
@@ -203,33 +207,31 @@ namespace wheel_absolute_control
     loadData::loadCppDataType(taskFile, "model_settings.mpcArmsDof", armNum_);
     lowJointNum_ = manipulatorModelInfo_.armDim - armNum_;
     baseDim_ = manipulatorModelInfo_.stateDim - manipulatorModelInfo_.armDim;
-    // The launch-level /vr_ik gain is authoritative for the absolute
-    // pipeline. Previously the rnea default silently overwrote an explicitly
-    // configured launch value, so tuning the launch parameter had no effect
-    // on the real-robot rnea backend.
-    const bool vr_ik_gain_configured =
-        controllerNh_.hasParam("/vr_ik/wbc_arm_ddq_feedforward_gain");
-    controllerNh_.param("/vr_ik/wbc_arm_ddq_feedforward_gain",
-                        arm_ddq_feedforward_gain_, 0.25);
-    if (dynamics_backend_name_ == "rnea" && !vr_ik_gain_configured)
-      controllerNh_.param("/dynamics/rnea/acceleration_gain", arm_ddq_feedforward_gain_, 0.25);
-    if (!std::isfinite(arm_ddq_feedforward_gain_)) {
-      ROS_FATAL("Nonfinite dynamics acceleration gain"); return false;
+    const auto rnea_profile = controllerNh_.param<std::string>("/dynamics/rnea_profile", "legacy");
+    const bool rigid_profile = rnea_profile == "rigid";
+    rigid_rnea_profile_ = rigid_profile;
+    if ((!rigid_profile && rnea_profile != "legacy") ||
+        (rigid_profile && is_real_ && dynamics_backend_name_ != "rnea") || lowJointNum_ != 4 || armNum_ != 14)
+      throw std::invalid_argument("invalid wheel-arm dynamics profile or driven-joint layout");
+    ros::NodeHandle config(rigid_profile ? "/dynamics/rnea_rigid_controller" : "/dynamics/rnea");
+    if (rigid_profile) {
+      std::vector<double> gains;
+      if (!config.getParam("ddq_feedforward_gains", gains))
+        throw std::invalid_argument("rigid profile requires numeric ddq_feedforward_gains");
+      effective_ddq_gains_ = humanoid_controller::configuredDdqGains(gains);
+    } else {
+      const char* scalar_key = dynamics_backend_name_ == "rnea" &&
+          !controllerNh_.hasParam("/vr_ik/wbc_arm_ddq_feedforward_gain")
+          ? "/dynamics/rnea/acceleration_gain" : "/vr_ik/wbc_arm_ddq_feedforward_gain";
+      double scalar = .25, arm_scale = 1.;
+      if ((controllerNh_.hasParam(scalar_key) && !controllerNh_.getParam(scalar_key, scalar)) ||
+          (controllerNh_.hasParam("/vr_ik/arm_inertia_feedforward_scale") &&
+           !controllerNh_.getParam("/vr_ik/arm_inertia_feedforward_scale", arm_scale)))
+        throw std::invalid_argument("legacy ddq gain and scale must be numeric");
+      effective_ddq_gains_ = humanoid_controller::legacyDdqGains(scalar, arm_scale);
     }
-    arm_ddq_feedforward_gain_ =
-        std::clamp(arm_ddq_feedforward_gain_, 0.0, 1.0);
-    ROS_INFO("[humanoidControllerWheelWbc] arm ddq feedforward gain=%.3f",
-             arm_ddq_feedforward_gain_);
-    if (controllerNh_.hasParam("/vr_ik/arm_inertia_feedforward_scale") &&
-        !controllerNh_.getParam("/vr_ik/arm_inertia_feedforward_scale",arm_inertia_feedforward_scale_)) {
-      ROS_FATAL("arm_inertia_feedforward_scale must be numeric"); return false;
-    }
-    if (!std::isfinite(arm_inertia_feedforward_scale_) ||
-        arm_inertia_feedforward_scale_<0. || arm_inertia_feedforward_scale_>1.) {
-      ROS_FATAL("arm_inertia_feedforward_scale must be in [0,1]"); return false;
-    }
-    ROS_INFO("[ArmInertiaFeedforward] scale=%.3f, effective gain=%.3f; q/dq and lower body unchanged",
-        arm_inertia_feedforward_scale_,arm_ddq_feedforward_gain_*arm_inertia_feedforward_scale_);
+    ROS_INFO_STREAM("[WheelArm] effective ddq gains [lower4 L7 R7] = "
+                    << effective_ddq_gains_.transpose());
 
     // 从 task.info 加载 /move_base/base_cmd_vel 专用速度上下界
     {
@@ -286,14 +288,13 @@ namespace wheel_absolute_control
       kuavo_settings_ = drake_interface_->getKuavoSettings();
     }
     wheel_arm_abs_vel::applyEndEffectorContract(kuavo_settings_, rb_version.version_number());
-    HighlyDynamic::applyWheelArmGains(kuavo_settings_.running_settings,
-        kuavo_settings_.hardware_settings.driver, lowJointNum_, armNum_, EC_MASTER, RUIWO);
+    // Keep the machine's normal/VR gains from kuavo.json (e.g. [270, 210, 256, 180, 120, 120, 120] / [20, 10, 10, 10, 6, 6, 6]);
+    // do not override J1/J3 with the fixed [250, 210, 250] / [20, 10, 18] table.
+    ROS_INFO("[WheelArmGains] Using machine-configured arm gains; fixed table override disabled");
 
     const auto& endEffectorTypes = kuavo_settings_.hardware_settings.end_effector_type;
-    const bool useFoldedArmPose = std::any_of(endEffectorTypes.begin(), endEffectorTypes.end(),
-        [](const auto& eef_type) {
-          return eef_type == EndEffectorType::qibeng || eef_type == EndEffectorType::heiman;
-        });
+    const bool hasQibeng = std::any_of(endEffectorTypes.begin(), endEffectorTypes.end(),
+        [](const auto& eef_type) { return eef_type == EndEffectorType::qibeng; });
     /************** Initialize WBC **********************/
     if (dynamics_backend_name_ == "wbc") {
     wheel_wbc_ = std::make_shared<mobile_manipulator::AbsoluteContactForceWbc>(*pinocchioInterface_ptr_, manipulatorModelInfo_);
@@ -321,12 +322,24 @@ namespace wheel_absolute_control
     if (dynamics_backend_name_ == "rnea" || shadowRnea) {
       try {
         mobile_manipulator::RneaSettings settings;
-        ros::NodeHandle config("/dynamics/rnea");
         config.param<std::string>("mode", settings.mode, "full");
-        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 12.0);
+        config.param("velocity_cutoff_hz", settings.velocityCutoffHz, 30.0);
         config.param("dynamic_ramp_seconds", settings.dynamicRampSeconds, 0.2);
-        config.param("acceleration_rest_deadband", settings.accelerationRestDeadband, 0.0);
-        config.param("acceleration_deadband_full_speed", settings.accelerationDeadbandFullSpeed, 0.20);
+        config.param("startup_torque_ramp_seconds", settings.startupTorqueRampSeconds, is_real_ ? 0.35 : 0.0);
+        if (rigid_profile) {
+          if (!config.getParam("acceleration_cutoff_hz", settings.accelerationCutoffHz))
+            throw std::invalid_argument("missing numeric acceleration_cutoff_hz");
+          auto table = [&](const char* key) -> vector_t {
+            std::vector<double> values;
+            if (!config.getParam(key, values))
+              throw std::invalid_argument(std::string("missing numeric friction table: ") + key);
+            return Eigen::Map<const vector_t>(values.data(), values.size());
+          };
+          settings.coulombTorque = table("tau_c");
+          settings.viscousCoefficient = table("b");
+          settings.frictionScale = table("friction_comp_scale");
+          settings.frictionVelocity = table("v0");
+        }
         vector_t limits = vector_t::Zero(lowJointNum_ + armNum_/2);
         loadData::loadEigenMatrix(taskFile, "torqueLimitsTask", limits);
         settings.torqueLimit.resize(manipulatorModelInfo_.armDim);
@@ -336,6 +349,19 @@ namespace wheel_absolute_control
         if (!std::isfinite(ratio) || ratio <= 0 || ratio > 1)
           throw std::invalid_argument("torque_limit_ratio must be in (0,1]");
         settings.torqueLimit *= ratio;
+        if (settings.torqueLimit.size() >= 2) {
+          lower_torque_limits_[0] = settings.torqueLimit[0];
+          lower_torque_limits_[1] = settings.torqueLimit[1];
+        }
+        if (settings.torqueLimit.size() > lowJointNum_ + 9) {
+          j3_torque_limit_ = std::min(settings.torqueLimit[lowJointNum_ + 2],
+                                      settings.torqueLimit[lowJointNum_ + 9]);
+        }
+        if (settings.torqueLimit.size() >= lowJointNum_ + 14) {
+          for (int k = 0; k < 14; ++k) {
+            arm_torque_limits_[k] = settings.torqueLimit[lowJointNum_ + k];
+          }
+        }
         const auto loadGroupLimit = [&](const std::string& key, double lower, double arm) {
           config.param(key+"_lower", lower, lower);
           config.param(key+"_arm", arm, arm);
@@ -375,31 +401,12 @@ namespace wheel_absolute_control
     controllerNh_.param("/vr_ik/visualization_rate_hz", visualization_rate, 30.0);
     if (!std::isfinite(visualization_rate)) visualization_rate = 30.0;
     visualization_period_ = visualization_rate <= 0.0 ? 0.0 : 1.0 / visualization_rate;
-    bool j3_profile = false;
-    controllerNh_.param("/j3_overshoot_profile/enabled", j3_profile, false);
-    if (j3_profile) {
-      double kp = 250., kd = 30.;
-      controllerNh_.param("/j3_overshoot_profile/kp", kp, 250.);
-      controllerNh_.param("/j3_overshoot_profile/j3_kd", kd, 30.);
-      if ((robotVersion_ != 62 && robotVersion_ != 63) || !std::isfinite(kp) || kp <= 0. || kp > 250. ||
-          !std::isfinite(kd) || kd <= 0. || kd > 50.)
-        throw std::runtime_error("Invalid S62/S63 J3 gain profile");
-      auto apply = [&](auto& p, auto& d) {
-        if (p.size() < 14 || p.size() != d.size())
-          throw std::runtime_error("S62/S63 J3 profile requires 14 ordered arm gains");
-        // 不改肩关节 kp。把 j1 从 VR 的 150 抬到 250 而 kd 仍为 20，阻尼比从
-        // 0.133 降到 0.080。初始垂臂姿态下肩关节会抖，63 上臂质心更远，更明显。
-        // J3 只提高刚度，不把已有 kd 降到 18（VR 基线是 30）。
-        for (int offset : {0, 7}) {
-          p[offset + 2] = kp;
-          d[offset + 2] = std::max(d[offset + 2], kd);
-        }
-      };
-      auto& settings = kuavo_settings_.running_settings;
-      apply(settings.ruiwo_kp, settings.ruiwo_kd);
-      if (!settings.vr_ruiwo_kp.empty() || !settings.vr_ruiwo_kd.empty())
-        apply(settings.vr_ruiwo_kp, settings.vr_ruiwo_kd);
-    }
+    HighlyDynamic::configureWheelArmJ3(kuavo_settings_.running_settings, robotVersion_, is_real_, rigid_profile,
+        controllerNh_.param("/j3_overshoot_profile/enabled", false),
+        controllerNh_.param("/j3_overshoot_profile/kp", 250.),
+        controllerNh_.param("/j3_overshoot_profile/j3_kd", 18.));
+    HighlyDynamic::configureRigidWristDamping(
+        kuavo_settings_.running_settings, robotVersion_, is_real_, rigid_profile);
 
     if(controllerNh_.hasParam("/use_vr_control"))
     {
@@ -442,8 +449,8 @@ namespace wheel_absolute_control
     Eigen::VectorXd max_acceleration, max_deceleration;
     max_acceleration.setZero(vel_num);
     max_deceleration.setZero(vel_num);
-    max_acceleration << 1.2, 1.2, 1.2;  //x, y, yaw 顺序加速度
-    max_deceleration << 1.2, 1.2, 1.2;  // 减速度
+    max_acceleration << 0.9, 0.9, 1.2;  //x, y, yaw 顺序加速度（匹配 kuavo5w-v2 底盘额定上限）
+    max_deceleration << 0.9, 0.9, 1.2;  // 减速度
     velLimiter_->setAccelerationLimits(max_acceleration, max_deceleration);
     velLimiter_->setAccelerationDt(dt_);
     // Preserve configured zero state without changing the shared dev limiter.
@@ -534,8 +541,9 @@ namespace wheel_absolute_control
       mujoco_q[2] = 0.0;
     }
     mujoco_q[3] = 1.0;
-    // 末端为 qibeng 或 heiman 时使用同一套初始姿态，不限 62/63 或 400062/410062。
-    if (useFoldedArmPose)
+    // 62/63 气泵夹爪版（短版本 patch==0）且硬件标记 hasQibeng 时使用专用初始姿态。
+    if ((rb_version.major() == 6 && rb_version.patch() == 0 &&
+         (rb_version.minor() == 2 || rb_version.minor() == 3)) && hasQibeng)
     {
       mujoco_q[11] = 0.5236;
       mujoco_q[14] = -1.57;
@@ -689,7 +697,19 @@ namespace wheel_absolute_control
     controllerNh_.setParam("build_cppad_state", 2); // done
 
     // 初始化发布者
-    cmdVelPub_ = controllerNh_.advertise<geometry_msgs::Twist>("/move_base/base_cmd_vel", 10, true);
+    // Use latch=false (matching beta leju_mobile_base_dds_bridge and move_forward_05.py)
+    // and log TCPROS subscriber connect/disconnect so chassis handshakes are immediately visible.
+    auto baseCmdConnectCb = [this](const ros::SingleSubscriberPublisher& ssp) {
+      ROS_INFO("[humanoidControllerWheelWbc] /move_base/base_cmd_vel subscriber CONNECTED: %s (total=%u)",
+               ssp.getSubscriberName().c_str(), cmdVelPub_.getNumSubscribers());
+    };
+    auto baseCmdDisconnectCb = [this](const ros::SingleSubscriberPublisher& ssp) {
+      ROS_INFO("[humanoidControllerWheelWbc] /move_base/base_cmd_vel subscriber DISCONNECTED: %s (total=%u)",
+               ssp.getSubscriberName().c_str(), cmdVelPub_.getNumSubscribers());
+    };
+    cmdVelPub_ = controllerNh_.advertise<geometry_msgs::Twist>(
+        "/move_base/base_cmd_vel", 10, baseCmdConnectCb, baseCmdDisconnectCb,
+        ros::VoidConstPtr(), false);
     baseLockStatePub_ = controllerNh_.advertise<std_msgs::Bool>("/humanoid_wheel/base_locked", 1, true);
     std_msgs::Bool base_lock_state;
     base_lock_state.data = base_locked_;
@@ -872,77 +892,21 @@ namespace wheel_absolute_control
         lock.lock();
       }
     });
-    stopAsyncTelemetryWorker_.store(false, std::memory_order_relaxed);
-    asyncTelemetryWorker_ = std::thread([this, parameter_background_cpus, have_background_mask] {
-      sched_param policy{};
-      pthread_setschedparam(pthread_self(), SCHED_OTHER, &policy);
-      if (have_background_mask) pthread_setaffinity_np(pthread_self(),
-          sizeof(parameter_background_cpus), &parameter_background_cpus);
-      std_msgs::Float64MultiArray timingMsg;
-      timingMsg.data.resize(12, 0.0);
-      sensor_msgs::JointState filteredMsg;
-      filteredMsg.name.resize(armNum_);
-      filteredMsg.position.resize(armNum_);
-      filteredMsg.velocity.resize(armNum_);
-      for (size_t i = 0; i < armNum_; ++i) {
-        filteredMsg.name[i] = "arm_joint_" + std::to_string(i + 1);
+    const auto& gains = kuavo_settings_.running_settings;
+    auto log_arm_gains = [&](const char* name, const auto& values) {
+      std::ostringstream out;
+      size_t rw = 0;
+      for (size_t i = 0; i < kuavo_settings_.hardware_settings.driver.size(); ++i) {
+        if (kuavo_settings_.hardware_settings.driver[i] != RUIWO) continue;
+        if (i >= size_t(lowJointNum_) && i < size_t(lowJointNum_ + armNum_)) out << ' ' << values.at(rw);
+        ++rw;
       }
-      geometry_msgs::PoseStamped fkMsg;
-      fkMsg.header.frame_id = manipulatorModelInfo_.baseFrame;
-      while (!stopAsyncTelemetryWorker_.load(std::memory_order_acquire) ||
-             asyncHandFkRead_.load(std::memory_order_relaxed) != asyncHandFkWrite_.load(std::memory_order_acquire) ||
-             asyncArmTrajRead_.load(std::memory_order_relaxed) != asyncArmTrajWrite_.load(std::memory_order_acquire) ||
-             asyncCmdPrepareRead_.load(std::memory_order_relaxed) != asyncCmdPrepareWrite_.load(std::memory_order_acquire)) {
-        bool didWork = false;
-        while (true) {
-          const size_t r = asyncHandFkRead_.load(std::memory_order_relaxed);
-          if (r == asyncHandFkWrite_.load(std::memory_order_acquire)) break;
-          const AsyncHandFkSample sample = asyncHandFkRing_[r % kAsyncTelemetryCapacity];
-          asyncHandFkRead_.store(r + 1, std::memory_order_release);
-          fkMsg.header.stamp = sample.stamp;
-          const size_t n = std::min(sample.count, handFkPubs_.size());
-          for (size_t i = 0; i < n; ++i) {
-            fkMsg.pose.position.x = sample.poses[i][0];
-            fkMsg.pose.position.y = sample.poses[i][1];
-            fkMsg.pose.position.z = sample.poses[i][2];
-            fkMsg.pose.orientation.x = sample.poses[i][3];
-            fkMsg.pose.orientation.y = sample.poses[i][4];
-            fkMsg.pose.orientation.z = sample.poses[i][5];
-            fkMsg.pose.orientation.w = sample.poses[i][6];
-            try { handFkPubs_[i].publish(fkMsg); } catch (...) {}
-          }
-          didWork = true;
-        }
-        while (true) {
-          const size_t r = asyncCmdPrepareRead_.load(std::memory_order_relaxed);
-          if (r == asyncCmdPrepareWrite_.load(std::memory_order_acquire)) break;
-          const AsyncCmdPrepareSample sample = asyncCmdPrepareRing_[r % kAsyncTelemetryCapacity];
-          asyncCmdPrepareRead_.store(r + 1, std::memory_order_release);
-          std::copy(sample.data.begin(), sample.data.end(), timingMsg.data.begin());
-          try { cmd_prepare_timing_pub_.publish(timingMsg); } catch (...) {}
-          didWork = true;
-        }
-        while (true) {
-          const size_t r = asyncArmTrajRead_.load(std::memory_order_relaxed);
-          if (r == asyncArmTrajWrite_.load(std::memory_order_acquire)) break;
-          const AsyncArmTrajSample sample = asyncArmTrajRing_[r % kAsyncTelemetryCapacity];
-          asyncArmTrajRead_.store(r + 1, std::memory_order_release);
-          if (armTrajFilteredPub_) {
-            filteredMsg.header.stamp = sample.stamp;
-            const size_t n = std::min(sample.count, filteredMsg.position.size());
-            for (size_t i = 0; i < n; ++i) {
-              filteredMsg.position[i] = sample.pos_deg[i];
-              filteredMsg.velocity[i] = sample.vel_deg[i];
-            }
-            try { armTrajFilteredPub_.publish(filteredMsg); } catch (...) {}
-          }
-          didWork = true;
-        }
-        if (!didWork) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-      }
-    });
+      ROS_INFO_STREAM("[WheelArmGains] " << name << " (arm motor order):" << out.str());
+    };
+    log_arm_gains("ruiwo_kp", gains.ruiwo_kp);
+    log_arm_gains("ruiwo_kd", gains.ruiwo_kd);
+    log_arm_gains("vr_ruiwo_kp", gains.vr_ruiwo_kp);
+    log_arm_gains("vr_ruiwo_kd", gains.vr_ruiwo_kd);
     return true;
   }
 
@@ -1319,6 +1283,7 @@ namespace wheel_absolute_control
         preTargetActions_.head(info.stateDim-armNum_) = startActions_.head(info.stateDim-armNum_);
         startup_action_start_time_ = std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+        last_pre_update_steady_ = {};
         startup_action_started_ = true;
         if (headNum_ > 0 && !control_data_manager_->initializeHeadFromMeasured(
               sensors_data_new.jointPos_.tail(headNum_))) {
@@ -1341,6 +1306,23 @@ namespace wheel_absolute_control
             sensors_data_new.jointPos_.tail(headNum_))) {
       stopDynamics("Invalid measured startup head state");
       return false;
+    }
+    if (is_real_ && startup_action_started_ &&
+        startActions_.size() == info.stateDim && startActions_.allFinite()) {
+      // Hold the exact final commanded startup posture for joints within static droop
+      // margin (<= 0.05 rad) so PRE_END -> update() introduces 0.0 rad step without
+      // risking snap-back if a joint was physically disturbed during startup prep.
+      constexpr double kMaxStartupDroopHoldRad = 0.05;
+      const int offset = info.stateDim - info.armDim;
+      for (int j = 0; j < info.armDim; ++j) {
+        const double cmd_q = startActions_[offset + j];
+        const double meas_q = observation_wheel_.state[offset + j];
+        if (std::abs(cmd_q - meas_q) <= kMaxStartupDroopHoldRad) {
+          optimizedState_mrt_[offset + j] = cmd_q;
+          fixed_pipeline_last_q[j] = cmd_q;
+        }
+      }
+      optimizedState_mrt_limit_ = optimizedState_mrt_;
     }
     setupMrt();
     initMPC();  // resets observation filters; fixed mode never waits for a policy
@@ -1418,6 +1400,27 @@ namespace wheel_absolute_control
     }
 
     computeObservationFromSensorData(sensors_data_new, odomData_new);
+    double raw_odom_yaw = observation_wheel_.state[2];
+    {
+      vector_t raw_base_link_pose;
+      if (control_data_manager_->getRealtimeBaseLinkPose(raw_base_link_pose) &&
+          raw_base_link_pose.size() >= 7) {
+        const double qw = raw_base_link_pose[3];
+        const double qx = raw_base_link_pose[4];
+        const double qy = raw_base_link_pose[5];
+        const double qz = raw_base_link_pose[6];
+        const double qn2 = qw * qw + qx * qx + qy * qy + qz * qz;
+        if (std::isfinite(qn2) && qn2 > 0.25) {
+          const double inv_n = 1.0 / std::sqrt(qn2);
+          const double nw = qw * inv_n;
+          const double nx = qx * inv_n;
+          const double ny = qy * inv_n;
+          const double nz = qz * inv_n;
+          raw_odom_yaw = std::atan2(2.0 * (nw * nz + nx * ny),
+                                    1.0 - 2.0 * (ny * ny + nz * nz));
+        }
+      }
+    }
     markStageMs("sensor_obs");
 
     // 对 update() 中读回的关节角做双手末端 FK，发布到 /sensors_data_raw/ee_fk/
@@ -1879,29 +1882,17 @@ namespace wheel_absolute_control
     dynamicsReference.acceleration=vector_t::Zero(info.armDim);
     arm_acceleration_feedforward_applied_this_cycle_ = false;
     bool wholeBodyAccelerationFeedforwardApplied = false;
-    if (arm_ddq_feedforward_gain_ > 0.0 &&
-        wholeBodyIkReferenceApplied &&
-        wholeBodyIkReference.ddq.size() ==
-            static_cast<Eigen::Index>(info.inputDim) &&
-        wholeBodyIkReference.ddq.array().isFinite().all())
-    {
-      constexpr double kReferenceMatchTolerance = 1.0e-7;
-      const bool referenceUnchanged =
-          (optimizedState_wbc - wholeBodyIkReference.q).cwiseAbs().maxCoeff() <=
-              kReferenceMatchTolerance &&
-          (optimizedInput_wbc - wholeBodyIkReference.dq).cwiseAbs().maxCoeff() <=
-              kReferenceMatchTolerance;
-      if (referenceUnchanged) {
-        dynamicsReference.acceleration=arm_ddq_feedforward_gain_ * wholeBodyIkReference.ddq.tail(info.armDim);
-        wholeBodyAccelerationFeedforwardApplied = true;
-        arm_acceleration_feedforward_applied_this_cycle_ = true;
-      }
-    }
-    // Decouple noisy IK ddq feedforward from the atomic position/velocity path.
-    // Only the admitted formal reference can supply acceleration.
-    if (!humanoid_controller::scaleArmInertiaFeedforward(
-          &dynamicsReference.acceleration,armNum_,arm_inertia_feedforward_scale_)) {
-      ROS_ERROR_THROTTLE(1.,"Invalid admitted arm inertia feedforward"); return;
+    constexpr double kReferenceMatchTolerance = 1.e-7;
+    dynamicsReference.formalVelocityAdmitted = wholeBodyIkReferenceApplied &&
+        (optimizedInput_wbc - wholeBodyIkReference.dq).cwiseAbs().maxCoeff() <= kReferenceMatchTolerance;
+    if (effective_ddq_gains_.maxCoeff() > 0.0 && dynamicsReference.formalVelocityAdmitted &&
+        wholeBodyIkReference.ddq.size() == static_cast<Eigen::Index>(info.inputDim) &&
+        wholeBodyIkReference.ddq.allFinite() &&
+        (optimizedState_wbc - wholeBodyIkReference.q).cwiseAbs().maxCoeff() <= kReferenceMatchTolerance) {
+      dynamicsReference.acceleration =
+          effective_ddq_gains_.cwiseProduct(wholeBodyIkReference.ddq.tail(info.armDim));
+      wholeBodyAccelerationFeedforwardApplied = true;
+      arm_acceleration_feedforward_applied_this_cycle_ = true;
     }
     const auto wbc_apply_time=std::chrono::steady_clock::now();
     dynamicsReference.accelerationValid=arm_acceleration_feedforward_applied_this_cycle_;
@@ -1911,7 +1902,7 @@ namespace wheel_absolute_control
     dynamicsReference.sequence=wholeBodyIkReference.reference_seq;
     dynamicsReference.epoch=wholeBodyIkReference.execution_epoch;
     dynamicsReference.atomicReference=wholeBodyIkReferenceApplied;
-    dynamicsReference.accelerationGain=arm_ddq_feedforward_gain_;
+    dynamicsReference.accelerationGain=effective_ddq_gains_.maxCoeff();
     vector_t torque;
     const bool dynamics_ok = computeDynamics(dynamicsReference, dt, torque);
     // Same v1 layout as test; retain beta's background poller and safety bounds.
@@ -1920,16 +1911,7 @@ namespace wheel_absolute_control
     cmd_prepare_timing_.data[9] = cmd_prepare_timing_.data[10] =
         lock_parameter_query_ms_.load(std::memory_order_relaxed);
     cmd_prepare_timing_.data[11] = lock_parameter_peak_ms_.load(std::memory_order_relaxed);
-    {
-      const size_t w = asyncCmdPrepareWrite_.load(std::memory_order_relaxed);
-      if (w - asyncCmdPrepareRead_.load(std::memory_order_acquire) < kAsyncTelemetryCapacity) {
-        AsyncCmdPrepareSample& slot = asyncCmdPrepareRing_[w % kAsyncTelemetryCapacity];
-        for (size_t k = 0; k < 12 && k < cmd_prepare_timing_.data.size(); ++k) {
-          slot.data[k] = cmd_prepare_timing_.data[k];
-        }
-        asyncCmdPrepareWrite_.store(w + 1, std::memory_order_release);
-      }
-    }
+    cmd_prepare_timing_pub_.publish(cmd_prepare_timing_);
     if (!dynamics_ok) return;
     // Observation only, after the final atomic reference/soft-pause checks.
     vector_t ik_timing(13);
@@ -2003,6 +1985,85 @@ namespace wheel_absolute_control
     }
     replaceDefaultEcMotorPdoGait(jointCmdMsg);  // 统一修改pdo写入的kpkd
 
+    // S62-family physical rigid-follow hardware guards:
+    // 1) PA60 (L3/R3) PTM linear-zone anti-overflow guard & passive damping.
+    // 2) Elevation-gated 1.75 Hz inverted-pendulum active damper on knee & leg.
+    {
+      const bool s62_rigid_real =
+          is_real_ && rigid_rnea_profile_ &&
+          HighlyDynamic::isWheelArmS62Family(robotVersion_) &&
+          arm_trajectory_mode_ == 2;
+      const bool pa60_guard_active =
+          s62_rigid_real &&
+          armNum_ == 14 &&
+          static_cast<int>(jointCmdMsg.joint_q.size()) >= lowJointNum_ + 14 &&
+          sensors_data_new.jointPos_.size() >= lowJointNum_ + 14 &&
+          sensors_data_new.jointVel_.size() >= lowJointNum_ + 14;
+      constexpr std::array<int, 2> kJ3ArmOffsets{{2, 9}};
+      for (size_t side = 0; side < kJ3ArmOffsets.size(); ++side) {
+        const int idx = lowJointNum_ + kJ3ArmOffsets[side];
+        if (idx >= static_cast<int>(jointCmdMsg.joint_kd.size())) continue;
+        const double base_kd = jointCmdMsg.joint_kd[idx];
+        const double v_sens = (idx < sensors_data_new.jointVel_.size()) ? sensors_data_new.jointVel_[idx] : 0.0;
+        if (pa60_guard_active && jointCmdMsg.control_modes[idx] == 2) {
+          const auto guard_out = pa60_j3_guards_[side].update(
+              jointCmdMsg.joint_q[idx], sensors_data_new.jointPos_[idx],
+              jointCmdMsg.joint_v[idx], v_sens,
+              jointCmdMsg.tau[idx], jointCmdMsg.joint_kp[idx], dt_, base_kd);
+          jointCmdMsg.joint_q[idx] = guard_out.q_cmd;
+          jointCmdMsg.joint_v[idx] = guard_out.v_cmd;
+          jointCmdMsg.joint_kd[idx] = guard_out.kd;
+          jointCmdMsg.tau[idx] = std::clamp(guard_out.tau, -j3_torque_limit_, j3_torque_limit_);
+        } else {
+          pa60_j3_guards_[side].reset(base_kd, v_sens);
+        }
+      }
+      for (int k = 0; k < 14; ++k) {
+        if (k == 2 || k == 9) continue;  // J3 handled by specialized Pa60J3Guard above
+        const int idx = lowJointNum_ + k;
+        if (idx >= static_cast<int>(jointCmdMsg.joint_kd.size())) continue;
+        const double base_kd = jointCmdMsg.joint_kd[idx];
+        const double v_sens = (idx < sensors_data_new.jointVel_.size()) ? sensors_data_new.jointVel_[idx] : 0.0;
+        if (pa60_guard_active && jointCmdMsg.control_modes[idx] == 2) {
+          const auto guard_out = arm_ptm_guards_[k].update(
+              jointCmdMsg.joint_q[idx], sensors_data_new.jointPos_[idx],
+              jointCmdMsg.joint_v[idx], v_sens,
+              jointCmdMsg.tau[idx], jointCmdMsg.joint_kp[idx], dt_, base_kd,
+              HighlyDynamic::MotorevoArmPtmGuard::paramsForArmOffset(k));
+          const double tau_lim = arm_torque_limits_[k];
+          jointCmdMsg.joint_q[idx] = guard_out.q_cmd;
+          jointCmdMsg.joint_v[idx] = guard_out.v_cmd;
+          jointCmdMsg.joint_kd[idx] = guard_out.kd;
+          jointCmdMsg.tau[idx] = std::clamp(guard_out.tau, -tau_lim, tau_lim);
+        } else {
+          arm_ptm_guards_[k].reset(base_kd, v_sens);
+        }
+      }
+
+      const bool lower_damper_active =
+          s62_rigid_real &&
+          lowJointNum_ >= 2 &&
+          static_cast<int>(jointCmdMsg.joint_q.size()) >= 2 &&
+          sensors_data_new.jointPos_.size() >= 2 &&
+          sensors_data_new.jointVel_.size() >= 2;
+      constexpr std::array<HighlyDynamic::SagittalPendulumDamper::Params, 2> kLowerDampParams{{
+          {420.0, 4.5, 190.0, 2400.0},  // knee_joint: raised-arm latched, 3.7x atten @ 1.75 Hz, >=18 dB GM
+          {220.0, 4.5, 140.0, 2000.0},  // leg_joint:  kills coupled 1.6-1.8 Hz oscillation, >22 dB GM
+      }};
+      for (int j = 0; j < 2; ++j) {
+        if (lower_damper_active && jointCmdMsg.control_modes[j] == 2) {
+          const double tau_damp = sagittal_pendulum_dampers_[j].update(
+              sensors_data_new.jointPos_[0], sensors_data_new.jointPos_[1],
+              jointCmdMsg.joint_v[j], sensors_data_new.jointVel_[j],
+              dt_, kLowerDampParams[j]);
+          const double lim = lower_torque_limits_[j];
+          jointCmdMsg.tau[j] = std::clamp(jointCmdMsg.tau[j] + tau_damp, -lim, lim);
+        } else {
+          sagittal_pendulum_dampers_[j].reset();
+        }
+      }
+    }
+
     // 测量 WBC 处理延迟：从共享内存读取手臂轨迹数据到发布 /joint_cmd 的时间
     {
       const ros::Time armTrajRecvTime = control_data_manager_->getArmExternalControlStateTimestamp();
@@ -2012,27 +2073,29 @@ namespace wheel_absolute_control
       }
     }
 
-    // 发布滤波后手臂轨迹（JointState 格式, deg），通过无锁 SPSC 队列交由后台 SCHED_OTHER 线程发布
+    // 发布滤波后手臂轨迹（JointState 格式, deg），用于互相关测量相位延迟
+    // 对比 /vr_incremental/kuavo_arm_traj_shm（滤波前）与此话题（滤波后）即可得到纯相位延迟
     if (armTrajFilteredPub_) {
-        const size_t w = asyncArmTrajWrite_.load(std::memory_order_relaxed);
-        if (w - asyncArmTrajRead_.load(std::memory_order_acquire) < kAsyncTelemetryCapacity) {
-            AsyncArmTrajSample& slot = asyncArmTrajRing_[w % kAsyncTelemetryCapacity];
-            slot.stamp = time;
-            slot.count = std::min<size_t>(armNum_, slot.pos_deg.size());
-            for (size_t i = 0; i < slot.count; ++i) {
-                slot.pos_deg[i] = optimizedState_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
-                slot.vel_deg[i] = optimizedInput_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
-            }
-            asyncArmTrajWrite_.store(w + 1, std::memory_order_release);
+        sensor_msgs::JointState filteredMsg;
+        filteredMsg.header.stamp = time;
+        filteredMsg.position.resize(armNum_);
+        filteredMsg.velocity.resize(armNum_);
+        filteredMsg.name.resize(armNum_);
+        for (int i = 0; i < armNum_; ++i) {
+            filteredMsg.name[i] = "arm_joint_" + std::to_string(i + 1);
+            filteredMsg.position[i] = optimizedState_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
+            filteredMsg.velocity[i] = optimizedInput_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
         }
+        armTrajFilteredPub_.publish(filteredMsg);
     }
-
-    // 优先更新共享内存中的关节命令，避免被 roscpp 发布锁阻塞
-    control_data_manager_->publishJointCmdToShm(jointCmdMsg);
 
     const double cmd_publish_begin=kuavo_e2e::ns();
     jointCmdPub_.publish(jointCmdMsg);
-    if(commandAudit.enabled()) {kuavo_e2e::Trace<64>::Row row{};row[0]=1;row[1]=jointCmdMsg.header.stamp.toSec();row[2]=cmd_publish_begin;row[3]=kuavo_e2e::ns();row[4]=wholeBodyIkReference.session_id;row[5]=wholeBodyIkReference.generation;row[6]=wholeBodyIkReference.reference_seq;row[7]=wholeBodyAccelerationFeedforwardApplied ? 1.0 : 0.0;row[8]=arm_ddq_feedforward_gain_;row[9]=commandAudit.dropped();for(int j=0;j<18;++j){row[16+j]=wholeBodyIkReference.ddq.size()==21?wholeBodyIkReference.ddq[j+3]:0;row[34+j]=torque[j];}commandAudit.push(row);}
+    if(commandAudit.enabled()) {kuavo_e2e::Trace<64>::Row row{};row[0]=1;row[1]=jointCmdMsg.header.stamp.toSec();row[2]=cmd_publish_begin;row[3]=kuavo_e2e::ns();row[4]=wholeBodyIkReference.session_id;row[5]=wholeBodyIkReference.generation;row[6]=wholeBodyIkReference.reference_seq;row[7]=wholeBodyAccelerationFeedforwardApplied ? 1.0 : 0.0;row[8]=effective_ddq_gains_.maxCoeff();row[9]=commandAudit.dropped();for(int j=0;j<18;++j){row[16+j]=wholeBodyIkReference.ddq.size()==21?wholeBodyIkReference.ddq[j+3]:0;row[34+j]=torque[j];}commandAudit.push(row);}
+
+
+    //更新共享内存中的关节命令
+    control_data_manager_->publishJointCmdToShm(jointCmdMsg);
 
     {
       const double updateCostMs =
@@ -2049,7 +2112,39 @@ namespace wheel_absolute_control
     // lifecycle and body pose freshness; global controller stops still gate it.
     // This channel never modifies the fixed-base IK tuple or accepts /cmd_vel.
     geometry_msgs::Twist velCmdMsg;
-    if (fixed_velocity_ik_pipeline_ && velocity_ik_base_control_)
+    if (use_whole_body_base_reference_ && wholeBodyIkAuthorityOwned)
+    {
+      const bool ready = !base_locked_ && !enable_mpc_ && baseCmdVelStatus_ &&
+          soft_pause_state_.load() == SoftPauseState::IDLE && wholeBodyIkReferenceApplied;
+      const char* gate = base_locked_ ? "BASE_LOCKED" : enable_mpc_ ? "MPC_CONFLICT" :
+          !baseCmdVelStatus_ || soft_pause_state_.load() != SoftPauseState::IDLE ? "GLOBAL_STOP" :
+          !wholeBodyIkReferenceApplied ? "IK_HOLD" : "WHOLE_BODY_IK_ACTIVE";
+      if (ready) {
+        const Eigen::Vector3d worldVel = wholeBodyIkReference.dq.head(3);
+        if (!worldVel.allFinite() ||
+            (worldVel[0] == 0.0 && worldVel[1] == 0.0 && worldVel[2] == 0.0)) {
+          *velLimiter_ = *base_velocity_limiter_zero_;
+          velCmdMsg = geometry_msgs::Twist{};
+        } else {
+          // 21D IK publishes world velocity in raw /odom frame, whereas
+          // observation_wheel_.state[2] is reset relative to startup yaw.
+          // 21D IK already enforces hardware-matched accel/brake limits & C^2 filtering at 500 Hz;
+          // bypass the legacy joystick 0.9/1.2 velLimiter_ to eliminate 450-650ms phase lag!
+          const Eigen::Vector3d desiredVelBody = cmdVelWorldToBody(worldVel, raw_odom_yaw);
+          velCmdMsg.linear.x = desiredVelBody[0];
+          velCmdMsg.linear.y = desiredVelBody[1];
+          velCmdMsg.angular.z = desiredVelBody[2];
+        }
+      } else {
+        *velLimiter_ = *base_velocity_limiter_zero_;
+        velCmdMsg = geometry_msgs::Twist{};
+      }
+      if (velocity_ik_base_gate_reason_ != gate) {
+        ROS_INFO_STREAM("[BaseGate][Controller] " << gate);
+        velocity_ik_base_gate_reason_ = gate;
+      }
+    }
+    else if (fixed_velocity_ik_pipeline_ && velocity_ik_base_control_)
     {
       // Fixed-base IK controls the torso/arms; wheel input retains the legacy
       // body-frame joystick mapping and acceleration limits in its own channel.
@@ -2093,21 +2188,23 @@ namespace wheel_absolute_control
       {
         clampBaseCmdVel(velCmdMsg);
       }
-      // Lock and stop reach the output immediately; normal commands retain dev throttling.
+      // Lock and stop edges reach the output immediately (0 ms braking latency);
+      // steady commands (including steady zero/locked) stay throttled at
+      // base_cmd_vel_publish_rate_ (50 Hz default) so 500 Hz ticks never flood urobot.
       velCmdMsg = humanoidController_wheel_wbc::applyMobileBaseLock(velCmdMsg, base_locked_);
       const bool stopped = velCmdMsg.linear.x == 0.0 &&
                            velCmdMsg.linear.y == 0.0 && velCmdMsg.angular.z == 0.0;
-      const bool immediate_lock_or_stop =
-          (base_locked_ && !last_cmd_vel_was_locked_) ||
-          (stopped && !last_cmd_vel_was_stopped_);
-      last_cmd_vel_was_locked_ = base_locked_;
-      last_cmd_vel_was_stopped_ = stopped;
-      if (immediate_lock_or_stop || last_cmd_vel_pub_time_ == std::chrono::steady_clock::time_point{} ||
+      const bool zero_cmd = base_locked_ || stopped;
+      const bool immediate_stop_edge = zero_cmd && !last_cmd_vel_stopped_;
+      if (immediate_stop_edge ||
+          last_cmd_vel_pub_time_ == std::chrono::steady_clock::time_point{} ||
           std::chrono::duration<double>(updateWallStart - last_cmd_vel_pub_time_).count() >= 1.0 / base_cmd_vel_publish_rate_) {
         cmdVelPub_.publish(velCmdMsg);
         last_cmd_vel_pub_time_ = updateWallStart;
+        last_cmd_vel_stopped_ = zero_cmd;
       }
     }else{
+        last_cmd_vel_stopped_ = false;
         const auto current_time = std::chrono::steady_clock::now();
         bool should_reset = false;
 
@@ -2156,8 +2253,6 @@ namespace wheel_absolute_control
     }
     lockParameterWake_.notify_one();
     if (lockParameterWorker_.joinable()) lockParameterWorker_.join();
-    stopAsyncTelemetryWorker_.store(true, std::memory_order_release);
-    if (asyncTelemetryWorker_.joinable()) asyncTelemetryWorker_.join();
     // The nodelet has joined the control loop. Drop subscriptions and worker
     // publishers while their nodelet callback queues still exist.
     control_data_manager_.reset();
@@ -2570,14 +2665,6 @@ namespace wheel_absolute_control
     const pinocchio::SE3 basePose = data.oMf[baseFrameId];
     const ros::Time stamp = ros::Time::now();
 
-    const size_t w = asyncHandFkWrite_.load(std::memory_order_relaxed);
-    const bool canEnqueue =
-        manipulatorModelInfo_.eeFrames.size() <= 4 &&
-        (w - asyncHandFkRead_.load(std::memory_order_acquire) < kAsyncTelemetryCapacity);
-    AsyncHandFkSample sample;
-    sample.stamp = stamp;
-    sample.count = std::min<size_t>(manipulatorModelInfo_.eeFrames.size(), 4);
-
     for (size_t i = 0; i < manipulatorModelInfo_.eeFrames.size(); ++i)
     {
       const auto& eeFrame = manipulatorModelInfo_.eeFrames[i];
@@ -2588,15 +2675,19 @@ namespace wheel_absolute_control
       }
       // 末端在 base_link 系下的位姿
       const pinocchio::SE3 eeInBase = basePose.inverse() * data.oMf[eeFrameId];
+
+      geometry_msgs::PoseStamped msg;
+      msg.header.stamp = stamp;
+      msg.header.frame_id = manipulatorModelInfo_.baseFrame;
+      msg.pose.position.x = eeInBase.translation()[0];
+      msg.pose.position.y = eeInBase.translation()[1];
+      msg.pose.position.z = eeInBase.translation()[2];
       const Eigen::Quaterniond q(eeInBase.rotation());
-      if (canEnqueue) {
-        sample.poses[i] = {{eeInBase.translation()[0], eeInBase.translation()[1], eeInBase.translation()[2],
-                            q.x(), q.y(), q.z(), q.w()}};
-      }
-    }
-    if (canEnqueue) {
-      asyncHandFkRing_[w % kAsyncTelemetryCapacity] = sample;
-      asyncHandFkWrite_.store(w + 1, std::memory_order_release);
+      msg.pose.orientation.x = q.x();
+      msg.pose.orientation.y = q.y();
+      msg.pose.orientation.z = q.z();
+      msg.pose.orientation.w = q.w();
+      handFkPubs_[i].publish(msg);
     }
   }
 
@@ -2779,11 +2870,10 @@ namespace wheel_absolute_control
 
     use_arm_trajectory_control_ = !fixed_velocity_ik_pipeline_ && (2 == arm_trajectory_mode_);
     if (fixed_velocity_ik_pipeline_) {
-      // 与非全身遥操一致：跟随期间用 vr_ruiwo_kp/kd（肩 150/20，腕 kp 55）。
-      // 否则一直用 ruiwo（腕 kp 120、j3 kd 10）。初始垂臂且腕关节接近 0 时，
-      // 高刚度低阻尼会抖；63 腕部惯量更小，同样增益下更明显。
-      // 62/63 与 *00062/*00063 都在进入 mode 2 时切到这组增益。
-      kuavo_settings_.running_settings.use_vr_arm_kpkd = (arm_trajectory_mode_ == 2);
+      // Keep the machine's normal gains across PREPARE/follow/reset.
+      // Switching J3 from 256/10 to the VR table's 250/18 (or 200/30) caused vibration.
+      kuavo_settings_.running_settings.use_vr_arm_kpkd = false;
+      ROS_INFO("[WheelArmGains] Fixed velocity IK keeps normal gains in arm mode %d", arm_trajectory_mode_);
       publishArmControlModeStatus();
     }
 
@@ -3038,11 +3128,11 @@ namespace wheel_absolute_control
     const auto &running_settings = kuavo_settings_.running_settings;
     const int total_joints = lowJointNum_ + armNum_ + headNum_;
 
-    const bool use_vr_ec = running_settings.use_vr_arm_kpkd &&
+    const bool use_vr_ec = !fixed_velocity_ik_pipeline_ && running_settings.use_vr_arm_kpkd &&
                            !running_settings.vr_joint_kp.empty() &&
                            !running_settings.vr_joint_kd.empty() &&
                            running_settings.vr_joint_kp.size() == running_settings.vr_joint_kd.size();
-    const bool use_vr_ruiwo = running_settings.use_vr_arm_kpkd &&
+    const bool use_vr_ruiwo = !fixed_velocity_ik_pipeline_ && running_settings.use_vr_arm_kpkd &&
                               !running_settings.vr_ruiwo_kp.empty() &&
                               !running_settings.vr_ruiwo_kd.empty() &&
                               running_settings.vr_ruiwo_kp.size() == running_settings.vr_ruiwo_kd.size();
@@ -3163,9 +3253,18 @@ namespace wheel_absolute_control
     reference.v=inputVelocity;
     // Preserve the existing preparation torque contract: no ddq feedforward.
     reference.acceleration=vector_t::Zero(manipulatorModelInfo_.armDim);
-    reference.accelerationGain=arm_ddq_feedforward_gain_;
+    reference.accelerationGain=effective_ddq_gains_.maxCoeff();
+    const auto pre_now = std::chrono::steady_clock::now();
+    double step_dt = dt_;
+    if (last_pre_update_steady_ != std::chrono::steady_clock::time_point{}) {
+      const double elapsed_s = std::chrono::duration<double>(pre_now - last_pre_update_steady_).count();
+      if (std::isfinite(elapsed_s) && elapsed_s >= 0.5 * dt_ && elapsed_s <= 5.0 * dt_) {
+        step_dt = elapsed_s;
+      }
+    }
+    last_pre_update_steady_ = pre_now;
     vector_t torque;
-    if (!computeDynamics(reference, dt_, torque)) return;
+    if (!computeDynamics(reference, step_dt, torque)) return;
 
     kuavo_msgs::jointCmd jointCmdMsg;
     jointCmdMsg.header.stamp = time;
@@ -3183,7 +3282,7 @@ namespace wheel_absolute_control
     for (int i2 = 0; i2 < armNum_; ++i2)
     {
       jointCmdMsg.joint_q.push_back(curTargetState_wbc.tail(armNum_)[i2]);
-      jointCmdMsg.joint_v.push_back(0.0);
+      jointCmdMsg.joint_v.push_back(inputVelocity.tail(armNum_)[i2]);
       jointCmdMsg.tau.push_back(torque.tail(armNum_)[i2]);
       jointCmdMsg.tau_ratio.push_back(1);
       jointCmdMsg.joint_kp.push_back(0);
@@ -3375,6 +3474,19 @@ namespace wheel_absolute_control
                 cmd_prepare_timing_.data[6], cmd_prepare_timing_.data[7],
                 lock_parameter_query_ms_.load(std::memory_order_relaxed));
       stopDynamics(result.reason);return false;
+    }
+    if (dynamics_replay_pub_) ++dynamics_replay_cycle_;
+    if (dynamics_replay_pub_ && dynamics_replay_pub_.getNumSubscribers()) {
+      wheel_arm_abs_vel::RigidDynamicsSample sample;
+      sample.header.stamp=ros::Time::now();
+      sample.cycle=dynamics_replay_cycle_;
+      sample.dt=dt; sample.acceleration_valid=reference.accelerationValid;
+      sample.velocity_admitted=reference.formalVelocityAdmitted;
+      const auto copy=[](const vector_t& v,auto& a){std::copy_n(v.data(),a.size(),a.begin());};
+      copy(reference.q,sample.reference_q); copy(reference.v,sample.reference_dq);
+      copy(reference.acceleration,sample.admitted_acceleration);
+      copy(observation_wheel_.state,sample.measured_q); copy(observation_wheel_.input,sample.measured_dq);
+      dynamics_replay_pub_.publish(sample);
     }
     torque=result.torque;
     if(result.solvedAcceleration.size()==static_cast<Eigen::Index>(manipulatorModelInfo_.stateDim)) {

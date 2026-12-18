@@ -28,9 +28,21 @@ RneaBackend::RneaBackend(const PinocchioInterface& interface,
       !positiveVector(s.accelerationLimit,n) || !positiveVector(s.jerkLimit,n) ||
       !std::isfinite(s.velocityCutoffHz) || s.velocityCutoffHz <= 0 ||
       !std::isfinite(s.dynamicRampSeconds) || s.dynamicRampSeconds <= 0 ||
-      !std::isfinite(s.accelerationRestDeadband) || s.accelerationRestDeadband < 0.0 ||
-      !std::isfinite(s.accelerationDeadbandFullSpeed) || s.accelerationDeadbandFullSpeed < 0.0)
+      !std::isfinite(s.startupTorqueRampSeconds) || s.startupTorqueRampSeconds < 0)
     throw std::invalid_argument("invalid RNEA bounds/filter/timing configuration");
+  const auto nonnegative = [n](const vector_t& table) {
+    return table.size() == n && table.allFinite() && table.minCoeff() >= 0.;
+  };
+  if (!(std::isfinite(s.accelerationCutoffHz) && s.accelerationCutoffHz >= 0.) ||
+      !nonnegative(s.coulombTorque) || !nonnegative(s.viscousCoefficient) ||
+      !nonnegative(s.frictionScale) || s.frictionScale.maxCoeff() > .85 ||
+      s.frictionVelocity.size() != n || !s.frictionVelocity.allFinite() ||
+      s.frictionVelocity.minCoeff() < .03 ||
+      s.frictionVelocity.maxCoeff() > .08)
+    throw std::invalid_argument("invalid acceleration cutoff or RNEA friction table (eta <= 0.85, v0 in [0.03,0.08])");
+  frictionEnabled_ = (s.frictionScale.cwiseProduct(s.coulombTorque).maxCoeff() > 0. ||
+                      s.viscousCoefficient.maxCoeff() > 0.);
+  accelerationLowpass_ = vector_t::Zero(n);
   std::set<int> seen;
   for (int i=0;i<n;++i) {
     if (!model.existJointName(info.dofNames[i]))
@@ -76,18 +88,12 @@ DynamicsResult RneaBackend::update(const DynamicsReference& r, const SystemObser
   elapsed_ += dt;
   const double ramp=std::min(1.0,elapsed_/settings_.dynamicRampSeconds);
   a_.setZero();
+  const double accelerationAlpha = -std::expm1(-2. * M_PI * settings_.accelerationCutoffHz * dt);
   for(int j=0;j<n;++j) {
     double desired = (settings_.mode=="full" && r.accelerationValid) ? r.acceleration[j] : 0.0;
-    if (settings_.accelerationRestDeadband > 0.0 && desired != 0.0) {
-      double db = settings_.accelerationRestDeadband;
-      if (settings_.accelerationDeadbandFullSpeed > 0.0) {
-        const double u = clamp(std::abs(r.v[velocityIndices_[j]]) /
-                               settings_.accelerationDeadbandFullSpeed, 0.0, 1.0);
-        const double activity = u * u * (3.0 - 2.0 * u);
-        db *= (1.0 - activity);
-      }
-      const double mag = std::abs(desired);
-      desired = (mag <= db) ? 0.0 : std::copysign(mag - db, desired);
+    if (settings_.accelerationCutoffHz > 0.) {
+      accelerationLowpass_[j] += accelerationAlpha * (desired - accelerationLowpass_[j]);
+      desired = accelerationLowpass_[j];
     }
     desired=clamp(desired,-settings_.accelerationLimit[j],settings_.accelerationLimit[j]);
     // Ramp the target BEFORE slew limiting: multiplying the already limited
@@ -112,15 +118,30 @@ DynamicsResult RneaBackend::update(const DynamicsReference& r, const SystemObser
       for(int j=0;j<n;++j) full_[j]=f[velocityIndices_[j]];
     }
   }
-  // Ramp only dynamic terms; do not attenuate gravity support at startup.
-  out.rawTorque=gravity_+ramp*(bias_-gravity_)+(full_-bias_);
+  // Smooth C1 cosine startup gravity blend when startupTorqueRampSeconds > 0:
+  // eliminates the instantaneous 150-200 Nm lower-body & arm torque step when
+  // handing over from hardware_node's zero-feedforward position hold.
+  const double gravityRamp = settings_.startupTorqueRampSeconds > 0.0
+      ? 0.5 * (1.0 - std::cos(M_PI * clamp(elapsed_ / settings_.startupTorqueRampSeconds, 0.0, 1.0)))
+      : 1.0;
+  out.rawTorque = gravityRamp * gravity_ + ramp * (bias_ - gravity_) + (full_ - bias_);
+  if (frictionEnabled_ && r.formalVelocityAdmitted) {
+    for (int j = 0; j < n; ++j) {
+      const double dq = r.v[velocityIndices_[j]];
+      out.rawTorque[j] += gravityRamp * (settings_.frictionScale[j] * settings_.coulombTorque[j] *
+          std::tanh(dq / settings_.frictionVelocity[j]) + settings_.viscousCoefficient[j] * dq);
+    }
+  }
   if(!out.rawTorque.allFinite()) {out.reason="nonfinite_rnea_output";return out;}
   out.torque=out.rawTorque;
   for(int j=0;j<n;++j) {
     const double bounded=clamp(out.rawTorque[j],-settings_.torqueLimit[j],settings_.torqueLimit[j]);
     out.torqueLimited |= bounded!=out.rawTorque[j];
-    // First command seeds gravity support; subsequent commands are slew-limited.
-    if(!initialized_) previousTorque_[j]=clamp(gravity_[j],-settings_.torqueLimit[j],settings_.torqueLimit[j]);
+    if(!initialized_) {
+      previousTorque_[j] = settings_.startupTorqueRampSeconds > 0.0
+          ? 0.0
+          : clamp(gravity_[j],-settings_.torqueLimit[j],settings_.torqueLimit[j]);
+    }
     const double step=settings_.torqueRateLimit[j]*dt;
     out.torque[j]=previousTorque_[j]+clamp(bounded-previousTorque_[j],-step,step);
     out.rateLimited |= std::abs(out.torque[j]-bounded)>1e-10;

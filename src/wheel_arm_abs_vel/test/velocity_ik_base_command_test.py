@@ -7,9 +7,9 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 wheel = root.parent/'humanoid-wheel-control/humanoid_wheel_interface'
 source = (root/'src/absolute/humanoidController_wheel_absolute.cpp').read_text()
-begin = source.index('    if (fixed_velocity_ik_pipeline_ && velocity_ik_base_control_)')
+begin = source.index('    else if (fixed_velocity_ik_pipeline_ && velocity_ik_base_control_)')
 end = source.index('    else if (wholeBodyIkAuthorityOwned &&', begin)
-block = source[begin:end]
+block = source[begin:end].replace('    else if (', '    if (', 1)
 program = r"""
 #include <cassert>
 #include <string>

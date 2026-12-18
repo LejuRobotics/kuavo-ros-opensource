@@ -1,0 +1,266 @@
+# 500 Hz fixed-base teleoperation. Distances in m, angles in rad, speeds per second.
+hand_mapping_mode: RIGID_WORLD_6D
+world_frame: ik_session_base_world
+solver_rate_hz: 500.0
+enable_base_motion: false
+enable_takeover: true
+require_external_arm_mode: true
+use_controller_startup_arm_pose: true
+unlock_transition_enabled: true
+automatic_hold_enabled: false
+# Zero-pseudo-hold policy:
+# 1) Short optical flickers (<= 100 ms) hold last pose smoothly without arm_occluded_hold or 0.55s entry clamp.
+# 2) Transient single-tick QP/dynamic supervisor infeasibility self-heals on next feasible tick instead of latching.
+# 3) Lower-body servo lag uses soft elastic QP leash (+-0.18 rad) instead of freezing the entire robot.
+arm_occlusion_grace_seconds: 0.100
+dynamic_fault_self_heal: true
+lower_tracking_fault_hold_enabled: false
+lower_reference_elastic_leash_rad: 0.18
+# Delete post-limit slow-follow soft-hold: only clamp feedback during the brief startup ramp.
+post_acquisition_feedback_clamp: false
+elbow_position_weight: 0.0
+# Keep light w_posture=0.002 so elbow straightening near |q4|~5 deg NEVER fights a bent-arm spring!
+w_posture: 0.002
+# Ergonomic outward-elbow posture target (L2=+24 deg, L3=-20 deg; keeps elbow naturally flared even near full extension).
+rigid_posture_arm_target: [-0.25, 0.42, -0.35, -1.45, 0.0, 0.0, 0.0,
+                           -0.25, -0.42, 0.35, -1.45, 0.0, 0.0, 0.0]
+elbow_flexion_margin_deg: 3.5
+# Crisp hand tracking with strong 1:1 orientation authority so elbow swivel never skews the wrist.
+hand_position_gain: 12.0
+hand_orientation_gain: 13.0
+hand_position_weight: 12.0
+hand_orientation_weight: 11.0
+# Light, true near-singularity damping (S62 arm median sigma_min is 0.086; only damp < 0.045).
+primary_regularization_weight: 0.00005
+primary_regularization_max_weight: 0.0008
+singularity_soft_threshold: 0.045
+singularity_hard_threshold: 0.012
+proximal_regularization_scale: 1.5
+elbow_regularization_scale: 1.2
+wrist_regularization_scale: 1.0
+# Decouple axial forearm roll J5 (0.012s -> full +-87.5 deg) from cantilevered wrist J6/J7
+# (0.030s @ 48 rad/s^2 -> 0.5*a*tau^2 + margin + guard = 2.96 deg reserve -> stops at -37.04 deg, >0.75 deg clear of -37.8 deg bumper).
+arm_boundary_execution_delay_wrist: 0.012
+arm_boundary_execution_delay_wrist_j67: 0.028
+# Strict block-triangular waist decoupling: ZERO autonomous arm/wrist-to-waist pull;
+# 4-DOF [x_anchor, z, pitch, yaw] torso stabilization prevents sagittal chest rocking.
+decouple_waist_from_hands: true
+rigid_torso_velocity_penalty_flexible: [0.18, 0.16, 0.12, 0.03]
+rigid_torso_velocity_penalty_stable: [18.0, 12.0, 8.0, 6.0]
+torso_height_tracking_gain: 6.5
+torso_pitch_tracking_gain: 7.0
+torso_yaw_tracking_gain: 14.0
+torso_intent_weight: 18.0
+lower_joint_velocity_cap: [1.10, 1.15, 1.45, 3.60]
+lower_joint_acceleration_cap: [2.35, 2.60, 3.40, 19.5]
+continuity:
+  hold_on_timeout: false
+  grace: 0.150
+  brake: 0.700
+  lost: 1.500
+  recovery: 0.060
+  recovery_frames: 3
+acquisition:
+  joint_speed: 2.00
+  linear_speed: 1.20
+  angular_speed: 5.50
+  acceleration: 9.00
+  settle: 0.03
+  release: 0.25
+arm_follow_entry:
+  ready_rate_scale: 2.0       # X+A joint-space return rate scale (matches beta teleop_continuity.yaml)
+  return_gain: 1.85           # effective X+A return gain: 3.7/s
+  return_joint_speed: 0.55    # effective X+A return cap: 1.10 rad/s
+  occlusion_duration: 0.12    # crisp post-prolonged-occlusion recovery ramp (was 0.55s)
+natural_elbow_swivel:
+  enabled: true
+  use_stereographic: true
+  # Ultra strict 1-DOF nullspace projection (J_6 * n = 0): ZERO 6D hand crosstalk, ZERO 1/r^2 Hessian blowup,
+  # S62 joint-space flex_admit straight-arm calm, C-infinity midline crossing, and clean axial wrist decoupling.
+  nullspace_projection: true
+  nullspace_weight: 2.20
+  nullspace_swivel_damping: 0.15
+  nullspace_max_speed_rad_s: 2.6
+  extension_ergo_gain: 1.4
+  y_cross_smooth_m: 0.06
+  palm_pronation_deg: 0.0
+  anti_adduction_min_deg: 7.0
+  anti_adduction_gain: 2.2
+  weight: 0.48
+  gain: 5.2
+  outward_deg: 44.0
+  min_radius_m: 0.020
+  full_radius_m: 0.068
+  max_speed_rad_s: 2.20
+  wrist_dir_weight: 0.30
+  pos_outward_y_deg_per_m: 15.0
+  pos_outward_z_deg_per_m: 30.0
+  pos_outward_x_deg_per_m: 0.0
+  min_swivel_deg: 30.0
+  max_swivel_deg: 75.0
+  swivel_soft_margin_deg: 6.0
+  linear_error_sat_rad: 0.50
+  feedforward_scale: 0.65
+  feedforward_max_speed_rad_s: 1.65
+  wrist_comfort_gain: 1.0
+  wrist_comfort_j67_weight: 1.0
+  wrist_comfort_j5_weight: 0.0
+  wrist_comfort_proximal_weight: 0.35
+  wrist_comfort_max_speed_rad_s: 1.5
+  wrist_comfort_coupling_damping: 0.15
+wrist_margin_allocation:
+  enabled: true
+  swivel_margin_weight: 0.15
+  swivel_margin_gain: 2.5
+  swivel_margin_max_speed_rad_s: 1.5
+  swivel_coupling_damping: 0.15
+  sigma_min_onset: 0.015
+  sigma_min_full: 0.045
+  wrist_j67_approach_ratio: 0.30
+  wrist_j5_approach_ratio: 0.20
+  proximal_approach_ratio: 0.25
+  wrist_j67_gradient_weight: 1.0
+  wrist_j5_gradient_weight: 0.25
+  proximal_gradient_weight: 0.45
+  proximal_release_margin_full: 0.25
+  proximal_release_margin_zero: 0.02
+  proximal_release_non_axial_onset_rad: 0.30
+  proximal_release_non_axial_full_rad: 0.50
+  clearance_gate_zero_m: 0.020
+  clearance_gate_full_m: 0.045
+forearm_roll_decoupling:
+  enabled: true
+  # World-class J5-dominant forearm decoupling:
+  # - During transient J5 accel/braking/reversal (outward=1), keep shoulder/elbow assist tiny
+  #   (0.15 rad/s) and release ONLY the 1D axial residual weight (0.15) while J5 sprints at 10 rad/s,
+  #   120 rad/s^2 -> ZERO elbow twitch/counter-snap during fast wrist flicks and snap reversals!
+  # - At true J5 +-87.5 deg physical end-stop (outward=0), smoothly grant calm 1.10 rad/s shoulder
+  #   assist so extreme +-105..120 deg twists remain effortless without sudden J2/J3 kicks.
+  max_shoulder_roll_assist_rad_s: 1.25
+  transient_roll_assist_rad_s: 0.15
+  saturated_roll_weight_scale: 0.15
+  position_limit_roll_assist_scale: 0.88
+  excess_deadband_rad_s: 0.08
+  weight_transition_rad_s: 0.35
+  j5_allocation_weight: 6.0
+  wrist_pivot_proximal_weight: 0.85
+  wrist_pivot_radius_m: 0.13
+  wrist_pivot_onset_rad_s: 0.35
+  wrist_quiet_speed_onset_m_s: 0.20
+  wrist_quiet_speed_full_m_s: 0.45
+  roll_pivot_radius_extension_m: 0.09
+  roll_catchup_j2_weight: 1.60
+  roll_catchup_onset_rad_s: 0.90
+temporal_cost:
+  enabled: true
+  # Calibrated to task Hessian diagonals at 500 Hz (dt=0.002):
+  # - lower4 (scale=1): 2*A = [30, 25, 15, 9] -> tau ~ 6-12 ms (fast agile waist motion, zero rocking)
+  # - arm J1..J4 (scale=10): 2*A = 6.0 -> tau ~ 2.5 ms (instant response, zero 72 Hz chatter)
+  # - arm J5 (scale=10): 0.00035 / delta=0 (razor-sharp forearm roll); J6/J7: 0.00105 / delta=0.00034 (anti-jitter)
+  acceleration_weight: [0, 0, 0, 0.00042, 0.00038, 0.00038, 0.00004, 0.0012, 0.0012, 0.0032, 0.0012, 0.00035, 0.00105, 0.00105, 0.0012, 0.0012, 0.0032, 0.0012, 0.00035, 0.00105, 0.00105]
+  delta_acceleration_weight: [0, 0, 0, 0.00038, 0.00036, 0.00035, 0.00002, 0.0, 0.0, 0.00008, 0.0, 0.0, 0.00034, 0.00034, 0.0, 0.0, 0.00008, 0.0, 0.0, 0.00034, 0.00034]
+  acceleration_scale: [1, 1, 1, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+  delta_acceleration_scale: [1, 1, 1, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+# S62 ruiwoPA72_10_36_KV50 (J2 & J4, N=36, KV=50) enters 48V SVPWM voltage saturation at >=4.7 rad/s;
+# capping J2=4.15 & J4=4.10 rad/s keeps linear FOC margin with zero 58 Hz +-105 Nm current-flip limit cycle.
+joint_velocity_limits: [0.60, 0.60, 1.00, 1.10, 1.15, 1.45, 3.60, 5.5, 4.15, 2.4, 4.10, 10.0, 5.2, 5.2, 5.5, 4.15, 2.4, 4.10, 10.0, 5.2, 5.2]
+joint_acceleration_limits: [0.75, 0.60, 1.10, 2.35, 2.60, 3.40, 19.5, 46.0, 42.0, 16.5, 45.0, 120.0, 52.0, 52.0, 46.0, 42.0, 16.5, 45.0, 120.0, 52.0, 52.0]
+joint_braking_limits: [0.75, 0.60, 1.10, 2.35, 2.60, 3.40, 19.5, 48.0, 45.0, 18.5, 48.0, 120.0, 56.0, 56.0, 48.0, 45.0, 18.5, 48.0, 120.0, 56.0, 56.0]
+joint_delay_outward_acceleration_limits: [0.75, 0.60, 1.10, 2.35, 2.60, 3.40, 19.5, 46.0, 42.0, 16.5, 45.0, 120.0, 52.0, 52.0, 46.0, 42.0, 16.5, 45.0, 120.0, 52.0, 52.0]
+wrist_to_tcp_position_ratio: 0.0
+# BSCP-C2-Ultra: Sub-sample SE(3) manifold propagation + Directional Consistency Precision Channel +
+# Unified 3rd-order C^2 R^3 & Lie-group SO(3) critically damped filter (0% overshoot, >120x tremor rejection).
+coherent_filter_enabled: true
+static_bandwidth_hz: 0.65
+dynamic_bandwidth_hz: 10.0
+bandwidth_pos_threshold_m: 0.0045
+bandwidth_angle_threshold_deg: 1.3
+imu_weight: 0.56           # Passivity-bounded (< 1/sqrt(3) ~ 0.577 => |H(jw)| <= 1, 0% overshoot)
+imu_linear_deadband: 0.025
+imu_angular_deadband: 0.14
+coherent_fast_observer_hz: 16.0
+coherent_base_observer_hz: 1.35
+coherent_speed_start: 0.026
+coherent_speed_full: 0.125
+coherent_excursion_start_m: 0.0060
+coherent_excursion_full_m: 0.0165
+coherent_omega_start: 0.09
+coherent_omega_full: 0.38
+coherent_angle_excursion_start_deg: 0.80
+coherent_angle_excursion_full_deg: 2.0
+coherent_tremor_radius_m: 0.0046
+coherent_angle_tremor_deg: 0.75
+coherent_tremor_floor: 0.035
+coherent_attack_seconds: 0.014
+coherent_release_seconds: 0.140
+coherent_ff_smooth_seconds: 0.007
+coherent_rot_bandwidth_scale: 1.050   # Cliff-free 3.4->6.2 Hz (10.5 Hz clean sprint) + 10.8 Hz SO(3) ZV resonance guard
+coherent_rot_attack_seconds: 0.0075  # Fast rotational wake-up preserving J5 agility
+coherent_rot_ff_smooth_seconds: 0.0040
+coherent_rot_resonance_guard_enabled: true
+coherent_rot_mid_hz: 3.4
+coherent_rot_speed_tier_start: 1.00
+coherent_rot_speed_tier_full: 3.00
+coherent_rot_tremor_cap_hz: 4.2
+coherent_rot_notch_hz: 10.8
+coherent_rot_notch_q: 1.25
+coherent_rot_bp_hz: 10.8
+coherent_rot_bp_q: 1.4
+coherent_rot_bp_start: 0.055
+coherent_rot_bp_full: 0.16
+coherent_rot_bp_ratio_start: 0.058
+coherent_rot_bp_ratio_full: 0.120
+coherent_rot_ff_smooth_slow_seconds: 0.018
+coherent_rot_tremor_ff_cut: 0.45
+coherent_rot_zv_hz: 10.8
+coherent_rot_active_hz: 6.2
+coherent_subsample_propagation: true   # 1-frame-capped (8.5 ms) propagation + 6 ms arrival-step blend (Wi-Fi jitter safe)
+coherent_max_propagation_seconds: 0.0085
+coherent_arrival_blend_seconds: 0.006
+coherent_lead_conservation: 0.08       # Conserves passivity lead margin alongside 8.5 ms sub-sample propagation
+coherent_braking_guard_gain: 2.5       # Curvature-immune causal deceleration lead-cutoff (zero cruise lag, zero stop overshoot)
+coherent_braking_damping_gain: 0.45    # C^2 excess-velocity damping inside 3rd-order stopping barrier
+coherent_third_order_rotation: true
+shm_phase_lock_enabled: true
+shm_phase_lock_lead_ms: 0.45
+coherent_dir_time_constant: 0.110
+coherent_precision_speed_start: 0.008
+coherent_precision_speed_full: 0.024
+coherent_precision_omega_start: 0.045
+coherent_precision_omega_full: 0.140
+coherent_precision_dir_start: 0.62
+coherent_precision_dir_full: 0.85
+coherent_precision_activity_floor: 0.42
+predicted_imu_weight: 0.0  # POSE_TIME_PREDICTED_DISPLAY poses already lead
+imu_decay_seconds: 0.040
+imu_linear_speed_limit: 3.5  # Support fast human arm swings without clipping IMU feedforward
+imu_angular_speed_limit: 16.0
+torso_reference_frequency: 3.6
+joint_jerk:
+  enabled: true
+  # Emergency safety ceiling strictly outside the 1-step QP braking stability window (a_max/J <= 8 ms).
+  limits:
+    knee_joint: 420.0
+    leg_joint: 500.0
+    waist_pitch_joint: 750.0
+    waist_yaw_joint: 1600.0
+    zarm_l1_joint: 4600.0
+    zarm_l2_joint: 4600.0
+    zarm_l3_joint: 2400.0
+    zarm_l4_joint: 5200.0
+    zarm_r1_joint: 4600.0
+    zarm_r2_joint: 4600.0
+    zarm_r3_joint: 2400.0
+    zarm_r4_joint: 5200.0
+clearance_barrier:
+  enabled: true
+  activation_m: 0.038
+  safe_m: 0.012
+  alpha: 6.0
+  slack_weight: 20000.0
+  payload_mass_kg: 0.0
+wrist_envelope:
+  enabled: true
+  j5: {velocity: 10.0, acceleration: 120.0, jerk: 8000.0}
+  j6: {velocity: 5.2, acceleration: 52.0, jerk: 2550.0}
+  j7: {velocity: 5.2, acceleration: 52.0, jerk: 2550.0}

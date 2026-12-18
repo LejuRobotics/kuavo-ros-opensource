@@ -1,5 +1,6 @@
 #include "hardware_plant.h"
 #include "wheel_arm_abs_vel/hardware/end_effector_settings.h"
+#include "wheel_arm_abs_vel/common/wheel_arm_gains.h"
 #include <algorithm>
 #include <iomanip>
 #include <unistd.h>
@@ -3006,13 +3007,11 @@ bool updateCalibrationStallState(CalibrationStallState& state,
                     }
                     ruiwo_actuator = new motorevo::MotorevoActuator(config_file, cali_arm, control_frequency);
                     
-                    // LUNBI_V62 的 qibeng / heiman 按各自末端类型设置硬件回零姿态。
-                    const auto& end_effector_types = motor_info.end_effector_type;
-                    const bool folded_startup_pose = robot_module_ == "LUNBI_V62" &&
-                        (std::find(end_effector_types.begin(), end_effector_types.end(), EndEffectorType::qibeng) != end_effector_types.end() ||
-                         std::find(end_effector_types.begin(), end_effector_types.end(), EndEffectorType::heiman) != end_effector_types.end());
-                    if (folded_startup_pose) {
-                        std::cout << "[HWPlantInit] qibeng or heiman end effector detected, configuring arm startup targets" << std::endl;
+                    // 检查是否为气泵末端类型（ROBOT_MODULE为LUNBI_V62，且末端类型包含qibeng）
+                    bool qibeng_enabled = robot_module_ == "LUNBI_V62" &&
+                                         std::find(motor_info.end_effector_type.begin(), motor_info.end_effector_type.end(), EndEffectorType::qibeng) != motor_info.end_effector_type.end();
+                    if (qibeng_enabled) {
+                        std::cout << "[HWPlantInit] qibeng end effector detected, enabling arm offset" << std::endl;
                     }
                     
                     // 设置电机回零时的目标初始位置。必须在 initialize() 之前设置，因为其内部会调用 moveToZero()。
@@ -3049,26 +3048,15 @@ bool updateCalibrationStallState(CalibrationStallState& state,
                         std::cout << "[HWPlantInit] Calibration mode enabled, motors will return to 0 degrees (no angle adjustment)" << std::endl;
                     }
 
-                    // 非标定、非自定义准备姿态：只调整硬件回零目标，不改变零点标定和控制器准备姿态。
-                    if (motorevo_actuator != nullptr && folded_startup_pose && !cali_arm && !customBootArm) {
+                    // 如果末端类型为qibeng，为5号和12号电机添加90度偏移，避免与气泵末端干涉
+                    // 启动时候：5号比标准零点-90度偏置，12号比标准零点+90度偏置
+                    if (motorevo_actuator != nullptr && qibeng_enabled && !cali_arm && !customBootArm) {
                         std::map<motorevo::MotorId, float> target_positions;
                         constexpr float offset_deg_rad = 90.0f * M_PI / 180.0f;
-                        const bool heiman_enabled =
-                            std::find(end_effector_types.begin(), end_effector_types.end(), EndEffectorType::heiman) != end_effector_types.end();
-                        if (heiman_enabled) {
-                            // 左臂 1-7、右臂 8-14：两侧第 4 关节 -45°，第 5 关节 0°。
-                            target_positions[4] = -offset_deg_rad / 2.0f;  // 左臂第 4 关节 -45°，对应电机 0x04
-                            target_positions[11] = -offset_deg_rad / 2.0f; // 右臂第 4 关节 -45°，对应电机 0x0B
-                            target_positions[5] = 0.0f;
-                            target_positions[12] = 0.0f;
-                            std::cout << "[HWPlantInit] heiman enabled, set initial target positions: motor 0x04/0x0B -> -45 deg, motor 0x05/0x0C -> 0 deg" << std::endl;
-                        } else {
-                            // qibeng 保留原回零姿态：左侧第 5 关节 -90°，右侧 +90°。
-                            target_positions[5] = -offset_deg_rad;
-                            target_positions[12] = offset_deg_rad;
-                            std::cout << "[HWPlantInit] qibeng enabled, set initial target positions: motor 0x05 -> -90 deg, motor 0x0C -> +90 deg" << std::endl;
-                        }
+                        target_positions[5] = -offset_deg_rad;
+                        target_positions[12] = offset_deg_rad;
                         motorevo_actuator->setInitialTargetPositions(target_positions);
+                        std::cout << "[HWPlantInit] qibeng enabled, set initial target positions: motor 0x05 -> -90 deg, motor 0x0C -> +90 deg" << std::endl;
                     }
                 }
                 else {
@@ -3977,6 +3965,12 @@ bool updateCalibrationStallState(CalibrationStallState& state,
         kuavo_common_ptr_ = KuavoCommon::getInstancePtr(rb_version_, hardware_param_.kuavo_assets_path);
         kuavo_settings_ = kuavo_common_ptr_->getKuavoSettings();
         wheel_arm_abs_vel::applyEndEffectorContract(kuavo_settings_, rb_version_.version_number());
+        const bool rigid_profile = ros::param::param<std::string>("/dynamics/rnea_profile", "legacy") == "rigid";
+        HighlyDynamic::configureWheelArmJ3(kuavo_settings_.running_settings, rb_version_.version_number(),
+            true, rigid_profile, ros::param::param("/j3_overshoot_profile/enabled", false),
+            ros::param::param("/j3_overshoot_profile/kp", 250.), ros::param::param("/j3_overshoot_profile/j3_kd", 18.));
+        HighlyDynamic::configureRigidWristDamping(
+            kuavo_settings_.running_settings, rb_version_.version_number(), true, rigid_profile);
         JSONConfigReader *robot_config = kuavo_common_ptr_->getRobotConfig();
         calibration_stall_torque_ratio_ =
             robot_config->getValueOrDefault<double>("joint_limit_torque_ratio", 0.3);

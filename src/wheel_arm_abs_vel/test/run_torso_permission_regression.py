@@ -55,39 +55,40 @@ with tempfile.TemporaryDirectory(prefix='torso-regression-') as tmp:
             os.environ.update(ROS_MASTER_URI=env['ROS_MASTER_URI'], ROS_HOME=tmp, ROS_IP='127.0.0.1')
             os.environ.pop('ROS_HOSTNAME', None)
             import roslaunch.config
+            rigid_scenarios = ('rigid_world', 'rigid_world_floor_pick', 'rigid_world_21d', 'rigid_world_21d_synergy')
+            launch_name = 'quest_rigid_controller.launch'
             launch_args = ['robot_version:=' + model]
-            waist_mode_scenarios = {
-                'waist_limit_default': 'default',
-                'waist_limit_extended': 'extended',
-                'waist_limit_mechanical': 'mechanical',
-            }
-            if scenario in waist_mode_scenarios:
-                launch_args.append('waist_limit_mode:=' + waist_mode_scenarios[scenario])
+            if launch_name == 'quest_rigid_controller.launch':
+                launch_args.extend(['real:=false', 'start_controller:=true'])
+            if scenario in ('rigid_world', 'rigid_world_floor_pick'):
+                launch_args.extend(['enable_reachability_base:=false', 'base_locked:=true'])
+            if scenario == 'rigid_world_21d':
+                launch_args.extend(['enable_reachability_base:=true', 'base_locked:=false'])
+            elif scenario == 'rigid_world_21d_synergy':
+                launch_args.extend(['whole_body_mode:=synergy', 'base_locked:=false'])
+            elif scenario == 'rigid_world_floor_pick':
+                launch_args.extend(['waist_limit_profile:=floor_pick'])
             config = roslaunch.config.load_config_default(
-                [(str(package / 'launch/quest_velocity_ik.launch'),
-                  launch_args)], None, verbose=False)
-            full_launch_scenarios = (
-                'follow_entry', 'xa_torso_handoff', 'xa_close_return',
-                'bag_replay', 'tracking_lag', 'knee_leg_lock',
-                'waist_limit_default', 'waist_limit_extended',
-                'waist_limit_mechanical', 'waist_limit_invalid',
-            )
+                [(str(package / 'launch' / launch_name), launch_args)], None, verbose=False)
+            ik_namespace = '/rigid_velocity_ik/'
             for key, param in config.params.items():
-                if scenario not in full_launch_scenarios and key != '/whole_body_velocity_ik/model_contract_json':
+                if scenario not in ('rigid_world', 'rigid_world_floor_pick', 'rigid_world_21d', 'rigid_world_21d_synergy', 'follow_entry', 'xa_torso_handoff', 'xa_close_return', 'bag_replay', 'tracking_lag') and key != '/whole_body_velocity_ik/model_contract_json':
                     continue
-                if key.startswith('/absolute_velocity_ik/'):
+                if key.startswith(ik_namespace):
                     key = '/torso_permission_test/' + key.split('/', 2)[2]
                 client.setParam('/follow_entry_fixture', key, param.value)
-            if scenario == 'waist_limit_invalid':
-                client.setParam('/follow_entry_fixture',
-                                '/torso_permission_test/waist_limit_mode', 'invalid_mode')
             if scenario == 'follow_entry':
                 # Exercise the joint-interpolation path with the shared unlock planner disabled.
                 client.setParam('/follow_entry_fixture', '/torso_permission_test/unlock_transition_enabled', False)
             # The fixture supplies the ready pose and active owner before testing follow.
             client.setParam('/follow_entry_fixture',
                             '/torso_permission_test/use_controller_startup_arm_pose', False)
-            subprocess.run([binary, model, scenario, *extra], env=env, check=True, timeout=90)
+            trace = str(Path(tmp) / 'formal-reference.bin')
+            fixture_args = [extra[0], trace, *extra[1:]] if scenario == 'rigid_world' else extra
+            subprocess.run([binary, model, scenario, *fixture_args], env=env, check=True, timeout=90)
+            if scenario == 'rigid_world':
+                subprocess.run([str(Path(binary).with_name('rnea_backend_test')), str(package.parents[1]),
+                                model, trace], env=env, check=True, timeout=30)
         finally:
             if master.poll() is None:
                 os.killpg(master.pid, signal.SIGINT)

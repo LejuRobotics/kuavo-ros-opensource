@@ -29,6 +29,7 @@ file(GLOB abs_sim_helpers "${abs_mujoco_root}/src/simulate/*.cc"
 add_executable(absolute_mujoco_sim src/simulation/main.cpp src/simulation/x11_private_ipc.cpp "${abs_sim_source}"
   ${abs_sim_helpers} "${abs_mujoco_root}/src/dexhand_mujoco_node.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/hardware/sg100/src/SG100HandBridge.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/hardware/sg100/src/SG100CommandLimits.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/hardware/sg100/src/SG100GestureLibrary.cpp"
   "${abs_sg_root}/src/SG100JointLimits.cpp")
 target_include_directories(absolute_mujoco_sim PRIVATE

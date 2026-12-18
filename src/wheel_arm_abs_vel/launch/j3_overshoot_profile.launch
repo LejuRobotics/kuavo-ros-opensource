@@ -1,7 +1,10 @@
 <launch>
   <arg name="enabled" default="false"/>
-  <arg name="kd" default="30.0"/>
+  <arg name="rigid_robot_version" default=""/>
+  <arg name="kd" default=""/>
   <rosparam command="load" file="$(find wheel_arm_abs_vel)/config/j3_overshoot_profile.yaml" ns="/j3_overshoot_profile"/>
-  <param name="/j3_overshoot_profile/enabled" value="$(arg enabled)" type="bool"/>
-  <param name="/j3_overshoot_profile/j3_kd" value="$(arg kd)" type="double"/>
+  <param unless="$(eval arg('enabled') and arg('rigid_robot_version') != '')" name="/j3_overshoot_profile/enabled" value="$(arg enabled)" type="bool"/>
+  <param if="$(eval arg('enabled') and arg('rigid_robot_version') != '')" name="/j3_overshoot_profile/enabled" type="bool"
+         command="$(find wheel_arm_abs_vel)/wheel_arm_s62_family $(arg rigid_robot_version)"/>
+  <param if="$(eval arg('kd') != '')" name="/j3_overshoot_profile/j3_kd" value="$(arg kd)" type="double"/>
 </launch>

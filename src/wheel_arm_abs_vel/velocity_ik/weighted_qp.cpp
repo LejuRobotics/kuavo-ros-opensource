@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <cstdlib>
+#include <cmath>
 #include <nlohmann/json.hpp>
 #include <proxsuite/proxqp/dense/dense.hpp>
 #include <map>
@@ -14,6 +15,7 @@
 namespace velocity_ik {
 namespace pq=proxsuite::proxqp;
 using Clock=std::chrono::steady_clock;
+constexpr double kPrimalFeasibilityTolerance = 2e-8;
 static double micros(Clock::time_point a,Clock::time_point b){return std::chrono::duration<double,std::micro>(b-a).count();}
 static double nanos(Clock::time_point t){return std::chrono::duration<double,std::nano>(t.time_since_epoch()).count();}
 ResultCheck checkQpResult(const Eigen::MatrixXd& H,const Eigen::VectorXd& g,
@@ -34,14 +36,17 @@ ResultCheck checkQpResult(const Eigen::MatrixXd& H,const Eigen::VectorXd& g,
   r.complementarity=std::max(r.complementarity,value);
  }
  if(!std::isfinite(r.violation)||!std::isfinite(r.stationarity)||!std::isfinite(r.complementarity))return ResultCheck{};
- r.accepted=r.violation<=2e-8&&r.stationarity<=2e-7&&r.complementarity<=5e-6;
+ r.accepted=r.violation<=kPrimalFeasibilityTolerance&&r.stationarity<=2e-7&&r.complementarity<=5e-6;
  r.status=r.accepted?0:-1100;return r;
 }
 struct WeightedQp::Impl {
  struct State {
   pq::dense::QP<double> qp;bool initialized=false;
-  Eigen::MatrixXd eq,ci;Eigen::VectorXd b,lower,upper;
-  State(int n,int m):qp(n,0,n+m,false,pq::DenseBackend::PrimalDualLDLT),eq(0,n),ci(n+m,n),b(0),lower(n+m),upper(n+m){
+  bool last_solved_ok=false;
+  double last_h_trace=0.0;
+  int warm_streak=0;
+  Eigen::MatrixXd eq,ci;Eigen::VectorXd b,lower,upper,command;
+  State(int n,int m):qp(n,0,n+m,false,pq::DenseBackend::PrimalDualLDLT),eq(0,n),ci(n+m,n),b(0),lower(n+m),upper(n+m),command(n){
    ci.topRows(n).setIdentity();
    qp.settings.eps_abs=1e-9;qp.settings.eps_rel=0;qp.settings.max_iter=100;
    qp.settings.max_iter_in=100;qp.settings.default_rho=1e-9;
@@ -99,29 +104,92 @@ bool WeightedQp::solve(const Eigen::MatrixXd& H,const Eigen::VectorXd& g,const E
   stats.workspace_created=true;
  }
  auto& s=*found->second;auto& q=s.qp;s.ci.bottomRows(m)=C;s.lower.head(n)=lo;s.lower.tail(m)=l;s.upper.head(n)=hi;s.upper.tail(m)=u;
- q.settings.initial_guess=s.initialized?pq::InitialGuessStatus::COLD_START_WITH_PREVIOUS_RESULT:pq::InitialGuessStatus::NO_INITIAL_GUESS;
+ const double h_trace = H.trace();
+ const bool scale_shifted = !s.initialized || !s.last_solved_ok ||
+     std::abs(h_trace - s.last_h_trace) > 0.35 * std::max(1.0, std::abs(s.last_h_trace)) ||
+     s.warm_streak >= 64;
+ const bool try_warm = s.initialized && s.last_solved_ok && !scale_shifted;
  runtime_probe::point(62);
  const auto update_begin=Clock::now();stats.prepare_us=micros(acquired,update_begin);
- if(s.initialized)q.update(H,g,s.eq,s.b,s.ci,s.lower,s.upper,true);
- else {q.init(H,g,s.eq,s.b,s.ci,s.lower,s.upper,true);q.work.active_set_up.setConstant(false);q.work.active_set_low.setConstant(false);q.work.active_inequalities.setConstant(false);s.initialized=true;}
+
+ auto evaluate_attempt = [&]() -> ResultCheck {
+   s.command = q.results.x;
+   for (int i = 0; i < n; ++i) {
+     if (lo(i) == hi(i) && std::abs(s.command(i) - lo(i)) <= kPrimalFeasibilityTolerance)
+       s.command(i) = lo(i);
+   }
+   return checkQpResult(H, g, s.ci, s.lower, s.upper, s.command, q.results.z);
+ };
+
+ // Ultra fast path: true WARM_START_WITH_PREVIOUS_RESULT reusing preconditioner & active-set LDLT.
+ // Automatically falls back to certified COLD_START if KKT residuals ever exceed strict gate!
+ if (!s.initialized) {
+   q.settings.initial_guess = pq::InitialGuessStatus::NO_INITIAL_GUESS;
+   q.settings.eps_abs = 1e-9;
+   q.settings.eps_duality_gap_abs = 1e-8;
+   q.init(H, g, s.eq, s.b, s.ci, s.lower, s.upper, true);
+   q.work.active_set_up.setConstant(false);
+   q.work.active_set_low.setConstant(false);
+   q.work.active_inequalities.setConstant(false);
+   s.initialized = true;
+   s.last_h_trace = h_trace;
+   s.warm_streak = 0;
+ } else if (try_warm) {
+   q.settings.initial_guess = pq::InitialGuessStatus::WARM_START_WITH_PREVIOUS_RESULT;
+   q.settings.eps_abs = 1e-8;
+   q.settings.eps_duality_gap_abs = 1e-7;
+   q.update(H, g, s.eq, s.b, s.ci, s.lower, s.upper, false);
+   ++s.warm_streak;
+ } else {
+   q.settings.initial_guess = pq::InitialGuessStatus::NO_INITIAL_GUESS;
+   q.settings.eps_abs = 1e-9;
+   q.settings.eps_duality_gap_abs = 1e-8;
+   q.init(H, g, s.eq, s.b, s.ci, s.lower, s.upper, true);
+   q.work.active_set_up.setConstant(false);
+   q.work.active_set_low.setConstant(false);
+   q.work.active_inequalities.setConstant(false);
+   s.last_h_trace = h_trace;
+   s.warm_streak = 0;
+ }
  runtime_probe::point(63);
- const auto solve_begin=Clock::now();stats.update_us=micros(update_begin,solve_begin);q.solve();
+ const auto solve_begin=Clock::now();stats.update_us=micros(update_begin,solve_begin);
+ q.solve();
  runtime_probe::point(64);
- const auto check_begin=Clock::now();stats.solve_us=micros(solve_begin,check_begin);
+ const auto check_begin=Clock::now();
+ ResultCheck check = evaluate_attempt();
+ bool solved_ok = (q.results.info.status == pq::QPSolverOutput::PROXQP_SOLVED &&
+                   q.results.info.pri_res <= 1e-6 && check.accepted);
+ if (!solved_ok && try_warm) {
+   // Certified clean cold-start fallback with full Ruiz re-equilibration, zero active-set carry-over, & 1e-9 tol.
+   q.settings.initial_guess = pq::InitialGuessStatus::NO_INITIAL_GUESS;
+   q.settings.eps_abs = 1e-9;
+   q.settings.eps_duality_gap_abs = 1e-8;
+   q.init(H, g, s.eq, s.b, s.ci, s.lower, s.upper, true);
+   q.work.active_set_up.setConstant(false);
+   q.work.active_set_low.setConstant(false);
+   q.work.active_inequalities.setConstant(false);
+   q.solve();
+   s.last_h_trace = h_trace;
+   s.warm_streak = 0;
+   check = evaluate_attempt();
+   solved_ok = (q.results.info.status == pq::QPSolverOutput::PROXQP_SOLVED &&
+                q.results.info.pri_res <= 1e-6 && check.accepted);
+ }
+ stats.solve_us=micros(solve_begin,check_begin);
  stats.native_status=static_cast<int>(q.results.info.status);stats.iterations=q.results.info.iter;stats.primal=q.results.info.pri_res;stats.dual=q.results.info.dua_res;
- const ResultCheck check=checkQpResult(H,g,s.ci,s.lower,s.upper,q.results.x,q.results.z);
  runtime_probe::point(65);
  stats.check_us=micros(check_begin,Clock::now());stats.violation=check.violation;stats.stationarity=check.stationarity;stats.complementarity=check.complementarity;
  *status=q.results.info.status==pq::QPSolverOutput::PROXQP_SOLVED && stats.primal<=1e-6?check.status:-1101;
  stats.accepted=*status==0;stats.acceptance_status=*status;
+ s.last_solved_ok=stats.accepted;
  if(!stats.accepted){
   if(!impl_->frozen_failure&&!impl_->failure_path.empty()){
    impl_->frozen_failure=true;
-   auto f=std::make_unique<Impl::Failure>(Impl::Failure{H,s.ci,g,s.lower,s.upper,q.results.x,q.results.z,stats});
+   auto f=std::make_unique<Impl::Failure>(Impl::Failure{H,s.ci,g,s.lower,s.upper,s.command,q.results.z,stats});
    {std::lock_guard<std::mutex> lck(impl_->failure_mutex);impl_->failure=std::move(f);}impl_->failure_cv.notify_one();
   }
   return false;
  }
- *x=q.results.x;return true;
+ *x=s.command;return true;
 }
 }

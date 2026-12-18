@@ -1,0 +1,18 @@
+#ifndef LEJU_COMMON_STD_MSGS_HEADER_IDL
+#define LEJU_COMMON_STD_MSGS_HEADER_IDL
+
+// Copied verbatim from leju-robot-core (zhongxu/feat/quest-qrt1-protocol, f2e426f4).
+
+#include "builtin_interfaces/msgs/Time.idl"
+
+module std_msgs { module msg { module dds_ {
+
+    @final
+    struct Header_ {
+        builtin_interfaces::msg::dds_::Time_ stamp;
+        string frame_id;
+    };
+
+}; }; };
+
+#endif

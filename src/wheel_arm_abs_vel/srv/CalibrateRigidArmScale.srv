@@ -1,0 +1,9 @@
+bool reset_to_unity
+# Zero selects the 2 s default. Positive durations are in host monotonic seconds.
+float64 sample_duration_sec
+---
+bool success
+float64 measured_span_m
+float64 raw_scale
+float64 applied_scale
+string message

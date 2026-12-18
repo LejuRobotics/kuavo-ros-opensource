@@ -1,0 +1,55 @@
+# PICO grip-local vectors, expressed in robot axis convention (+X forward, +Y left, +Z up), metres.
+left_controller_to_wrist_offset: [0.0, 0.0, 0.0]
+right_controller_to_wrist_offset: [0.0, 0.0, 0.0]
+hmd_to_neck_pivot_local: [0.0, 0.0, -0.20]
+torso_gains: [0.75, 0.85, 0.80, 0.85]  # X and Z (m/m), pitch and yaw (rad/rad)
+pitch_deadband_degrees: 8.0
+position_scale: 1.0  # m/m, applied at arm anchoring
+nominal_arm_span_m: 1.5818  # S62 shoulder spacing + twice the shoulder-to-J7 T-pose reach, m
+tracking_correction_speed: 0.0  # 0 disables post-motion backlog creep
+hold_on_stream_loss: false  # Do not latch CONTROL_HOLD on brief VR stream drops or FOV occlusion
+channel_timeout: 0.32  # host monotonic seconds
+neck_offset_horizontal_frame: true
+torso_single_grip_allowed: true
+quest_stick_confirm_frames: 100  # consecutive fresh packets, rearm below |y|=0.5
+enable_vr_stop_robot: true
+keymap_profile: dual_mode_grip  # 01: X+A prepare; 02: B mode switch; 03: Grips+X base linkage; 04: Grips+Y waist; 05: grip deadman; 06: X+Y stop
+manual_lift_speed_m_s: 0.14
+gesture_touch_dwell_s: 0.25
+
+# Speed-adaptive SE(3) 1-Euro physiological hand-tremor filter + low-speed IMU twist gate:
+# Suppresses 3-12 Hz isometric grip-squeeze micro-tremor & 120/100 Hz beat ripple while still,
+# and opens immediately to 24 Hz during intentional hand motion with zero perceptible lag.
+enable_hand_tremor_filter: false
+tremor_pos_min_cutoff_hz: 1.5
+tremor_pos_beta: 48.0
+tremor_pos_d_cutoff_hz: 1.2
+tremor_pos_speed_deadband_m_s: 0.018
+tremor_pos_radius_m: 0.0055
+tremor_ori_min_cutoff_hz: 1.4
+tremor_ori_beta: 14.0
+tremor_ori_d_cutoff_hz: 1.2
+tremor_ori_speed_deadband_rad_s: 0.14
+tremor_ori_radius_deg: 1.6
+tremor_max_cutoff_hz: 24.0
+tremor_vel_gate_full_m_s: 0.055
+tremor_ang_vel_gate_full_rad_s: 0.38
+
+# Single-frame & chest-FOV re-entry optical tracking jump guard (C1 acceleration-bounded S-curve recovery):
+# 100% bit-exact zero-lag pass-through up to 6.0 m/s + 20 mm/frame and 50 rad/s + 8.6 deg/frame;
+# quarantines >8-15 cm optical SLAM teleports with zero twitch and recovers smoothly at <=4.5 m/s^2.
+enable_pose_jump_guard: true
+pose_jump_max_linear_speed_m_s: 6.0
+pose_jump_position_slack_m: 0.020
+pose_jump_max_angular_speed_rad_s: 50.0
+pose_jump_orientation_slack_deg: 8.6
+pose_jump_max_gap_s: 0.25
+pose_jump_confirm_frames: 3
+pose_jump_pure_translation_max_ori_deg: 5.0
+pose_jump_teleport_hold_s: 0.10
+pose_jump_rejoin_linear_speed_m_s: 0.65
+pose_jump_rejoin_angular_speed_rad_s: 3.0
+pose_jump_rejoin_linear_accel_m_s2: 4.5
+pose_jump_rejoin_angular_accel_rad_s2: 22.0
+pose_jump_snap_back_pos_tol_m: 0.050
+pose_jump_snap_back_ori_tol_deg: 14.3

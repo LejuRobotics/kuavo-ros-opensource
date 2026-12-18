@@ -48,6 +48,70 @@ std::vector<float> _LoadZeroOffsets() {
     return zero_offsets;
 }
 
+std::vector<int> _ParseCpuListSpec(const std::string& spec, int max_cores) {
+    std::vector<int> out;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        while (pos < spec.size() && (spec[pos] == ' ' || spec[pos] == '\t' || spec[pos] == ',')) ++pos;
+        if (pos >= spec.size()) break;
+        size_t next_comma = spec.find(',', pos);
+        std::string token = spec.substr(pos, next_comma == std::string::npos ? std::string::npos : next_comma - pos);
+        pos = (next_comma == std::string::npos) ? spec.size() : next_comma + 1;
+        size_t dash = token.find('-');
+        try {
+            if (dash == std::string::npos) {
+                int c = std::stoi(token);
+                if (c >= 0 && c < CPU_SETSIZE && (max_cores <= 0 || c < max_cores)) out.push_back(c);
+            } else {
+                int a = std::stoi(token.substr(0, dash));
+                int b = std::stoi(token.substr(dash + 1));
+                if (a <= b && a >= 0 && b - a < CPU_SETSIZE) {
+                    for (int c = a; c <= b; ++c) {
+                        if (c < CPU_SETSIZE && (max_cores <= 0 || c < max_cores)) out.push_back(c);
+                    }
+                }
+            }
+        } catch (...) {
+            return {};
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Resolve dedicated sibling reserved driver CPU cores (excluding primary_tx_core) from
+// KUAVO_RUNTIME_PARTITION_JSON ("driver_reserved_cpus") or KUAVO_ARM_DRIVER_RESERVED_CPUS.
+// Example:
+//   - x86 default [5, 6, 7] with primary=7 -> RX cores [5, 6]
+//   - AAEON 255H  [6, 7]    with primary=7 -> RX cores [6] (never touches ik_cpus=[5])
+//   - Stock AGX   [7]       with primary=7 -> empty -> safely keeps RX on core 7
+std::vector<int> _ResolveSiblingDriverRxCores(int primary_tx_core) {
+    const int hw_cores = static_cast<int>(std::thread::hardware_concurrency());
+    std::vector<int> reserved;
+    if (const char* part_raw = std::getenv("KUAVO_RUNTIME_PARTITION_JSON")) {
+        const std::string js(part_raw);
+        const size_t key_pos = js.find("\"driver_reserved_cpus\"");
+        if (key_pos != std::string::npos) {
+            const size_t lb = js.find('[', key_pos);
+            const size_t rb = (lb != std::string::npos) ? js.find(']', lb) : std::string::npos;
+            if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+                reserved = _ParseCpuListSpec(js.substr(lb + 1, rb - lb - 1), hw_cores);
+            }
+        }
+    }
+    if (reserved.empty()) {
+        if (const char* drv_raw = std::getenv("KUAVO_ARM_DRIVER_RESERVED_CPUS")) {
+            reserved = _ParseCpuListSpec(drv_raw, hw_cores);
+        }
+    }
+    std::vector<int> siblings;
+    for (int c : reserved) {
+        if (c != primary_tx_core) siblings.push_back(c);
+    }
+    return siblings;
+}
+
 }
 
 namespace motorevo {
@@ -532,18 +596,31 @@ bool MotorevoActuator::setControlThreadAffinity(int cpu_core) {
         RWLOG_WARNING("设置CAN总线发送线程CPU亲和性到核心%d失败", cpu_core);
     }
 
-    // 3. 设置每个CAN总线接收线程CPU亲和性（绑定到同一个核心）
+    // 3. 设置每个CAN总线接收线程CPU亲和性：若存在多个预留驱动核（如 x86 [5,6,7] 或 [6,7]），
+    //    将高频CAN接收线程隔离到兄弟预留驱动核，避免与核心7上的250Hz实时发送线程争抢单核。
+    const std::vector<int> rx_sibling_cores = _ResolveSiblingDriverRxCores(cpu_core);
     for (size_t i = 0; i < can_bus_groups_.size(); ++i) {
         const std::string& bus_name = can_bus_groups_[i].name;
+        const int target_rx_core = rx_sibling_cores.empty()
+            ? cpu_core
+            : rx_sibling_cores[i % rx_sibling_cores.size()];
 
-        if (canbus_sdk::CanBusController::getInstance().setRecvThreadAffinity(bus_name, cpu_core)) {
-            RWLOG_SUCCESS("CAN总线%s接收线程已绑定到CPU核心%d", bus_name.c_str(), cpu_core);
+        if (canbus_sdk::CanBusController::getInstance().setRecvThreadAffinity(bus_name, target_rx_core)) {
+            RWLOG_SUCCESS("CAN总线%s接收线程已绑定到CPU核心%d", bus_name.c_str(), target_rx_core);
+        } else if (target_rx_core != cpu_core &&
+                   canbus_sdk::CanBusController::getInstance().setRecvThreadAffinity(bus_name, cpu_core)) {
+            RWLOG_WARNING("CAN总线%s接收线程绑定核心%d失败，已回退至核心%d",
+                          bus_name.c_str(), target_rx_core, cpu_core);
         } else {
-            RWLOG_WARNING("设置CAN总线%s接收线程CPU亲和性到核心%d失败", bus_name.c_str(), cpu_core);
+            RWLOG_WARNING("设置CAN总线%s接收线程CPU亲和性到核心%d失败", bus_name.c_str(), target_rx_core);
         }
     }
 
-    RWLOG_SUCCESS("所有线程已绑定到CPU核心%d", cpu_core);
+    if (rx_sibling_cores.empty()) {
+        RWLOG_SUCCESS("所有线程已绑定到CPU核心%d", cpu_core);
+    } else {
+        RWLOG_SUCCESS("控制与发送线程已绑定到CPU核心%d，CAN接收线程已隔离至预留驱动核", cpu_core);
+    }
     return true;
 }
 

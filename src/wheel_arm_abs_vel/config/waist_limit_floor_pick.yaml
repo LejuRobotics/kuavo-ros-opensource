@@ -1,0 +1,15 @@
+# Overlay for waist_limit_profile:=floor_pick (picking up bottles/objects from the floor).
+# Loaded AFTER fixed_base_18d.yaml and rigid_controller_18d.yaml on rigid_velocity_ik.
+# Offsets are relative to low-ready pose FK [x, z, pitch, yaw] in [m, m, rad, rad].
+# Note: underlying hardware kuavo.json / model_s62.json joint limits still act as hard ceilings.
+torso_workspace_lower_offset: [-0.18, -0.48, -0.5235987755982988, -1.5707963267948966]
+torso_workspace_upper_offset: [0.56, 0.34, 1.5707963267948966, 1.5707963267948966]
+
+# S62 leg=0 bow manifold limits: knee up to 65.0 deg (inside 74.7 deg safe zone / 83 deg hard stop),
+# pitch up to 90 deg, allowing wrist/gripper to comfortably reach floor level with bent elbows.
+bow_manifold_max_knee_rad: 1.1344640137963142
+bow_manifold_knee_pitch_ratio: 0.95
+
+# Moderated knee speed/accel during deep forward lean for chassis stability.
+lower_joint_velocity_cap: [0.65, 0.80, 0.85, 1.25]
+lower_joint_acceleration_cap: [1.55, 1.90, 2.05, 3.10]

@@ -1,0 +1,76 @@
+#include "std_msgs/msgs/Header.idl"
+#include "geometry_msgs/msgs/Point.idl"
+#include "geometry_msgs/msgs/Quaternion.idl"
+#include "geometry_msgs/msgs/Vector3.idl"
+
+/*
+ * Quest3 QRT1 V1 头显与左右手柄/控制器位姿及输入数据.
+ * Synced verbatim from leju-robot-core branch zhongxu/feat/quest-qrt1-protocol (f2e426f4).
+ *
+ * 数据源来自 Quest3 UDP QRT1 protobuf (leju.teleop.v1.MotionFrame):
+ *   - 保留 Quest3 OpenXR 原始右手地面系: +X 右, +Y 上, +Z 后
+ *   - 位置单位: 米; 线速度: 米/秒; 角速度: 弧度/秒; 四元数顺序: xyzw
+ *   - reference_space: 0=SPACE_UNKNOWN, 1=LOCAL_FLOOR, 2=STAGE
+ *   - source: 0=ROUTE_NONE, 1=VIEW, 2=HAND, 3=DETACHED
+ *   - selection: 0=UNAVAILABLE, 1=SELECTED, 2=NO_ACTIVE, 3=AMBIGUOUS, 4=INCOMPLETE
+ *   - 逐设备独立检查 pose_valid / velocity_valid, 逐手柄独立检查 input.valid
+ */
+
+module leju {
+module msg {
+module dds_ {
+
+@final
+struct QuestDeviceState_ {
+    octet     source;
+    octet     selection;
+    boolean   active;
+    int32     locate_result;
+    uint64    location_flags;
+    uint64    velocity_flags;
+    boolean   pose_valid;
+    boolean   velocity_valid;
+    geometry_msgs::msg::dds_::Point_      position;
+    geometry_msgs::msg::dds_::Quaternion_ orientation;
+    geometry_msgs::msg::dds_::Vector3_    linear_velocity;
+    geometry_msgs::msg::dds_::Vector3_    angular_velocity;
+};
+
+@final
+struct QuestControllerInput_ {
+    boolean   valid;
+    float     stick_x;
+    float     stick_y;
+    float     trigger;
+    float     grip;
+    boolean   first_pressed;
+    boolean   second_pressed;
+    boolean   first_touched;
+    boolean   second_touched;
+    uint64    sync_generation;
+};
+
+@final
+struct QuestMotionFrame_ {
+    std_msgs::msg::dds_::Header_ header;
+
+    uint64    sample_seq;
+    uint64    tx_seq;
+    int64     pose_time_ns;     // Quest CLOCK_MONOTONIC
+    int64     query_end_ns;     // Quest CLOCK_MONOTONIC
+    int64     send_time_ns;     // Quest CLOCK_MONOTONIC
+    int64     xr_time;          // OpenXR diagnostic timestamp
+    uint64    sync_generation;
+    uint32    tracking_epoch;
+    octet     reference_space;
+
+    QuestDeviceState_     hmd;
+    QuestDeviceState_     left_grip;
+    QuestDeviceState_     right_grip;
+    QuestControllerInput_ left_input;
+    QuestControllerInput_ right_input;
+};
+
+};
+};
+};

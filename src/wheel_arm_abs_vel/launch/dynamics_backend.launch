@@ -1,10 +1,14 @@
 <launch>
   <arg name="filter_tuning_enabled" default="$(optenv KUAVO_ABS_FILTER_TUNING true)" />
   <arg name="dynamics_backend" default="wbc"/>
+  <arg name="rnea_profile" default="legacy"/>
+  <param name="/dynamics/rnea_profile" value="$(arg rnea_profile)" type="str"/>
   <arg name="rnea_mode" default="full"/>
   <arg name="rnea_shadow" default="false"/>
   <param name="/dynamics_backend" value="$(arg dynamics_backend)" type="str"/>
   <param name="/dynamics/rnea_shadow" value="$(arg rnea_shadow)" type="bool"/>
-  <rosparam command="load" file="$(eval find('wheel_arm_abs_vel') + '/config/' + ('rnea.yaml' if arg('filter_tuning_enabled') else 'rnea_baseline.yaml'))" ns="/dynamics/rnea"/>
-  <param name="/dynamics/rnea/mode" value="$(arg rnea_mode)" type="str"/>
+  <rosparam if="$(eval arg('rnea_profile') == 'legacy')" command="load" file="$(eval find('wheel_arm_abs_vel') + '/config/' + ('rnea.yaml' if arg('filter_tuning_enabled') else 'rnea_baseline.yaml'))" ns="/dynamics/rnea"/>
+  <rosparam if="$(eval arg('rnea_profile') == 'rigid')" command="load" file="$(find wheel_arm_abs_vel)/config/rnea_rigid_controller.yaml" ns="/dynamics/rnea_rigid_controller"/>
+  <param if="$(eval arg('rnea_profile') == 'rigid')" name="/dynamics/rnea_rigid_controller/mode" value="$(arg rnea_mode)" type="str"/>
+  <param if="$(eval arg('rnea_profile') == 'legacy')" name="/dynamics/rnea/mode" value="$(arg rnea_mode)" type="str"/>
 </launch>

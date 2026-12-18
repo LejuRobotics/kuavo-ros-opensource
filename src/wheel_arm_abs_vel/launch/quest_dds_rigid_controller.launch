@@ -1,0 +1,69 @@
+<launch>
+  <arg name="robot_version" default="$(optenv ROBOT_VERSION 62)"/>
+  <arg name="real" default="false"/>
+  <arg name="dds_domain_id" default="$(optenv DOMAIN_ID 0)"/>
+  <arg name="dds_topic" default="rt/teleoperation/quest/motion_frame"/>
+  <arg name="dds_network_interface" default=""/>
+  <arg name="dynamic_bandwidth_hz" default="10.0"/>
+  <arg name="stiffness" default="Flexible"/>
+  <arg name="rnea_profile" default="rigid"/>
+  <arg name="start_controller" default="true"/>
+  <arg name="teleop_mode" default="absolute" doc="Teleop mode: absolute (1:1 global pose, X+A start/reset, auto-follow &amp; joint-interp on Grip) or incremental (Side Grip direct start &amp; incremental wrist/position)"/>
+  <arg name="dynamics_backend" default="rnea" doc="executing dynamics backend, wbc or rnea"/>
+  <arg name="record_acceptance" default="false" doc="500 Hz IK trace, diagnostics and formal reference mirror"/>
+  <arg name="astribot_tool" default="false" doc="Use the calibrated Astribot S1 grip-to-tool transform and target the S62 TCP"/>
+  <arg name="mapper_config" default="$(eval find('wheel_arm_abs_vel') + '/config/rigid_mapper_quest_dds_astribot.yaml' if arg('astribot_tool') else '')"/>
+  <arg name="position_scale" default=""/>
+  <arg name="wrist_to_tcp_position_ratio" default="$(eval 1.0 if arg('astribot_tool') else '')"/>
+  <arg name="ee_type" default="auto"/>
+  <arg name="sg100_enabled" default="true"/>
+  <arg name="dexhand_front_trigger" default="true"/>
+  <arg name="head_control_mode" default="track_hand"/>
+  <arg name="head_track_target" default="both_hands_midpoint"/>
+  <arg name="hmd_mount_mode" default="head" doc="head (worn on head) or chest (hung on neck/chest; adjusts shoulder offset)"/>
+  <arg name="enable_torso_follow" default="false"/>
+  <arg name="enable_vr_stop_robot" default=""/>
+  <arg name="keymap_profile" default=""/>
+  <arg name="waist_limit_profile" default="standard" doc="Waist/IK bend limit profile: standard | deep | floor_pick"/>
+  <arg name="whole_body_mode" default="default"/>
+  <arg name="enable_reachability_base" default="true"/>
+  <arg name="base_locked" default="false"/>
+  <arg name="default_work_base_linkage_enabled" default="false"/>
+  <arg name="ros_ip" default="auto"/>
+  <arg name="scene_xml" default=""/>
+  <include file="$(find wheel_arm_abs_vel)/launch/rigid_controller.launch">
+    <arg name="input_source" value="quest_dds"/>
+    <arg name="robot_version" value="$(arg robot_version)"/>
+    <arg name="real" value="$(arg real)"/>
+    <arg name="peer_ip" value=""/>
+    <arg name="dds_domain_id" value="$(arg dds_domain_id)"/>
+    <arg name="dds_topic" value="$(arg dds_topic)"/>
+    <arg name="dds_network_interface" value="$(arg dds_network_interface)"/>
+    <arg name="dynamic_bandwidth_hz" value="$(arg dynamic_bandwidth_hz)"/>
+    <arg name="stiffness" value="$(arg stiffness)"/>
+    <arg name="rnea_profile" value="$(arg rnea_profile)"/>
+    <arg name="start_controller" value="$(arg start_controller)"/>
+    <arg name="teleop_mode" value="$(arg teleop_mode)"/>
+    <arg name="dynamics_backend" value="$(arg dynamics_backend)"/>
+    <arg name="record_acceptance" value="$(arg record_acceptance)"/>
+    <arg name="mapper_config" value="$(arg mapper_config)"/>
+    <arg name="position_scale" value="$(arg position_scale)"/>
+    <arg name="wrist_to_tcp_position_ratio" value="$(arg wrist_to_tcp_position_ratio)"/>
+    <arg name="ee_type" value="$(arg ee_type)"/>
+    <arg name="sg100_enabled" value="$(arg sg100_enabled)"/>
+    <arg name="dexhand_front_trigger" value="$(arg dexhand_front_trigger)"/>
+    <arg name="head_control_mode" value="$(arg head_control_mode)"/>
+    <arg name="head_track_target" value="$(arg head_track_target)"/>
+    <arg name="hmd_mount_mode" value="$(arg hmd_mount_mode)"/>
+    <arg name="enable_torso_follow" value="$(arg enable_torso_follow)"/>
+    <arg name="enable_vr_stop_robot" value="$(arg enable_vr_stop_robot)"/>
+    <arg name="keymap_profile" value="$(arg keymap_profile)"/>
+    <arg name="waist_limit_profile" value="$(arg waist_limit_profile)"/>
+    <arg name="whole_body_mode" value="$(arg whole_body_mode)"/>
+    <arg name="enable_reachability_base" value="$(arg enable_reachability_base)"/>
+    <arg name="base_locked" value="$(arg base_locked)"/>
+    <arg name="default_work_base_linkage_enabled" value="$(arg default_work_base_linkage_enabled)"/>
+    <arg name="ros_ip" value="$(arg ros_ip)"/>
+    <arg name="scene_xml" value="$(arg scene_xml)"/>
+  </include>
+</launch>

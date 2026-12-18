@@ -252,3 +252,7 @@ install(PROGRAMS
   scripts/head_control_node.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
+install(FILES scripts/voice_prompt_slot.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+install(FILES scripts/voice_prompt_slot.py
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts)

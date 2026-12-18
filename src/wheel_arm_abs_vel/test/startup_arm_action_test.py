@@ -46,4 +46,9 @@ with tempfile.TemporaryDirectory() as d:
     p=Path(d);(p/'test.cpp').write_text(code)
     subprocess.run(['g++','-std=c++17','-I/usr/include/eigen3','-I'+str(root/'include'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)
+nodelet = (root / 'src/absolute/controllerNodelet.cpp').read_text()
+pre_loop = nodelet[nodelet.index('!controller_wheel_real_ptr_->preUpdateComplete()'):nodelet.index('// main control loop')]
+assert 'clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME' in pre_loop, 'preUpdate must be paced at controlFrequency (no 20 kHz spin!)'
+rnea_cfg = (root / 'config/rnea_rigid_controller.yaml').read_text()
+assert 'startup_torque_ramp_seconds:' in rnea_cfg, 'rnea_rigid_controller.yaml must enable startup torque ramp'
 print('PASS: o/hardware-ready wiring, original arm action, continuous out-and-back reference')

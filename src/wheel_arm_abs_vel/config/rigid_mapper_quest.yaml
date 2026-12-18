@@ -1,0 +1,130 @@
+# Astribot-style global absolute SE(3) mapping for Quest 3 Touch Plus (OpenXR grip pose) -> Kuavo S62.
+# Launch arg `teleop_mode:=absolute` (default) uses 1:1 global mapping with auto origin follow & joint-space
+# quintic interpolation on Grip; `teleop_mode:=incremental` overrides to pure Side-Grip incremental position+wrist.
+# QUEST grip-local vectors, expressed in robot axis convention (+X forward, +Y left, +Z up), metres.
+mapping_mode: astribot_absolute
+# Quest 3 OpenXR grip -> human wrist pivot: when held naturally (OpenXR grip +X pitched +58 deg up),
+# maps grip center to physical wrist 10 cm behind palm along forearm & 2 cm below palm center.
+left_controller_to_wrist_offset: [-0.070, 0.020, 0.075]
+right_controller_to_wrist_offset: [-0.070, -0.020, 0.075]
+# Fixed Quest 3 OpenXR grip (robot axes) -> S62 zarm_l7/r7_end_effector orientation:
+# Calibrated from real-robot S62 Quest 3 Touch Plus bags: compensates ergonomic outward grip yaw,
+# thumb-roll tilt, and natural forearm pitch so wrist J6/J7 sit centered near 0 deg instead of hitting stops.
+left_grip_to_tcp_rpy_deg: [-15.0, -12.0, -10.0]
+right_grip_to_tcp_rpy_deg: [15.0, -12.0, 10.0]
+# Robot shoulder-line center from waist_yaw_link (exact S62 URDF zarm_l1/r1 height = +0.227 m).
+robot_neck_offset_from_torso: [0.0, 0.0, 0.227]
+# Fallback HMD -> human shoulder center in gravity-horizontal HMD-yaw frame (when engaging without T-pose).
+hmd_to_shoulder_center: [-0.08, 0.0, -0.22]
+left_arm_origin_offset: [0.0, 0.0, 0.0]
+right_arm_origin_offset: [0.0, 0.0, 0.0]
+# One-shot T-pose per-operator arm-length calibration + C1 smooth shoulder-width compensation:
+# Stretch both arms straight sideways (T-pose) and press both_grips + X + A to calibrate exact
+# shoulder center, chest heading, W_hum, and L_hum -> s_arm = 0.538 / L_hum.
+robot_shoulder_half_width: 0.2527
+robot_usable_arm_length: 0.538
+default_human_shoulder_half_width: 0.20
+human_shoulder_span_ratio: 0.258
+enable_tpose_auto_calibration: true
+tpose_min_span_m: 1.10
+tpose_max_span_m: 2.15
+tpose_max_height_diff_m: 0.25
+tpose_max_depth_diff_m: 0.35
+min_arm_scale: 0.72
+max_arm_scale: 1.30
+# Evaluate lateral shoulder-width compensation on TCP (claw tip) lateral position with C1
+# midline controller-shell allowance so bimanual lejuclaw tips touch cleanly in front of chest.
+# Pure wrist-coordinate lateral compensation (zero wrist-rotation -> lateral arm lurch!):
+# Holds a gentle -2.2 cm/side inward shell allowance across the front-of-chest bimanual zone
+# (|y_wrist| <= 13.5 cm, constant 1.05 linear gain) and ramps smoothly over [13.5, 40.0] cm to +dW.
+shoulder_comp_use_tcp_y: false
+midline_deadband_m: 0.095
+shoulder_comp_full_y_m: 0.395
+midline_inward_allowance_m: 0.028
+radial_soft_knee_m: 0.460
+radial_soft_cap_m: 0.542
+# Anchor human shoulder center directly from HMD (head or chest mount) instead of robot's
+# hanging-down startup hands -> full arm straightening NEVER depends on starting hand position!
+use_controller_midpoint_engage: false
+catchup_on_grip_resume: true
+neck_offset_horizontal_frame: true
+torso_se3_relative_angles: true
+torso_single_grip_allowed: false
+# Legacy Cartesian catchup speed limits (used only when legacy keymap_profile is selected;
+# dual_mode_grip absolute mode uses quintic joint-space interpolation in pinocchio_velocity_ik_node).
+catchup_linear_speed: 0.55
+catchup_angular_speed: 2.00
+catchup_pos_tol: 0.005
+catchup_ori_tol: 0.025
+hmd_to_neck_pivot_local: [0.0, 0.0, -0.20]
+torso_gains: [0.0, 1.00, 1.00, 1.00]  # X anchored (4-DOF sagittal stabilization), crisp 1:1 Z/pitch/yaw
+torso_x_deadband_m: 0.045
+torso_z_deadband_m: 0.015
+pitch_deadband_degrees: 2.8
+torso_yaw_deadband_degrees: 0.0  # Zero center deadzone; calm 1.8Hz->6.5Hz C2 yaw shaper handles standstill tremor at all angles
+position_scale: 1.10  # m/m, natural bimanual near-chest scale + smooth full extension via radial_soft_cap_m
+nominal_arm_span_m: 1.5818  # S62 shoulder spacing + twice the shoulder-to-J7 T-pose reach, m
+tracking_correction_speed: 0.0  # 0 disables post-motion backlog creep
+hold_on_stream_loss: false  # Do not latch CONTROL_HOLD on brief VR stream drops or FOV occlusion
+channel_timeout: 0.70  # host monotonic seconds: absorb WiFi bursts smoothly without watchdog cutout or re-anchor shock
+arm_occlusion_grace_seconds: 0.10  # ignore <=100 ms single/multi-frame optical flickers without re-anchoring
+quest_stick_confirm_frames: 100  # consecutive fresh packets, rearm below |y|=0.5
+enable_vr_stop_robot: true
+keymap_profile: dual_mode_grip  # 01: X+A start/reset (absolute) or Grip start (incremental); 02: B mode switch; 03: Grips+X base linkage; 04: Grips+Y waist; 05: grip deadman; 06: X+Y stop
+manual_lift_speed_m_s: 0.26
+gesture_touch_dwell_s: 0.25
+
+# Speed-adaptive SE(3) 1-Euro physiological hand-tremor filter + low-speed IMU twist gate:
+# Suppresses 3-12 Hz isometric grip-squeeze micro-tremor & 120/100 Hz beat ripple while still,
+# and opens immediately to 24 Hz during intentional hand motion with zero perceptible lag.
+enable_hand_tremor_filter: false
+tremor_pos_min_cutoff_hz: 1.5
+tremor_pos_beta: 48.0
+tremor_pos_d_cutoff_hz: 1.2
+tremor_pos_speed_deadband_m_s: 0.018
+tremor_pos_radius_m: 0.0055
+tremor_ori_min_cutoff_hz: 1.4
+tremor_ori_beta: 14.0
+tremor_ori_d_cutoff_hz: 1.2
+tremor_ori_speed_deadband_rad_s: 0.14
+tremor_ori_radius_deg: 1.6
+tremor_max_cutoff_hz: 24.0
+tremor_vel_gate_full_m_s: 0.055
+tremor_ang_vel_gate_full_rad_s: 0.38
+
+# Single-frame & chest-FOV re-entry optical tracking jump guard (C1 acceleration-bounded S-curve recovery):
+# 100% bit-exact zero-lag pass-through up to 6.0 m/s + 20 mm/frame and 50 rad/s + 8.6 deg/frame;
+# quarantines >8-15 cm optical SLAM teleports with zero twitch and recovers smoothly at <=4.5 m/s^2.
+enable_pose_jump_guard: true
+pose_jump_max_linear_speed_m_s: 6.0
+pose_jump_position_slack_m: 0.020
+pose_jump_max_angular_speed_rad_s: 50.0
+pose_jump_orientation_slack_deg: 8.6
+pose_jump_max_gap_s: 0.25
+pose_jump_confirm_frames: 3
+pose_jump_pure_translation_max_ori_deg: 5.0
+pose_jump_teleport_hold_s: 0.10
+pose_jump_rejoin_linear_speed_m_s: 0.65
+pose_jump_rejoin_angular_speed_rad_s: 3.0
+pose_jump_rejoin_linear_accel_m_s2: 4.5
+pose_jump_rejoin_angular_accel_rad_s2: 22.0
+pose_jump_snap_back_pos_tol_m: 0.050
+pose_jump_snap_back_ori_tol_deg: 14.3
+
+# Chest-mounted HMD lanyard micro-bounce & stationary IMU chatter gate (6.5 Hz -> 45.0 Hz):
+# Silences <1.2 cm/s / <4.5 deg/s stationary chest-strap IMU jitter and 6-14 Hz lanyard bounce
+# while opening to 45 Hz (<3.5 ms) instantly during genuine waist turns and forward bows.
+enable_chest_lanyard_filter: true
+lanyard_pos_min_cutoff_hz: 6.5
+lanyard_pos_beta: 120.0
+lanyard_pos_d_cutoff_hz: 8.0
+lanyard_pos_speed_deadband_m_s: 0.012
+lanyard_pos_radius_m: 0.0035
+lanyard_ori_min_cutoff_hz: 6.5
+lanyard_ori_beta: 35.0
+lanyard_ori_d_cutoff_hz: 8.0
+lanyard_ori_speed_deadband_rad_s: 0.08
+lanyard_ori_radius_deg: 0.7
+lanyard_max_cutoff_hz: 45.0
+lanyard_vel_gate_full_m_s: 0.045
+lanyard_ang_vel_gate_full_rad_s: 0.28

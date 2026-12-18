@@ -7,9 +7,9 @@
   <buildtool_depend>catkin</buildtool_depend>
   <build_depend>message_generation</build_depend>
   <build_depend>pybind11-dev</build_depend>
-  <build_depend>nlohmann-json-dev</build_depend>
-  <build_export_depend>nlohmann-json-dev</build_export_depend>
   <exec_depend>message_runtime</exec_depend>
+  <depend>libprotobuf-dev</depend>
+  <build_depend>protobuf-compiler</build_depend>
   <depend>roscpp</depend>
   <depend>rospy</depend>
   <depend>roslib</depend>
@@ -42,12 +42,15 @@
   <depend>urdf</depend>
   <depend>rosbag</depend>
   <exec_depend>mujoco_cpp</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-protobuf</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>pinocchio</exec_depend>
   <exec_depend>python3-serial</exec_depend>
-  <exec_depend>sg100_glove_bridge</exec_depend>
   <build_depend>lcm_msg</build_depend>
   <test_depend>rostest</test_depend>
   <export>
-    <rosbag migration_rule_file="migration_rules/TeleopTcpTarget.bmr"/>
     <nodelet plugin="${prefix}/plugins/absolute_hardware.xml"/>
     <nodelet plugin="${prefix}/plugins/wheel_absolute_controller_plugin.xml" />
   </export>

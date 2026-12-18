@@ -13,6 +13,7 @@ struct DynamicsReference {
   bool accelerationValid = false;
   bool wholeBodyAcceleration = false;
   uint64_t session = 0, generation = 0, sequence = 0, epoch = 0;
+  bool formalVelocityAdmitted = false;  // v matches the admitted 500 Hz q_ref derivative.
   bool atomicReference = false;
   double accelerationGain = 0.0;
 };

@@ -67,7 +67,64 @@ class UDPServer:
         self.socket = None
         self.running = False
         self.clients = {}  # 存储所有注册的客户端 {client_id: UDPServer.ClientInfo}
+        self._cached_client_ids = set()
         self.lock = threading.Lock()
+        self._client_cache_path = "/var/tmp/kuavo_quest_15170_clients.json" if (host == "0.0.0.0" and port == 15170) else None
+
+    def _load_cached_clients(self, log_restore=True):
+        if not self._client_cache_path:
+            return 0
+        try:
+            with open(self._client_cache_path, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            now = time.monotonic()
+            restored = 0
+            with self.lock:
+                for cid, entry in cached.items():
+                    if (cid not in self.clients and isinstance(entry, list) and len(entry) == 2
+                            and isinstance(entry[0], str) and isinstance(entry[1], int)):
+                        self.clients[cid] = self.ClientInfo(addr=(entry[0], entry[1]), last_rx=now)
+                        self._cached_client_ids.add(cid)
+                        restored += 1
+            if restored and log_restore:
+                print(f"\033[92mUDPServer: 已恢复 {restored} 个上次连接的 Quest 15170 客户端（重启免重进 VR）\033[0m")
+            return restored
+        except (OSError, ValueError, TypeError):
+            return 0
+
+    def ensure_cached_clients_loaded(self, refresh_if_only_cached=True, refresh_all_active=False):
+        """Called when VR pose stream is active: renew 15170 receive-only Quest leases & reload cache if empty."""
+        now = time.monotonic()
+        need_reload = False
+        with self.lock:
+            if not self.clients:
+                need_reload = True
+            elif refresh_all_active:
+                for info in self.clients.values():
+                    info.last_rx = now
+            elif refresh_if_only_cached and self._cached_client_ids:
+                for cid in list(self._cached_client_ids):
+                    info = self.clients.get(cid)
+                    if info is not None:
+                        info.last_rx = now
+        if need_reload:
+            return self._load_cached_clients(log_restore=True)
+        return 0
+
+    def refresh_active_leases(self):
+        return self.ensure_cached_clients_loaded(refresh_if_only_cached=True, refresh_all_active=True)
+
+    def _save_cached_clients_locked(self):
+        if not self._client_cache_path:
+            return
+        try:
+            payload = {cid: [info.addr[0], int(info.addr[1])] for cid, info in self.clients.items()}
+            tmp = self._client_cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, self._client_cache_path)
+        except OSError:
+            pass
 
     def _check_port_occupied(self):
         """
@@ -135,6 +192,8 @@ class UDPServer:
                 self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self.socket.bind((self.host, self.port))
                 self.running = True
+
+                self._load_cached_clients()
 
                 # 启动接收线程处理客户端连接
                 receive_thread = threading.Thread(target=self._receive_loop, daemon=True)
@@ -245,6 +304,9 @@ class UDPServer:
                                 # 更新最后成功时间
                                 self.clients[client_id].last_rx = current_time
 
+                            self._cached_client_ids.discard(client_id)
+                            self._save_cached_clients_locked()
+
                             # 发送OK响应
                             response = copy.deepcopy(OK_RESPONSE_TEMPLATE)
                             response['client_id'] = client_id
@@ -277,6 +339,7 @@ class UDPServer:
                        if now - info.last_rx >= self.client_timeout]
             for key in expired:
                 del self.clients[key]
+                self._cached_client_ids.discard(key)
             clients = [info.addr for info in self.clients.values()]
         if not clients:
             return

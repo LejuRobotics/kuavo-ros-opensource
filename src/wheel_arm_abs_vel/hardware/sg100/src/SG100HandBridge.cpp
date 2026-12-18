@@ -179,10 +179,10 @@ void SG100HandBridge::start() {
   const std::string sg100_config_dir =
       ros::package::getPath("hardware_node") + "/config/sg100";
   const auto loadLimits = [&](bool left) {
-    SG100JointLimits& limits = left ? left_limits_ : right_limits_;
+    SG100CommandLimits& limits = left ? left_limits_ : right_limits_;
     const char* side_name = left ? "left" : "right";
     const std::string prefix = left ? "l_" : "r_";
-    if (!robot_urdf.empty() && limits.load(robot_urdf, prefix)) {
+    if (!robot_urdf.empty() && limits.loadUrdf(robot_urdf, prefix)) {
       ROS_INFO("[SG100HandBridge] %s SG100 limits loaded from URDF: %s",
                side_name, robot_urdf.c_str());
       return true;
@@ -207,11 +207,9 @@ void SG100HandBridge::start() {
     return;
   }
 
-  // 与老 IK / 仿真 dexhand 同一套手势库（motion_capture_ik/config）。
-  std::string gesture_dir;
-  const bool test_profile = nh_.param<bool>("/sg100/test_profile", false);
-  nh_.param<std::string>("/sg100/gesture_dir", gesture_dir,
-                         ros::package::getPath("motion_capture_ik") + (test_profile ? "/config/sg100_test" : "/config"));
+  // 限位就绪后再加载手势库(避免为一次注定失败的启动做无用功)
+  const std::string gesture_dir =
+      ros::package::getPath("wheel_arm_abs_vel") + "/config";
   const std::string left_path = gesture_dir + "/sg100_left_gesture.yaml";
   const std::string right_path = gesture_dir + "/sg100_right_gesture.yaml";
 

@@ -18,6 +18,11 @@ struct OperatingJoint {
   bool separate_stop{false};
   // Approved ready endpoints disable only this SIDE's comfort preference.
   bool lower_comfort{true}, upper_comfort{true};
+
+  void scaleExtraReserve(double factor) {
+    extra_position *= factor;
+    extra_time *= factor;
+  }
 };
 
 inline bool validOperatingJoint(const OperatingJoint& p) {

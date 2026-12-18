@@ -25,7 +25,7 @@
 #include <kuavo_msgs/SG100UpdateGesture.h>
 
 #include "wheel_arm_abs_vel/sg100/SG100GestureLibrary.h"
-#include "motion_capture_ik/SG100JointLimits.h"
+#include "wheel_arm_abs_vel/sg100/SG100CommandLimits.h"
 
 namespace HighlyDynamic {
 
@@ -110,8 +110,8 @@ class SG100HandBridge {
 
   SG100GestureLibrary left_lib_;
   SG100GestureLibrary right_lib_;
-  SG100JointLimits left_limits_;
-  SG100JointLimits right_limits_;
+  SG100CommandLimits left_limits_;
+  SG100CommandLimits right_limits_;
 
   ros::Publisher cmd_pub_;
   ros::ServiceServer srv_enable_;

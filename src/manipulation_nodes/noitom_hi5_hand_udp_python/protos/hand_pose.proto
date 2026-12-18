@@ -44,4 +44,47 @@ message LejuHandPoseEvent {
   Joystick right_joystick = 6; // Data for the right joystick
 
   optional ItemMassForceRequest item_mass_force_request = 7; // Data for hand wrench request
+
+  message Vector3 {
+    float x = 1;
+    float y = 2;
+    float z = 3;
+  }
+
+  message RigidDeviceState {
+    Pose pose = 1;
+    Vector3 linear_velocity = 2;
+    Vector3 angular_velocity = 3;
+    bool pose_valid = 4;
+    bool velocity_valid = 5;
+  }
+
+  enum ControllerPoseSpace {
+    CONTROLLER_POSE_UNKNOWN = 0;
+    CONTROLLER_POSE_GRIP = 1;
+    CONTROLLER_POSE_AIM = 2;
+    CONTROLLER_POSE_PALM = 3;
+  }
+
+  enum PoseTimeDomain {
+    POSE_TIME_DOMAIN_UNKNOWN = 0;
+    POSE_TIME_PREDICTED_DISPLAY = 1;
+    POSE_TIME_MONOTONIC_NOW = 2;
+  }
+
+  // All devices are sampled in one OpenXR Stage/LocalFloor coordinate system.
+  message RigidTeleopFrame {
+    int64 pose_time_ns = 1;
+    int64 send_time_ns = 2;
+    PoseTimeDomain pose_time_domain = 3;
+    uint64 frame_seq = 4;
+    uint32 tracking_epoch = 5;
+    ControllerPoseSpace pose_space = 6;
+    float nominal_rate_hz = 7;
+    RigidDeviceState hmd = 8;
+    RigidDeviceState left_controller = 9;
+    RigidDeviceState right_controller = 10;
+  }
+
+  optional RigidTeleopFrame rigid_frame = 10;
 }

@@ -13,7 +13,10 @@ import rospy
 import math
 import time
 import numpy as np
-from kuavo_ros_interfaces.msg import robotHeadMotionData
+try:
+    from kuavo_ros_interfaces.msg import robotHeadMotionData
+except ImportError:
+    from kuavo_msgs.msg import robotHeadMotionData
 from kuavo_msgs.msg import headCtrlMode
 
 
