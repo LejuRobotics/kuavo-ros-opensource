@@ -25,7 +25,7 @@ members:
     name: amp_wild_controller
     config_file: skw_rl_param_wild.info
   run:
-    enabled: true
+    enabled: false  # 停用 RUN 模型，满杆时保持 WALK。
     allow_direct_rl_switch: false  # RUN 禁止普通族外切换；先手动退跑，再重新请求。
     name: amp_run_controller
     config_file: skw_rl_param_run_waq.info
@@ -83,7 +83,7 @@ switching:
   # 从上一周期下发参考角平滑插值；目标需严格在肘部门禁范围内。单位 rad / s。
   # 到位仍看实测角度；RUN->WALK 融合期间保持，取消退跑时平滑交回实时 RL 目标。
   runToWalkElbowInterpolation:
-    enabled: true
+    enabled: false
     targetPosition: [-0.5, -0.5]
     duration: 1.2
     # 仅取消退跑时平滑交回 RUN；正常退到 WALK 使用 blendDuration。
@@ -107,9 +107,9 @@ switching:
   # 门禁本身不改速度；退跑目标限速由 runToWalkSpeedLimit 单独控制，放行前不启动目标模型/融合。
   # 自动、显式和经 WALK 中转的 RUN 退出均检查。
   # 只约束融合开始前；放行后沿用正常融合，不在融合中途突然退回 RUN。
-  # 缺省不启用（兼容其它族配置）；本 v55 配置显式开启。修改后重启控制器节点。
+  # 随 RUN 一起停用。修改后重启控制器节点。
   runToWalkElbowGuard:
-    enabled: true
+    enabled: false
     # 原始传感器 jointPos_ 的零基索引：[左肘, 右肘]，v55 为 zarm_l4/zarm_r4。
     jointIndices: [16, 23]
     # 单位 rad，闭区间，左右肘必须同时满足；v55 屈肘为负，约 -2 为明显收臂。
@@ -176,7 +176,7 @@ switching:
 
 # 跑步温度保护（仅四路NTC实测值）：修改后重启控制器生效；95℃是退跑触发点，不保证峰值不超过95℃。
 runThermalProtection:
-  enabled: true
+  enabled: false  # 仅适用于 RUN；和成员开关一起恢复。
   # hardware_node 发布的原始电机温度数组，std_msgs/Float64MultiArray。
   ntcTopic: /sensor_data_motor/motor_ntc_temperature
   # 零基原始电机索引：左脚踝两路、右脚踝两路，非电机ID。
