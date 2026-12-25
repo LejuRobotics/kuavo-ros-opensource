@@ -17,3 +17,4 @@ geometry_msgs/Twist[3] twist
 bool[3] pose_valid
 bool[3] twist_valid
 kuavo_msgs/JoySticks buttons
+uint64 gateway_session_id

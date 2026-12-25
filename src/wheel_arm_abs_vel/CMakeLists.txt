@@ -176,35 +176,54 @@ install(FILES scripts/tools/__init__.py scripts/tools/full_model_contract.py scr
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}/tools)
 install(DIRECTORY scripts/pico_input DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
   PATTERN "__pycache__" EXCLUDE)
-# Message presence is intrinsic in proto3. Focal protoc 3.6 only needs the
-# later optional spelling removed from message-valued fields in its build copy.
-set(pico_source "${CMAKE_CURRENT_SOURCE_DIR}/../manipulation_nodes/pico-body-tracking-server/protos")
-set(pico_stage "${CMAKE_CURRENT_BINARY_DIR}/pico_proto")
-file(MAKE_DIRECTORY "${pico_stage}")
-foreach(name body_tracking_extended hand_wrench_srv delayed_diagnosis)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pico_source}/${name}.proto")
-  file(READ "${pico_source}/${name}.proto" schema)
-  string(REGEX REPLACE "optional ([A-Z][A-Za-z0-9_]* )" "\\1" schema "${schema}")
-  file(GENERATE OUTPUT "${pico_stage}/${name}.proto" CONTENT "${schema}")
-  list(APPEND pico_schemas "${pico_stage}/${name}.proto")
-  list(APPEND pico_cpp "${pico_stage}/${name}.pb.cc")
-endforeach()
-add_custom_command(OUTPUT ${pico_cpp} COMMAND ${Protobuf_PROTOC_EXECUTABLE}
-  -I ${pico_stage} --cpp_out=${pico_stage} ${pico_schemas} DEPENDS ${pico_schemas} VERBATIM)
-add_library(rigid_pico_proto STATIC ${pico_cpp})
-target_include_directories(rigid_pico_proto PUBLIC ${pico_stage})
-target_link_libraries(rigid_pico_proto PUBLIC protobuf::libprotobuf)
 if(CATKIN_ENABLE_TESTING)
   enable_testing()
   find_package(PythonInterp 3 REQUIRED)
+  # Focal protoc 3.6 does not support proto3 `optional`. Strip leading `optional`
+  # keywords in the C++ test build copy only (Python runtime pb2 is generated with
+  # full proto3_optional presence via pico-body-tracking-server/gen_proto.sh).
+  # rigid_pico_proto uses ::pico_protos::VoicePromptCommand (wire-identical to
+  # PICO v248 APK) so it never collides with rigid_quest_proto's ::protos::VoicePromptCommand.
+  set(pico_source "${CMAKE_CURRENT_SOURCE_DIR}/../manipulation_nodes/pico-body-tracking-server/protos")
+  set(pico_stage "${CMAKE_CURRENT_BINARY_DIR}/pico_proto")
+  file(MAKE_DIRECTORY "${pico_stage}")
+  foreach(name body_tracking_extended hand_wrench_srv delayed_diagnosis voice_prompt_command)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pico_source}/${name}.proto")
+    file(READ "${pico_source}/${name}.proto" schema)
+    string(REGEX REPLACE "(^|\n)([ \t]+)optional[ \t]+([A-Za-z0-9_.]+[ \t]+)" "\\1\\2\\3" schema "${schema}")
+    file(GENERATE OUTPUT "${pico_stage}/${name}.proto" CONTENT "${schema}")
+    list(APPEND pico_schemas "${pico_stage}/${name}.proto")
+    list(APPEND pico_cpp "${pico_stage}/${name}.pb.cc")
+    list(APPEND pico_hdr "${pico_stage}/${name}.pb.h")
+  endforeach()
+  set(_pico_protoc_inc_args -I "${pico_stage}")
+  if(Protobuf_INCLUDE_DIRS)
+    foreach(_inc ${Protobuf_INCLUDE_DIRS})
+      list(APPEND _pico_protoc_inc_args -I "${_inc}")
+    endforeach()
+  endif()
+  add_custom_command(OUTPUT ${pico_cpp} ${pico_hdr} COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+    ${_pico_protoc_inc_args} --cpp_out=${pico_stage} ${pico_schemas} DEPENDS ${pico_schemas} VERBATIM)
+  add_library(rigid_pico_proto STATIC ${pico_cpp})
+  target_include_directories(rigid_pico_proto PUBLIC ${pico_stage})
+  target_link_libraries(rigid_pico_proto PUBLIC protobuf::libprotobuf)
+
   add_executable(rigid_pico_wire test/rigid_pico_wire.cpp)
   target_link_libraries(rigid_pico_wire rigid_pico_proto)
-  add_test(NAME rigid_protocol_test COMMAND ${PYTHON_EXECUTABLE} -B
+  add_test(NAME rigid_protocol_test COMMAND /usr/bin/python3 -B
     ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_protocol_test.py $<TARGET_FILE:rigid_pico_wire>)
+  set_tests_properties(rigid_protocol_test PROPERTIES ENVIRONMENT "PYTHONNOUSERSITE=1")
+  add_test(NAME pico_v248_protocol_test COMMAND /usr/bin/python3 -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/pico_v248_protocol_test.py)
+  set_tests_properties(pico_v248_protocol_test PROPERTIES ENVIRONMENT "PYTHONNOUSERSITE=1")
+  add_test(NAME pico_v248_session_end_e2e COMMAND /usr/bin/python3 -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/pico_v248_session_end_e2e_test.py)
+  set_tests_properties(pico_v248_session_end_e2e PROPERTIES TIMEOUT 60 ENVIRONMENT "PYTHONNOUSERSITE=1")
   foreach(input quest pico)
-    add_test(NAME rigid_udp_mapper_${input} COMMAND /usr/bin/python3
+    add_test(NAME rigid_udp_mapper_${input} COMMAND /usr/bin/python3 -B
       ${CMAKE_CURRENT_SOURCE_DIR}/test/run_torso_permission_regression.py
       ${CMAKE_CURRENT_SOURCE_DIR}/test/rigid_udp_mapper_test.py 62 rigid_udp ${input})
+    set_tests_properties(rigid_udp_mapper_${input} PROPERTIES TIMEOUT 120 ENVIRONMENT "PYTHONNOUSERSITE=1")
   endforeach()
   foreach(test rigid_calibration_tools rigid_bag_acceptance)
     add_test(NAME ${test} COMMAND /usr/bin/python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/test/${test}_test.py)

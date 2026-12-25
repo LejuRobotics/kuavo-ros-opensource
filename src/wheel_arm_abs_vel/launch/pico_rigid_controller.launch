@@ -10,6 +10,7 @@
   <arg name="dynamics_backend" default="rnea" doc="executing dynamics backend, wbc or rnea"/>
   <arg name="record_acceptance" default="false" doc="500 Hz IK trace, diagnostics and formal reference mirror"/>
   <arg name="mapper_config" default=""/>
+  <arg name="keymap_profile" default=""/>
   <arg name="position_scale" default=""/>
   <arg name="wrist_to_tcp_position_ratio" default=""/>
   <arg name="ee_type" default="auto"/>
@@ -40,6 +41,7 @@
     <arg name="dynamics_backend" value="$(arg dynamics_backend)"/>
     <arg name="record_acceptance" value="$(arg record_acceptance)"/>
     <arg name="mapper_config" value="$(arg mapper_config)"/>
+    <arg name="keymap_profile" value="$(arg keymap_profile)"/>
     <arg name="position_scale" value="$(arg position_scale)"/>
     <arg name="wrist_to_tcp_position_ratio" value="$(arg wrist_to_tcp_position_ratio)"/>
     <arg name="ee_type" value="$(arg ee_type)"/>

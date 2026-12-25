@@ -738,4 +738,65 @@ int main() {
     std::cout << "Quest UDP 15170 Voice Prompt Protocol unit tests PASS (103~108, 201~205, 301, 304~306, 308)\n";
   }
 
+  // Session-end resetOnSessionEnd() regression: must clear startup_chord_held_, xy_prev_, grip_held_, any_grip_prev_.
+  {
+    DualModeConfig cfg_se = cfg;
+    DualModeKeymap km_se(cfg_se);
+    int64_t tse = 600'000'000'000LL;
+    DualModeButtons bse;
+    // End old session while holding X+Y and both grips
+    bse.x_pressed = true; bse.y_pressed = true;
+    bse.left_grip = 0.9; bse.right_grip = 0.9;
+    auto ose = km_se.step(bse, tse += 20'000'000LL, /*active=*/true, true, false, true, false);
+    assert(ose.soft_stop_triggered);
+    km_se.resetOnSessionEnd();
+
+    // New session frame 1: X+Y MUST NOT be swallowed by stale xy_prev_!
+    ose = km_se.step(bse, tse += 20'000'000LL, /*active=*/false, true, false, true, false);
+    assert(ose.soft_stop_triggered);
+    km_se.resetOnSessionEnd();
+
+    // New session frame 1: half-grip 0.50 MUST NOT stay latched from old grip_held_!
+    bse = DualModeButtons{};
+    bse.left_grip = 0.50;
+    ose = km_se.step(bse, tse += 20'000'000LL, /*active=*/false, true, false, true, false);
+    assert(!ose.arm_authorized[0]);
+
+    // New session frame 1: single-hand X -> A staggered 100 ms unlock MUST NOT be blocked by startup_chord_held_!
+    km_se.resetOnSessionEnd();
+    bse = DualModeButtons{};
+    bse.x_pressed = true;
+    ose = km_se.step(bse, tse += 20'000'000LL, /*active=*/false, true, false, true, false);
+    assert(!ose.engage_requested);
+    bse.x_pressed = false; bse.a_pressed = true;
+    ose = km_se.step(bse, tse += 80'000'000LL, /*active=*/false, true, false, true, false);
+    assert(ose.engage_requested);
+
+    // Incremental mode: old session destroyed while holding grip -> new session frame 1 grip MUST engage!
+    DualModeConfig cfg_inc = cfg;
+    cfg_inc.teleop_mode = TeleopMode::kIncremental;
+    DualModeKeymap km_inc(cfg_inc);
+    bse = DualModeButtons{};
+    bse.left_grip = 0.9;
+    km_inc.step(bse, tse += 20'000'000LL, /*active=*/true, true, false, true, false);
+    km_inc.resetOnSessionEnd();
+    ose = km_inc.step(bse, tse += 20'000'000LL, /*active=*/false, true, false, true, false);
+    assert(ose.engage_requested);
+
+    // Strict hold_on_stream_loss=true: clean new session arriving while already safely in CONTROL_HOLD
+    // after resetOnSessionEnd() MUST NOT fire a false 380 ms comm_fault haptic!
+    DualModeConfig cfg_strict = cfg;
+    cfg_strict.hold_on_stream_loss = true;
+    DualModeKeymap km_strict_end(cfg_strict);
+    km_strict_end.resetOnSessionEnd();
+    bse = DualModeButtons{};
+    ose = km_strict_end.step(bse, tse += 1'000'000'000LL, /*active=*/false, /*session_started=*/true,
+                             /*interrupted=*/true, /*hmd_valid=*/true, /*base_moving=*/false,
+                             /*controllers_tracking_valid=*/true, /*is_comm_gap=*/true);
+    assert(!ose.fault_hold_triggered && ose.haptics.empty());
+    assert(km_strict_end.mode() == OperationMode::kWork && !km_strict_end.foldArmEnabled() &&
+           !km_strict_end.workBaseLinkageEnabled());
+    std::cout << "DualModeKeymap resetOnSessionEnd() regression tests PASS\n";
+  }
+
 }

@@ -1,0 +1,14 @@
+syntax = "proto3";
+// 使用独立包名避免与 Quest robot_state.proto 的 protos.VoicePromptCommand 在同进程冲突；
+// Protobuf 二进制线格式不编码 package 名，与 PICO v248 APK 100% 字节兼容。
+package pico_protos;
+
+// 下行头显语音播报指令（PICO v248 与 Quest UDP 15170 共用同一字段语义）。
+message VoicePromptCommand {
+  uint64 event_seq = 1;
+  uint32 voice_code = 2;
+  uint32 priority = 3;
+  bool interrupt = 4;
+  uint32 ttl_ms = 5;
+  string reason = 6;
+}

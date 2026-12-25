@@ -4,6 +4,28 @@ import "google/protobuf/timestamp.proto";
 
 import "delayed_diagnosis.proto";
 import "hand_wrench_srv.proto";
+import "voice_prompt_command.proto";
+
+message TeleopCommand {
+  enum CommandType {
+    START = 0;
+    END = 1;
+  }
+  CommandType command = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string device_id = 3;
+}
+
+message TeleopResponse {
+  enum Status {
+    OK = 0;
+    ERROR = 1;
+  }
+  Status status = 1;
+  string message = 2;
+  google.protobuf.Timestamp timestamp = 3;
+  string responder_id = 4;
+}
 
 message VRData {
   Header header = 1;
@@ -13,7 +35,9 @@ message VRData {
   optional RobotData robot_data = 5;
   optional VrCommandData vr_command = 6;
   optional DelayDiagnosticCommand delayed_diagnosis_command = 7; // 开启延迟诊断命令
-  optional RigidTeleopFrame rigid_frame = 8;
+  optional TeleopCommand teleop_command = 8;                     // 手动 IP 启停指令
+  optional TeleopResponse teleop_response = 9;                   // 手动 IP 启停应答
+  optional RigidTeleopFrame rigid_frame = 10;                    // 三刚体位姿帧（流 4）
 }
 
 message Header{
@@ -56,8 +80,14 @@ message ControllerState {
   double grip_value = 5;
   double trigger_value = 6;
   repeated double thumbstick = 7;
-  bool primary_touched = 8;     // X (left) / A (right) capacitive touch
-  bool secondary_touched = 9;   // Y (left) / B (right) capacitive touch
+  optional bool primary_touch = 8;      // X (left) / A (right) capacitive touch
+  optional bool secondary_touch = 9;    // Y (left) / B (right) capacitive touch
+  optional bool trigger_touch = 10;
+  optional bool thumbstick_touch = 11;
+  optional bool thumbrest_touch = 12;
+  optional bool thumbstick_button = 13;
+  optional uint64 input_generation = 14; // 与 RigidTeleopFrame.sync_sequence 配对
+  optional bool input_valid = 15;        // 同侧输入有效位
 }
 
 message HapticCommand {
@@ -79,6 +109,7 @@ message RobotData {
   ControlMode control_mode = 4;
   optional DelayedDiagnosisResult delayed_diagnosis_result = 5; // 延迟诊断结果
   optional HapticCommand haptic = 6;                            // 下行手柄触觉震动指令
+  optional .pico_protos.VoicePromptCommand voice = 7;           // 下行头显语音播报指令
 }
 
 message VrCommandData {
@@ -133,4 +164,9 @@ message RigidTeleopFrame {
   RigidDeviceState hmd = 8;
   RigidDeviceState left_controller = 9;
   RigidDeviceState right_controller = 10;
+  double pxr_target_ms = 11;
+  int32 pxr_frame_index = 12;
+  uint64 sync_sequence = 13;
+  int64 xr_time = 14;
+  int64 last_stage_change_time = 15;
 }

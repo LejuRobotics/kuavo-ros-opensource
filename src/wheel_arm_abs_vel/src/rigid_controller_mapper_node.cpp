@@ -10,6 +10,7 @@
 #include <wheel_arm_abs_vel/VrRigidTeleopFrame.h>
 #include <kuavo_msgs/changeArmCtrlMode.h>
 #include <std_msgs/Bool.h>
+#include <std_msgs/Int64.h>
 #include <ros/callback_queue.h>
 #include "wheel_arm_abs_vel/rigid_teleop/arm_scale_calibration.h"
 #include <ros/ros.h>
@@ -281,6 +282,7 @@ class RigidMapperNode {
     if (dual_mode_keymap_enabled_ || priv_.hasParam("enable_torso_follow")) {
       torso_enabled_=enable_torso_follow;
     }
+    default_torso_enabled_=torso_enabled_;
     if (dual_mode_keymap_enabled_) {
       ROS_INFO("[RigidMapper] keymap_profile=dual_mode_grip (source=%s, teleop_mode=%s, mapping_mode=%s, torso_init=%s, base_linkage_init=%s, hold_on_stream_loss=%s; %s, waist: BOTH Grips+Y, base linkage: BOTH Grips+X, Z lift: Right Stick Y)",
                source.c_str(),
@@ -303,6 +305,7 @@ class RigidMapperNode {
     pub_=nh_.advertise<Target>("/wheel_arm/rigid_teleop_target",1);
     anchor_sub_=nh_.subscribe("/wheel_arm/rigid_anchor",1,&RigidMapperNode::feedback,this,ros::TransportHints().tcpNoDelay());
     input_=nh_.subscribe("/wheel_arm/vr_rigid_frame",1,&RigidMapperNode::receive,this,ros::TransportHints().tcpNoDelay());
+    session_end_sub_=nh_.subscribe("/wheel_arm/vr_session_end",4,&RigidMapperNode::onSessionEnd,this,ros::TransportHints().tcpNoDelay());
     comm_watchdog_timer_=nh_.createTimer(ros::Duration(0.02),&RigidMapperNode::checkCommWatchdog,this);
   }
 
@@ -421,7 +424,7 @@ class RigidMapperNode {
           f->receive_time_ns);
     }
     const bool effective_interrupted = interrupted && !comm_fault_latched_;
-    if (!interrupted) comm_fault_latched_ = false;
+    comm_fault_latched_ = false;
     const auto dm=dual_keymap_.step(dm_b, f->receive_time_ns, was_active, session_>0,
                                     effective_interrupted, f->pose_valid[2], anchor_.base_moving,
                                     controllers_tracking_valid, gap,
@@ -708,6 +711,8 @@ class RigidMapperNode {
         (mapper_.virtualWrist(0,s[0])-mapper_.virtualWrist(1,s[1])).head<2>().norm() : 0.;
     calibration_.observe(now_active,valid,interrupted,f->receive_time_ns,span);
     last_seq_=f->frame_seq; legacy_=f->legacy_quest;
+    last_gateway_session_id_=f->gateway_session_id;
+    last_buttons_=f->buttons;
     last_receive_=f->receive_time_ns; epoch_=f->tracking_epoch;
     if (!session_) return;
 
@@ -721,6 +726,7 @@ class RigidMapperNode {
       }
       manual_transit_active_=true;
       manual_transit_settling_=false;
+      pending_base_realign_=false;
       filterManualStick(dm.raw_base_stick, dt, manual_twist_body);
       if (manual_twist_body.norm() > 1.0e-4) manual_transit_commanded_=true;
     } else if (manual_transit_active_) {
@@ -742,6 +748,13 @@ class RigidMapperNode {
         ++base_realign_seq_;
         if (f->pose_valid[2]) mapper_.rebaseHmdIntentXY(s[2]);
       }
+    } else if (pending_base_realign_) {
+      resetManualStick();
+      if (!anchor_.base_moving && anchor_.base_velocity.norm() < 0.01) {
+        pending_base_realign_=false;
+        ++base_realign_seq_;
+        if (f->pose_valid[2]) mapper_.rebaseHmdIntentXY(s[2]);
+      }
     } else {
       resetManualStick();
     }
@@ -757,8 +770,9 @@ class RigidMapperNode {
     out.buttons=b;
     out.header=f->header; out.header.frame_id=world_;
     out.target_frame_mode=Target::WORLD_ALIGNED; out.stiffness_mode=stiffness_;
-    out.receive_time_ns=f->receive_time_ns; out.frame_seq=f->frame_seq; out.pose_time_domain=f->pose_time_domain;
-    const uint32_t effective_epoch = hold_on_stream_loss_ ? epoch_ : (session_epoch_ ? session_epoch_ : epoch_);
+    out.receive_time_ns=nextTargetReceiveTimeNs(f->receive_time_ns);
+    out.frame_seq=f->frame_seq; out.pose_time_domain=f->pose_time_domain;
+    const uint32_t effective_epoch = hold_on_stream_loss_ ? epoch_ : (session_ > 0 ? session_epoch_ : epoch_);
     out.session_id=session_; out.generation=generation_; out.tracking_epoch=effective_epoch; out.control_state=state_;
     out.operation_mode=dm.mode==rt::OperationMode::kMove ? Target::OPERATION_MODE_MOVE : Target::OPERATION_MODE_WORK;
     out.gesture_step_request=dm.gesture_step_request;
@@ -1023,6 +1037,7 @@ class RigidMapperNode {
 
   void receive(const Frame::ConstPtr& f) {
     if (f->header.frame_id!="vr_tracking_robot_axes" || f->receive_time_ns<=last_receive_ ||
+        f->receive_time_ns<=last_session_end_ns_ ||
         f->receive_time_ns>rt::hostTimeNs()) {ROS_WARN_THROTTLE(2.,"Invalid rigid frame time or axes"); return;}
     std::array<rt::Sample,3> s;
     for (int i=0;i<3;++i) {
@@ -1048,13 +1063,41 @@ class RigidMapperNode {
     last_host_rx_ns_=rt::hostTimeNs();
     const bool recentered=last_receive_ && epoch_!=f->tracking_epoch;
     const bool gap=last_receive_ && (f->receive_time_ns-last_receive_)*1.e-9>timeout_;
+    const bool gateway_session_changed=last_receive_ &&
+        (f->gateway_session_id != 0 || last_gateway_session_id_ != 0) &&
+        f->gateway_session_id != last_gateway_session_id_;
     const bool restarted=last_receive_ && (f->legacy_quest != legacy_ ||
-        (!f->legacy_quest && f->frame_seq <= last_seq_));
+        gateway_session_changed || (!f->legacy_quest && f->frame_seq <= last_seq_));
     const bool interrupted=gap || recentered || restarted;
 
     if (dual_mode_keymap_enabled_) {
+      // PICO 新会话切换（网关会话代次变化或帧序号回退）时，即使独立 /wheel_arm/vr_session_end
+      // 话题乱序晚到或尚未首次激活（session_==0），也先彻底清态；处于激活/复位态时强制退回 CONTROL_HOLD。
+      if (pico_ && restarted) {
+        resetSessionControlState();
+        if (session_ > 0 && (state_ == Contract::CONTROL_ACTIVE || state_ == Contract::CONTROL_PREPARE)) {
+          state_ = Contract::CONTROL_HOLD;
+        }
+        ROS_INFO("[RigidMapper] PICO session restarted (gen=%lu->%lu, seq=%lu->%lu) -> CONTROL_HOLD",
+                 static_cast<unsigned long>(last_gateway_session_id_),
+                 static_cast<unsigned long>(f->gateway_session_id),
+                 static_cast<unsigned long>(last_seq_),
+                 static_cast<unsigned long>(f->frame_seq));
+      }
       receiveDualMode(f, s, gap, interrupted, recentered || restarted);
       return;
+    }
+
+    if (pico_ && restarted) {
+      resetSessionControlState();
+      if (session_ > 0 && (state_ == Contract::CONTROL_ACTIVE || state_ == Contract::CONTROL_PREPARE)) {
+        state_ = Contract::CONTROL_HOLD;
+      }
+      ROS_INFO("[RigidMapper] PICO legacy session restarted (gen=%lu->%lu, seq=%lu->%lu) -> CONTROL_HOLD",
+               static_cast<unsigned long>(last_gateway_session_id_),
+               static_cast<unsigned long>(f->gateway_session_id),
+               static_cast<unsigned long>(last_seq_),
+               static_cast<unsigned long>(f->frame_seq));
     }
 
     const double dt=last_receive_ ? std::clamp((f->receive_time_ns-last_receive_)*1.e-9,0.,0.1) : 0.;
@@ -1148,6 +1191,8 @@ class RigidMapperNode {
     xy_=xy; b_pressed_prev_=b.right_second_button_pressed;
     trigger_=trigger; xa_=xa; xb_=xb; toggle_=toggle;
     last_seq_=f->frame_seq; legacy_=f->legacy_quest;
+    last_gateway_session_id_=f->gateway_session_id;
+    last_buttons_=f->buttons;
     last_receive_=f->receive_time_ns; epoch_=f->tracking_epoch;
     if (!session_) return;
 
@@ -1209,8 +1254,9 @@ class RigidMapperNode {
     out.buttons=b;
     out.header=f->header; out.header.frame_id=world_;
     out.target_frame_mode=Target::WORLD_ALIGNED; out.stiffness_mode=stiffness_;
-    out.receive_time_ns=f->receive_time_ns; out.frame_seq=f->frame_seq; out.pose_time_domain=f->pose_time_domain;
-    const uint32_t effective_epoch = hold_on_stream_loss_ ? epoch_ : (session_epoch_ ? session_epoch_ : epoch_);
+    out.receive_time_ns=nextTargetReceiveTimeNs(f->receive_time_ns);
+    out.frame_seq=f->frame_seq; out.pose_time_domain=f->pose_time_domain;
+    const uint32_t effective_epoch = hold_on_stream_loss_ ? epoch_ : (session_ > 0 ? session_epoch_ : epoch_);
     out.session_id=session_; out.generation=generation_; out.tracking_epoch=effective_epoch; out.control_state=state_;
     out.operation_mode=in_manual_transit ? Target::OPERATION_MODE_MOVE : Target::OPERATION_MODE_WORK;
     out.arm_release_hold={{false,false}};
@@ -1311,15 +1357,22 @@ class RigidMapperNode {
     if (!hold_on_stream_loss_) {
       if (!comm_fault_latched_) {
         comm_fault_latched_ = true;
-        manual_transit_active_ = false;
-        manual_transit_settling_ = false;
-        manual_lift_active_ = false;
-        manual_lift_settling_ = false;
-        manual_filtered_.setZero();
-        torso_live_ = false;
-        ROS_WARN_THROTTLE(2.0,
-            "[RigidMapper] VR stream pause (%.3fs > %.3fs): keeping CONTROL_ACTIVE & holding pose until stream resumes",
-            silent_s, timeout_);
+        resetTransientMotionState();
+        dual_keymap_.clearPendingClicks();
+        tracking_voice_.clearPendingLossStarts();
+        if (state_ == Contract::CONTROL_PREPARE) {
+          // 复位运动中遇到断流：立刻切 CONTROL_HOLD 刹停，严禁重发新鲜 CONTROL_PREPARE 续命。
+          state_ = Contract::CONTROL_HOLD;
+          prev_any_grip_ = false;
+          publishSafeHoldTarget(Contract::CONTROL_HOLD);
+          ROS_WARN("[RigidMapper] VR stream timeout during CONTROL_PREPARE (%.3fs > %.3fs) -> CONTROL_HOLD",
+                   silent_s, timeout_);
+        } else {
+          publishSafeHoldTarget(Contract::CONTROL_ACTIVE);
+          ROS_WARN_THROTTLE(2.0,
+              "[RigidMapper] VR stream pause (%.3fs > %.3fs): holding arms & locking chassis until stream resumes",
+              silent_s, timeout_);
+        }
       }
       if (emit_comm_voice_now) {
         ROS_WARN("[RigidMapper] VR stream timeout (%.3fs >= %.3fs) -> voice 303 (comm_fault)",
@@ -1331,6 +1384,38 @@ class RigidMapperNode {
     }
     state_ = Contract::CONTROL_HOLD;
     comm_fault_latched_ = true;
+    prev_any_grip_ = false;
+    resetTransientMotionState();
+    dual_keymap_.clearPendingClicks();
+    tracking_voice_.clearPendingLossStarts();
+    ROS_WARN("[RigidMapper] VR stream timeout (%.3fs > %.3fs) -> CONTROL_HOLD + comm_fault haptic",
+             silent_s, timeout_);
+    auto comm_sig = rt::HapticSignal::faultLong1(rt::HapticHand::kBoth, "comm_fault");
+    if (emit_comm_voice_now) {
+      comm_sig = comm_sig.withVoice(rt::kVoiceCommLost, /*interrupt=*/true);
+    }
+    publishHaptic(comm_sig, now_ns);
+    publishSafeHoldTarget(Contract::CONTROL_HOLD);
+  }
+
+  int64_t nextTargetReceiveTimeNs(int64_t preferred_ns) {
+    // 出站目标单调水位与入站帧时间戳 last_receive_ 分离：确保 IK 节点单调且 <= hostTimeNs，
+    // 同时不污染入站 gap/dt 计算。
+    int64_t ts_ns = preferred_ns;
+    if (ts_ns <= last_target_publish_ns_) {
+      ts_ns = rt::hostTimeNs();
+      while (ts_ns <= last_target_publish_ns_) ts_ns = rt::hostTimeNs();
+    }
+    last_target_publish_ns_ = ts_ns;
+    return ts_ns;
+  }
+
+  void resetTransientMotionState() {
+    if (manual_transit_active_ || manual_transit_settling_) {
+      // 手动开车中途被看门狗打断：立即推进底盘重对齐序号，并待流恢复停稳后重定 HMD 意图原点。
+      ++base_realign_seq_;
+      pending_base_realign_ = true;
+    }
     manual_transit_active_ = false;
     manual_transit_settling_ = false;
     manual_transit_commanded_ = false;
@@ -1339,33 +1424,98 @@ class RigidMapperNode {
     manual_lift_settling_ = false;
     resetManualStick();
     torso_live_ = false;
-    ROS_WARN("[RigidMapper] VR stream timeout (%.3fs > %.3fs) -> CONTROL_HOLD + comm_fault haptic",
-             silent_s, timeout_);
-    auto comm_sig = rt::HapticSignal::faultLong1(rt::HapticHand::kBoth, "comm_fault");
-    if (emit_comm_voice_now) {
-      comm_sig = comm_sig.withVoice(rt::kVoiceCommLost, /*interrupt=*/true);
+    arm_anchored_.fill(false);
+    arm_pose_was_valid_.fill(false);
+    arm_last_valid_ns_.fill(0);
+    for (auto& jg : jump_guard_) jg.reset();
+    for (auto& tf : tremor_filter_) tf.reset();
+    for (auto& c : correction_) c.reset();
+    hmd_lanyard_filter_.reset();
+  }
+
+  void publishSafeHoldTarget(uint8_t control_state) {
+    if (session_ == 0 || world_.empty()) return;
+    const int64_t floor_ns = std::max(last_target_publish_ns_, last_receive_);
+    int64_t ts_ns = rt::hostTimeNs();
+    while (ts_ns <= floor_ns) ts_ns = rt::hostTimeNs();
+    last_target_publish_ns_ = ts_ns;
+    const uint32_t effective_epoch =
+        hold_on_stream_loss_ ? epoch_ : (session_ > 0 ? session_epoch_ : epoch_);
+    Target hold;
+    hold.anchor_monotonic_ns = anchor_ns_;
+    hold.header.stamp = ros::Time::now();
+    hold.header.frame_id = world_;
+    hold.target_frame_mode = Target::WORLD_ALIGNED;
+    hold.stiffness_mode = stiffness_;
+    hold.receive_time_ns = ts_ns;
+    hold.frame_seq = last_seq_;
+    hold.session_id = session_;
+    hold.generation = generation_;
+    hold.tracking_epoch = effective_epoch;
+    hold.control_state = control_state;
+    hold.operation_mode = dual_keymap_.mode() == rt::OperationMode::kMove
+                              ? Target::OPERATION_MODE_MOVE
+                              : Target::OPERATION_MODE_WORK;
+    hold.base_control_mode = Target::BASE_MODE_LOCKED;
+    hold.base_realign_seq = base_realign_seq_;
+    hold.arm_release_hold = {{true, true}};
+    hold.torso_control_enabled = false;
+    if (control_state == Contract::CONTROL_ACTIVE) {
+      // 短时断流保持 CONTROL_ACTIVE 时回填最近一帧按键，防止末端扳机释放互锁被全 0 误解除。
+      hold.buttons = last_buttons_;
     }
-    publishHaptic(comm_sig, now_ns);
-    if (session_ > 0 && !world_.empty()) {
-      Target hold;
-      hold.anchor_monotonic_ns = anchor_ns_;
-      hold.header.stamp = ros::Time::now();
-      hold.header.frame_id = world_;
-      hold.target_frame_mode = Target::WORLD_ALIGNED;
-      hold.stiffness_mode = stiffness_;
-      hold.receive_time_ns = last_receive_;
-      hold.frame_seq = last_seq_;
-      hold.session_id = session_;
-      hold.generation = generation_;
-      hold.tracking_epoch = epoch_;
-      hold.control_state = Contract::CONTROL_HOLD;
-      hold.operation_mode = dual_keymap_.mode() == rt::OperationMode::kMove
-                                ? Target::OPERATION_MODE_MOVE
-                                : Target::OPERATION_MODE_WORK;
-      hold.base_control_mode = Target::BASE_MODE_LOCKED;
-      hold.arm_release_hold = {{true, true}};
-      pub_.publish(hold);
+    pub_.publish(hold);
+  }
+
+  void resetSessionControlState() {
+    comm_voice_active_session_ = false;
+    comm_voice_lost_ = false;
+    comm_fault_latched_ = false;
+    tracking_voice_armed_ = false;
+    tracking_voice_.reset();
+    last_engage_rx_ns_ = 0;
+    prev_any_grip_ = false;
+    resetTransientMotionState();
+    pending_base_realign_ = false;
+    // 显式会话结束/重启彻底清空按键与模式前态，确保下一会话首帧不吞急停且从默认安全态起步。
+    dual_keymap_.resetOnSessionEnd();
+    voice_reject_throttle_.reset();
+    torso_enabled_ = default_torso_enabled_;
+    position_hold_ = false;
+    base_auto_enabled_ = enable_reachability_base_;
+    stick_choice_ = 0;
+    xa_ = false;
+    xb_ = false;
+    trigger_ = false;
+    xy_ = false;
+    toggle_ = false;
+    b_pressed_prev_ = false;
+    b_hold_clean_ = false;
+    stick_count_ = 0;
+    stick_ready_ = true;
+    last_buttons_ = kuavo_msgs::JoySticks();
+  }
+
+  void onSessionEnd(const std_msgs::Int64::ConstPtr& msg) {
+    if (!msg) return;
+    const int64_t now_ns = rt::hostTimeNs();
+    const int64_t end_ns = std::min(now_ns, static_cast<int64_t>(msg->data));
+    if (end_ns <= last_session_end_ns_) {
+      return;
     }
+    // 仅推进会话结束水位拦截 END 之前发出、因双话题乱序迟到的旧帧，不篡改入站 last_receive_。
+    last_session_end_ns_ = end_ns;
+    if (last_receive_ > end_ns) {
+      ROS_INFO("[RigidMapper] Ignoring stale VR session END (end_ns=%lld < last_receive=%lld)",
+               static_cast<long long>(end_ns), static_cast<long long>(last_receive_));
+      return;
+    }
+    resetSessionControlState();
+    if (session_ > 0 && state_ != Contract::CONTROL_INACTIVE) {
+      state_ = Contract::CONTROL_HOLD;
+      publishSafeHoldTarget(Contract::CONTROL_HOLD);
+    }
+    ROS_INFO("[RigidMapper] Explicit VR session END received -> CONTROL_HOLD (comm_voice reset)");
   }
 
   ros::NodeHandle nh_,priv_;
@@ -1403,16 +1553,18 @@ class RigidMapperNode {
   int confirm_frames_=100,stick_count_=0,stick_choice_=0;
   bool stop_enabled_=true,xy_=false,stick_ready_=true;
   rt::Anchor anchor_;
-  ros::Subscriber input_,anchor_sub_;
+  ros::Subscriber input_,anchor_sub_,session_end_sub_;
   ros::Publisher pub_;
   std::string world_;
   int64_t last_receive_=0, anchor_ns_=0;
+  int64_t last_target_publish_ns_=0, last_session_end_ns_=0;
   uint32_t epoch_=0;
-  uint64_t session_=0, generation_=0, last_seq_=0;
+  uint64_t session_=0, generation_=0, last_seq_=0, last_gateway_session_id_=0;
+  kuavo_msgs::JoySticks last_buttons_;
   bool legacy_=false;
   uint8_t state_=Contract::CONTROL_INACTIVE,stiffness_=Target::FLEXIBLE;
   bool trigger_=false,xa_=false,xb_=false,toggle_=false,pico_=false;
-  bool torso_enabled_=true,position_hold_=false,torso_live_=false;
+  bool torso_enabled_=true,default_torso_enabled_=true,position_hold_=false,torso_live_=false;
   bool enable_reachability_base_=false,base_auto_enabled_=false;
   bool b_pressed_prev_=false,b_hold_clean_=false;
   static rt::Vec torsoWorldPos(const rt::Anchor& a) {
@@ -1421,6 +1573,7 @@ class RigidMapperNode {
   }
 
   bool manual_transit_active_=false,manual_transit_settling_=false,manual_transit_commanded_=false;
+  bool pending_base_realign_=false;
   int64_t manual_transit_settle_min_until_ns_=0;
   bool auto_base_tracking_active_=false;
   rt::Vec auto_prev_base_=rt::Vec::Zero();

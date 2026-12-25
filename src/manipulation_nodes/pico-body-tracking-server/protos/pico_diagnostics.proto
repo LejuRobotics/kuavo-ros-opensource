@@ -1,4 +1,5 @@
 syntax = "proto3";
+package pico_diagnostics;
 
 message ClockSyncRequest {
   uint32 protocol_version = 1;
@@ -45,6 +46,13 @@ message DiagnosticResult {
   uint64 queue_dropped_packets = 17;
   uint64 parse_failed_packets = 18;
   uint64 unauthorized_dropped_packets = 19;
+  RigidHaptic haptic = 20;
+}
+
+message RigidHaptic {
+  uint32 hands = 1;
+  float amplitude = 2;
+  uint32 duration_ms = 3;
 }
 
 message StreamSendSummary {
@@ -63,4 +71,16 @@ message PicoSenderSummary {
   uint64 socket_send_success_packets = 6;
   uint64 socket_send_failed_packets = 7;
   repeated StreamSendSummary streams = 8;
+  uint64 rigid_dropped_samples = 9;
+}
+
+message RigidProfile {
+  uint32 version = 1;
+  uint32 rigid_field = 2;
+  uint32 stream = 3;
+  bool observe_only = 4;
+  bool raw_pxr = 5;
+  bool compare_openxr = 6;
+  optional bool accepted = 7;
+  optional bool requires_start = 8;
 }

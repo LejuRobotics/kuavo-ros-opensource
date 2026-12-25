@@ -284,6 +284,39 @@ class DualModeKeymap {
     triggers_released_after_engage_ = false;
   }
 
+  // 会话显式结束或重启时的彻底清态：不预置 startup_chord_held_，并清零全部按键前态，
+  // 避免新会话首帧吞掉 X+Y 软急停、阻塞增量模式握把激活或锁死首拍异步 X+A 解锁。
+  void resetOnSessionEnd() {
+    resetForNewSession(/*preserve_fold_arm=*/false);
+    startup_chord_held_ = false;
+    grip_held_.fill(false);
+    xy_prev_ = false;
+    prepare_prev_ = false;
+    prepare_consumed_ = false;
+    b_prev_ = false;
+    x_prev_ = false;
+    y_prev_ = false;
+    pico_compat_prev_ = false;
+    any_grip_prev_ = false;
+    lift_rejected_prev_ = false;
+    x_press_ns_ = 0;
+    y_press_ns_ = 0;
+    last_reject_ns_ = 0;
+  }
+
+  void clearPendingClicks() {
+    b_click_clean_ = false;
+    x_click_clean_ = false;
+    x_no_grip_clean_ = false;
+    y_click_clean_ = false;
+    y_no_grip_clean_ = false;
+    gesture_latched_ = false;
+    gesture_dir_ = 0;
+    gesture_start_ns_ = 0;
+    asym_hold_hand_ = 0;
+    asym_hold_start_ns_ = 0;
+  }
+
   OperationMode mode() const { return mode_; }
   bool foldArmEnabled() const { return fold_arm_enabled_; }
   bool workBaseLinkageEnabled() const { return work_base_linkage_enabled_; }
@@ -317,7 +350,8 @@ class DualModeKeymap {
 
     const bool pose_lost_while_active = active && (!hmd_valid || !controllers_tracking_valid);
     if (cfg_.hold_on_stream_loss) {
-      if (session_started && (interrupted || pose_lost_while_active) && !stop) {
+      // 仅在处于控制态（active）时触发新的断流/失追故障长震；已由显式 END 安全停在 CONTROL_HOLD 时不误报。
+      if (active && (interrupted || pose_lost_while_active) && !stop) {
         out.fault_hold_triggered = true;
         if (!tracking_fault_latched_) {
           tracking_fault_latched_ = true;

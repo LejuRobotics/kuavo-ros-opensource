@@ -26,7 +26,18 @@ if source == "quest":
     event = LejuHandPoseEvent()
 else:
     sys.path.insert(0, str(package / "scripts"))
+    from pico_input.adapter import (
+        MSG_DIAGNOSTIC_RESULT,
+        MSG_RIGID_PROFILE_REQUEST,
+        MSG_RIGID_PROFILE_RESPONSE,
+        MSG_VRDATA,
+        STREAM_CONTROL,
+        STREAM_RIGID,
+        pack_pdt1,
+        unpack_pdt1,
+    )
     from pico_input.body_tracking_extended_pb2 import VRData
+    from pico_input.pico_diagnostics_pb2 import RigidProfile
     event = VRData()
 
 f = event.rigid_frame
@@ -83,6 +94,58 @@ try:
         hello, endpoint = sock.recvfrom(128)
         assert hello == b"hi"
         sock.sendto(b"Message received", endpoint)
+    else:
+        pico_uuid_counter = [1]
+        pico_pkt_seq = [0]
+        pico_stream_seq = [0]
+        pico_uuid = [bytes([1]) * 16]
+
+        def pico_negotiate(new_uuid=False):
+            if new_uuid:
+                pico_uuid_counter[0] += 1
+                pico_uuid[0] = bytes([pico_uuid_counter[0]]) * 16
+                pico_pkt_seq[0] = 0
+                pico_stream_seq[0] = 0
+            req = RigidProfile(
+                version=2, rigid_field=10, stream=4, observe_only=False, requires_start=False
+            )
+            pkt = pack_pdt1(
+                MSG_RIGID_PROFILE_REQUEST,
+                STREAM_CONTROL,
+                pico_uuid[0],
+                req.SerializeToString(),
+                packet_sequence=1,
+                stream_sequence=0,
+                send_monotonic_ns=time.monotonic_ns(),
+            )
+            deadline = time.monotonic() + 8.0
+            # 先排空之前会话积压的心跳/诊断/对时包，避免握手循环被旧回包拖慢
+            sock.setblocking(False)
+            while True:
+                try:
+                    sock.recvfrom(4096)
+                except BlockingIOError:
+                    break
+            sock.setblocking(True)
+            sock.settimeout(0.05)
+            try:
+                while time.monotonic() < deadline:
+                    sock.sendto(pkt, endpoint)
+                    try:
+                        raw_ack, _ = sock.recvfrom(4096)
+                    except socket.timeout:
+                        continue
+                    hdr, body = unpack_pdt1(raw_ack)
+                    if hdr.message_type == MSG_RIGID_PROFILE_RESPONSE and hdr.session_uuid == pico_uuid[0]:
+                        ack = RigidProfile.FromString(body)
+                        assert ack.HasField("accepted") and ack.accepted is True
+                        assert ack.HasField("requires_start") and ack.requires_start is False
+                        return
+                raise AssertionError("PICO v248 RigidProfile handshake timed out")
+            finally:
+                sock.settimeout(10)
+
+        pico_negotiate(new_uuid=False)
 
     seq = 0
     def send(pressed):
@@ -92,12 +155,32 @@ try:
             event.left_joystick.trigger = event.right_joystick.trigger = pressed
         else:
             buttons.left.trigger_value = buttons.right.trigger_value = pressed
+            f.sync_sequence = seq
+            for side_msg in (buttons.left, buttons.right):
+                side_msg.input_generation = seq
+                side_msg.input_valid = True
         anchor.generated_monotonic_ns = time.monotonic_ns()
         pub.publish(anchor)
         f.frame_seq = seq
         f.send_time_ns = time.monotonic_ns()
         f.pose_time_ns = f.send_time_ns + 4000000
-        sock.sendto(event.SerializeToString(), endpoint)
+        if source == "quest":
+            sock.sendto(event.SerializeToString(), endpoint)
+        else:
+            pico_pkt_seq[0] += 1
+            pico_stream_seq[0] += 1
+            now_ns = time.monotonic_ns()
+            wire = pack_pdt1(
+                MSG_VRDATA,
+                STREAM_RIGID,
+                pico_uuid[0],
+                event.SerializeToString(),
+                packet_sequence=pico_pkt_seq[0],
+                stream_sequence=pico_stream_seq[0],
+                capture_monotonic_ns=now_ns,
+                send_monotonic_ns=now_ns,
+            )
+            sock.sendto(wire, endpoint)
         time.sleep(.012)
         assert all(child.poll() is None for child in processes), "monitor/mapper exited"
 
@@ -120,11 +203,22 @@ try:
         f.right_controller.pose.position.z = -.08
     else:
         f.right_controller.pose.pos_z = -.08
+        # Inject non-zero left button & empty thumbstick while left pose is invalid:
+        # v248 fail-closed side gate must release left side without dropping the frame.
+        buttons.left.primary_button = True
+        buttons.left.thumbstick[:] = []
     # The 8 cm step has zero reported velocity: it is admitted as a tracking correction
     # at tracking_correction_speed and converges exactly to the raw pose.
     moved = observe(lambda t: not t.arm_pose_valid[0] and abs(t.tcp_pose[1].position.x - .08) < 1e-7)
     assert moved.arm_pose_valid[1] and moved.arm_twist_valid[1] and moved.torso_pose_valid
     assert not moved.torso_twist_valid and abs(moved.tcp_pose[1].position.x - .08) < 1e-7
+    if source == "pico":
+        assert not moved.buttons.left_first_button_pressed and moved.buttons.left_trigger == 0.0
+    if source == "pico":
+        f.left_controller.pose_valid = True
+        buttons.left.primary_button = False
+        buttons.left.thumbstick[:] = [0., 0.]
+        observe(lambda t: t.arm_pose_valid[0])
     def pause_chord(pressed):
         if source == "quest":
             event.left_joystick.firstButtonPressed = pressed
@@ -161,13 +255,30 @@ try:
     seq = 10000
     send(0.)
     clear_targets()
-    seq = 0
-    reset_at = time.monotonic()
-    recovered = observe(lambda t: t.frame_seq < 10000)
-    elapsed = time.monotonic() - reset_at
-    threshold = 1. if source == "quest" else .5
-    assert threshold - .06 < elapsed < threshold + .35, elapsed
-    assert recovered.control_state == TeleopTcpTarget.CONTROL_HOLD
+    if source == "quest":
+        seq = 0
+        reset_at = time.monotonic()
+        recovered = observe(lambda t: t.frame_seq < 10000)
+        elapsed = time.monotonic() - reset_at
+        assert 1. - .06 < elapsed < 1. + .35, elapsed
+        assert recovered.control_state == TeleopTcpTarget.CONTROL_HOLD
+    else:
+        # PICO v248: headset restart negotiates a new session UUID, which immediately
+        # resets mapper to CONTROL_HOLD (via /wheel_arm/vr_session_end) BEFORE any seq=0 frame.
+        pico_negotiate(new_uuid=True)
+        end_hold = None
+        end_deadline = time.monotonic() + 1.5
+        while time.monotonic() < end_deadline and end_hold is None:
+            try:
+                cand = received.get(timeout=0.05)
+                if cand.control_state == TeleopTcpTarget.CONTROL_HOLD:
+                    end_hold = cand
+            except queue.Empty:
+                pass
+        assert end_hold is not None, "new UUID negotiate did not immediately emit CONTROL_HOLD"
+        seq = 0
+        recovered = observe(lambda t: t.frame_seq < 10000)
+        assert recovered.control_state == TeleopTcpTarget.CONTROL_HOLD
     if source == "quest":
         legacy = LejuHandPoseEvent(IsDataHighConfidence=False)
         for _ in range(26):
