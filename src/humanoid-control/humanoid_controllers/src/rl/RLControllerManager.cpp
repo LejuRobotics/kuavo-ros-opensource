@@ -2225,6 +2225,9 @@ namespace humanoid_controller
     {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       direct_mpc_arm_auto_ready_ = msg->data.size() >= 2 && msg->data[0] == 1.0 && msg->data[1] == 1.0;
+      // MPC 暂停时 [2, 1] 是本次收臂的确认，不能按旧 current=2 再排一次外控。
+      if (amp_mpc_arm_return_start_ && msg->data.size() >= 2 && msg->data[1] == 1.0)
+        return;
     }
 
     constexpr int kExternalArmControlMode = 2;
@@ -2262,7 +2265,7 @@ namespace humanoid_controller
     }
     {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (notifyAmpFamilyExternalControlLocked())
+      if (notifyAmpFamilyExternalControlLocked(/*waist=*/true))
         return;
       if (!auto_switch_config_.enabled)
       {
@@ -2281,7 +2284,7 @@ namespace humanoid_controller
     }
     {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (notifyAmpFamilyExternalControlLocked())
+      if (notifyAmpFamilyExternalControlLocked(/*waist=*/true))
         return;
       if (!auto_switch_config_.enabled)
       {

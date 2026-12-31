@@ -39,12 +39,13 @@ class AmpAssembleController final : public RLControllerBase {
   std::vector<std::string> getMemberNames() const;
   bool requestMember(const std::string&);
   // nullopt rejects without side effects; otherwise value reports exit readiness.
-  std::optional<bool> requestFamilyExit(bool to_rl = false, bool direct_mpc_manipulate = false);
+  std::optional<bool> requestFamilyExit(bool to_rl = false, bool direct_mpc_manipulate = false,
+                                        const Eigen::VectorXd* mpc_arm_target = nullptr);
   bool canSwitchToMpc() const;
-  bool directMpcExitIntentStillSafe() const;
+  bool directMpcExitIntentStillSafe(bool returning_arm = false) const;
   void cancelFamilyExit();
-  bool familyExitReady() const;
-  void notifyExternalControl();
+  bool familyExitReady(bool returning_arm = false) const;
+  void notifyExternalControl(bool waist = false);
   bool walkingAllowed() const { return walking_allowed_.load(); }
   bool externalAllowed() const { return external_allowed_.load(); }
   RLControllerBase* getExecutionController() override { return child(); }
@@ -143,8 +144,12 @@ class AmpAssembleController final : public RLControllerBase {
   ros::Time command_stamp_, gait_stamp_, external_stamp_, action_stamp_;
   // Protected by input_mutex_. A paused MPC may stop publishing arm modes.
   bool arm_follow_session_ = false;
+  double desired_arm_mode_ = 1.0;
+  ros::Time waist_stamp_;
   ros::SteadyTime arm_reset_until_;
   bool armBlocksWalkingLocked() const;
+  // Requires policy_mutex_ and input_mutex_, in that order.
+  bool directMpcIntentSafeLocked(bool returning_arm) const;
   bool gait_walk_ = false, action_active_ = false;
   // 待消费的行走请求：受 input_mutex_ 保护，由下一次 MANIPULATE->WALK 切换带给 WALK 成员。
   bool walk_request_pending_ = false;

@@ -708,11 +708,19 @@ void ArmController::update(const ros::Time& time,
   {
     // 与 requestDefaultPoseReturnForSwitch 用同一把锁发布/消费，避免先看到 kRequested、后看到目标。
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (default_pose_return_for_switch_state_.load(std::memory_order_relaxed) ==
-        DefaultPoseReturnState::kRequested)
+    const auto state = default_pose_return_for_switch_state_.load(std::memory_order_relaxed);
+    if (state == DefaultPoseReturnState::kRequested)
     {
       default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kStarted,
                                                    std::memory_order_release);
+      start_default_pose_return = true;
+    }
+    else if (state == DefaultPoseReturnState::kResumeDefault)
+    {
+      // 撤销切换时不能直接替换正在执行的曲线终点，否则会跳到 AMP 默认臂位。
+      switch_return_arm_pos_.resize(0);
+      default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kIdle,
+                                                  std::memory_order_release);
       start_default_pose_return = true;
     }
   }
@@ -721,7 +729,7 @@ void ArmController::update(const ros::Time& time,
     default_pose_return_settled_cycles_ = 0;
     external_control_pause_requested_.store(false);
     applyModeChange(static_cast<int>(ControlMode::kAutoSwing), true);
-    ROS_INFO("[ArmController] Started control-thread interpolation to default pose for controller switch");
+    ROS_INFO("[ArmController] Started control-thread interpolation to default pose");
   }
 
   // 1. 处理自动模式切换
@@ -818,7 +826,8 @@ void ArmController::update(const ros::Time& time,
       const double position_tolerance =
           std::min(arm_tracking_error_threshold_, kSwitchReturnPositionTolerance);
       const bool settled_this_cycle =
-          dimensions_valid && !is_interpolating_ &&
+          dimensions_valid && desire_arm_q_.allFinite() && current_arm_pos_.allFinite() &&
+          current_arm_vel_.allFinite() && !is_interpolating_ &&
           desired_error <= kSwitchReturnInterpolationEpsilon &&
           measured_error <= position_tolerance &&
           measured_velocity <= kSwitchReturnVelocityTolerance;
@@ -856,7 +865,7 @@ void ArmController::update(const ros::Time& time,
   if (ros_logger_)
   {
     // 发布当前模式
-    ros_logger_->publishValue("/arm_controller/mode", static_cast<double>(static_cast<int>(arm_control_mode_)));
+    ros_logger_->publishValue("/arm_controller/mode", static_cast<double>(getMode()));
     ros_logger_->publishValue("/arm_controller/external_paused",
                               external_control_pause_active_ ? 1.0 : 0.0);
     
@@ -1020,9 +1029,16 @@ Eigen::VectorXd ArmController::switchReturnOrDefaultArmPos() const
   return default_arm_pos_;
 }
 
-void ArmController::cancelDefaultPoseReturnForSwitch()
+void ArmController::cancelDefaultPoseReturnForSwitch(bool resume_default_pose)
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
+  if (resume_default_pose && default_pose_return_for_switch_state_.load(std::memory_order_relaxed) !=
+                                 DefaultPoseReturnState::kIdle)
+  {
+    default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kResumeDefault,
+                                                std::memory_order_release);
+    return;
+  }
   default_pose_return_for_switch_state_.store(DefaultPoseReturnState::kIdle,
                                                std::memory_order_release);
   switch_return_arm_pos_.resize(0);
@@ -1115,7 +1131,7 @@ void ArmController::executeRequestedModeChange()
   }
 
   // 上层可能重复投递同一模式；不能因此重置已经开始的插值
-  if (target_mode == static_cast<int>(arm_control_mode_) && !is_returning_from_external_)
+  if (target_mode == getMode() && !is_returning_from_external_)
   {
     return;
   }
@@ -1224,7 +1240,7 @@ bool ArmController::changeModeCallback(kuavo_msgs::changeArmCtrlMode::Request &r
   bool success = changeMode(req.control_mode);
   
   res.result = success;
-  res.mode = static_cast<int>(arm_control_mode_);
+  res.mode = getMode();
 
   return true;
 }
@@ -1233,14 +1249,14 @@ bool ArmController::getModeCallback(kuavo_msgs::changeArmCtrlMode::Request &req,
                                    kuavo_msgs::changeArmCtrlMode::Response &res)
 {
   res.result = true;
-  res.mode = static_cast<int>(arm_control_mode_);
+  res.mode = getMode();
   return true;
 }
 
 void ArmController::applyModeChange(int target_mode, bool force_interpolation_to_default)
 {
   // 记录进入时的旧模式（供模式变化回调使用）
-  const int old_mode = static_cast<int>(arm_control_mode_);
+  const int old_mode = getMode();
 
   // 退出阻抗模式（3/4）时：恢复原始 RL 增益，清除笛卡尔力矩覆盖
   if ((arm_control_mode_ == ControlMode::kImpedance || arm_control_mode_ == ControlMode::kCartesianImpedance) &&

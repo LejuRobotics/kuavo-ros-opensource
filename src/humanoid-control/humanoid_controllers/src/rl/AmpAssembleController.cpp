@@ -119,6 +119,7 @@ bool AmpAssembleController::initialize() {
         // [current, desired]: current can remain stale while MPC is paused.
         const double desired = msg->data.size() > 1 ? msg->data[1] : msg->data.front();
         std::lock_guard<std::mutex> lock(input_mutex_);
+        desired_arm_mode_ = desired;
         if (desired == 2.0 && isActive()) {
           arm_follow_session_ = true;
           gait_walk_ = walk_request_pending_ = false;
@@ -132,9 +133,9 @@ bool AmpAssembleController::initialize() {
         }
       }));
     subscribers_.push_back(nh_.subscribe<kuavo_msgs::robotWaistControl>("/robot_waist_motion_data", 10,
-      [this](const kuavo_msgs::robotWaistControl::ConstPtr&) { notifyExternalControl(); }));
+      [this](const kuavo_msgs::robotWaistControl::ConstPtr&) { notifyExternalControl(/*waist=*/true); }));
     subscribers_.push_back(nh_.subscribe<std_msgs::Bool>("/humanoid_controller/enable_waist_control", 10,
-      [this](const std_msgs::Bool::ConstPtr& msg) { if (msg->data) notifyExternalControl(); }));
+      [this](const std_msgs::Bool::ConstPtr& msg) { if (msg->data) notifyExternalControl(/*waist=*/true); }));
     subscribers_.push_back(nh_.subscribe<humanoid_plan_arm_trajectory::RobotActionState>("/robot_action_state", 10,
       [this](const humanoid_plan_arm_trajectory::RobotActionState::ConstPtr& msg) {
         std::lock_guard<std::mutex> lock(input_mutex_);
@@ -311,10 +312,11 @@ AmpFamilyPolicy::Input AmpAssembleController::inputSnapshot() const {
   }
   return in;
 }
-void AmpAssembleController::notifyExternalControl() {
+void AmpAssembleController::notifyExternalControl(bool waist) {
   if (!isActive() || !member(Role::Manipulate)) return;
   std::lock_guard<std::mutex> lock(input_mutex_);
   external_stamp_ = ros::Time::now();
+  if (waist) waist_stamp_ = external_stamp_;
   // One-shot waist/arm targets must survive dwell and RUN -> WALK -> MANIPULATE.
   if (!external_allowed_) external_handoff_pending_ = true;
 }
@@ -356,42 +358,63 @@ bool AmpAssembleController::requestMember(const std::string& name) {
   }
   return false;
 }
-std::optional<bool> AmpAssembleController::requestFamilyExit(bool to_rl, bool direct_mpc_manipulate) {
-  AmpFamilyPolicy::Input in;
-  if (direct_mpc_manipulate) {
-    in = inputSnapshot();
-    if (to_rl || in.external_control || in.walking_intent)
-      return std::nullopt;
+bool AmpAssembleController::directMpcIntentSafeLocked(bool returning_arm) const {
+  const auto now = ros::Time::now();
+  if (policy_.blending() || !child() || child() != member(Role::Manipulate) ||
+      child()->hasActiveArmActionSession() || (action_active_ && recent(action_stamp_, now, external_timeout_)) ||
+      gait_walk_ || pending_external_mode_ || external_handoff_pending_ ||
+      !(std::hypot(command_.linear.x, command_.linear.y) <= 0.05 && std::abs(command_.angular.z) <= 0.05))
+    return false;
+  // 只为本次收臂放行原有跟随会话及其复位保护期。腰部、离线动作和新接管请求仍阻止退出。
+  if (returning_arm) {
+    const auto* arm = child()->getArmController();
+    return arm && !arm->isOfflineActionInputActive() && !arm->isImpedanceHandoverActive() &&
+           (desired_arm_mode_ == 1.0 || desired_arm_mode_ == 2.0) &&
+           !recent(waist_stamp_, now, external_timeout_);
   }
+  return !armBlocksWalkingLocked() && !recent(external_stamp_, now, external_timeout_);
+}
+std::optional<bool> AmpAssembleController::requestFamilyExit(bool to_rl, bool direct_mpc_manipulate,
+                                                            const Eigen::VectorXd* mpc_arm_target) {
   std::lock_guard<std::mutex> lock(policy_mutex_);
   // Check and request under the same lock as transition commit: a concurrent
   // WALK -> RUN must not slip between permission checking and queuing the exit.
   if (policy_.blocksOrdinaryFamilyExit()) return std::nullopt;
-  if (direct_mpc_manipulate && (!policy_.config().direct_mpc_manipulate_switch ||
-      policy_.activeRole() != Role::Manipulate || policy_.blending() ||
-      child() != member(Role::Manipulate) || child()->hasActiveArmActionSession()))
-    return std::nullopt;
+  std::lock_guard<std::mutex> input_lock(input_mutex_);
+  if (direct_mpc_manipulate) {
+    if (to_rl || !policy_.config().direct_mpc_manipulate_switch ||
+        policy_.activeRole() != Role::Manipulate || !directMpcIntentSafeLocked(mpc_arm_target != nullptr))
+      return std::nullopt;
+    if (mpc_arm_target) {
+      // 在 advance() 请求普通 mode 1 之前锁定 MPC 站姿，不能用 AMP 默认臂位替代。
+      auto* arm = child()->getArmController();
+      if (!arm_follow_session_ || desired_arm_mode_ != 2.0 || arm->getMode() != 2 || arm->getRequestedMode() != 2 ||
+          jointArmNum_ <= 0 || mpc_arm_target->size() != jointArmNum_ || !mpc_arm_target->allFinite() ||
+          !arm->requestDefaultPoseReturnForSwitch(*mpc_arm_target))
+        return std::nullopt;
+    }
+  }
   policy_.requestExit(to_rl, direct_mpc_manipulate);
   if (!policy_.directRlExit()) walking_allowed_ = false;
   external_allowed_ = false;
   external_handoff_pending_ = pending_external_mode_ = false;
-  {
-    std::lock_guard<std::mutex> input_lock(input_mutex_);
-    walk_request_pending_ = false;
-  }
+  walk_request_pending_ = false;
   return policy_.exitReady();
 }
 void AmpAssembleController::cancelFamilyExit() {
   std::lock_guard<std::mutex> lock(policy_mutex_); policy_.cancelExit();
 }
-bool AmpAssembleController::familyExitReady() const {
+bool AmpAssembleController::familyExitReady(bool returning_arm) const {
   std::lock_guard<std::mutex> lock(policy_mutex_);
+  if (!child() || (returning_arm && !policy_.directMpcExit())) return false;
+  const auto* arm = child()->getArmController();
   if (policy_.directMpcExit()) {
-    const auto in = inputSnapshot();
-    if (in.external_control || in.walking_intent || child()->hasActiveArmActionSession())
+    std::lock_guard<std::mutex> input_lock(input_mutex_);
+    if (!directMpcIntentSafeLocked(returning_arm)) return false;
+    // 等待全局 mode 1 回读和实际臂位/速度连续收敛，不能只看插值结束。
+    if (returning_arm && (!arm || desired_arm_mode_ != 1.0 || !arm->isDefaultPoseReturnForSwitchComplete()))
       return false;
   }
-  const auto* arm = child()->getArmController();
   return policy_.exitReady() && (!arm || (arm->getMode() == 1 &&
       !arm->isImpedanceHandoverActive() && !arm->isHomingToDefault() &&
       (policy_.activeRole() != Role::Soft || arm->isMeasuredArmAtDefault())));
@@ -410,15 +433,10 @@ bool AmpAssembleController::canSwitchToMpc() const {
   }
   return child() && child()->isAllowToExit() && child()->hasNearZeroGaitCommand(0.05, 0.05);
 }
-bool AmpAssembleController::directMpcExitIntentStillSafe() const {
+bool AmpAssembleController::directMpcExitIntentStillSafe(bool returning_arm) const {
   std::lock_guard<std::mutex> lock(policy_mutex_);
-  if (!policy_.directMpcExit() || policy_.blending() ||
-      child() != member(Role::Manipulate) || child()->hasActiveArmActionSession())
-    return false;
-  const auto in = inputSnapshot();
-  return !in.external_control && !in.walking_intent &&
-         std::hypot(in.command_x, in.command_y) <= 0.05 &&
-         std::abs(in.command_yaw) <= 0.05;
+  std::lock_guard<std::mutex> input_lock(input_mutex_);
+  return policy_.directMpcExit() && directMpcIntentSafeLocked(returning_arm);
 }
 void AmpAssembleController::refreshCommandGates(const AmpFamilyPolicy::Input& in) {
   std::lock_guard<std::mutex> lock(policy_mutex_);

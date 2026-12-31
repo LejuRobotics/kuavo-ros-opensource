@@ -327,7 +327,8 @@ public:
       return default_pose_return_for_switch_state_.load(std::memory_order_acquire) ==
              DefaultPoseReturnState::kComplete;
     }
-    void cancelDefaultPoseReturnForSwitch();
+    // 留在当前控制器时，由控制线程从实测臂位平滑回到本控制器默认位。
+    void cancelDefaultPoseReturnForSwitch(bool resume_default_pose = false);
 
     /**
      * @brief Pause/resume external (mode 2) arm tracking without changing modes.
@@ -349,7 +350,7 @@ public:
      * @brief 获取当前控制模式
      * @return 当前模式：0=锁定, 1=自动摆臂, 2=外部控制
      */
-    int getMode() const { return static_cast<int>(arm_control_mode_); }
+    int getMode() const { return static_cast<int>(arm_control_mode_.load()); }
 
     /**
      * @brief 获取当前已经接受的目标模式。
@@ -373,7 +374,7 @@ public:
       {
         return static_cast<int>(ControlMode::kAutoSwing);
       }
-      return static_cast<int>(arm_control_mode_);
+      return getMode();
     }
     
     /**
@@ -464,7 +465,8 @@ private:
         kIdle,
         kRequested,
         kStarted,
-        kComplete
+        kComplete,
+        kResumeDefault
     };
 
     // ==================== 内部辅助函数 ====================
@@ -604,7 +606,8 @@ private:
     size_t arm_start_idx_;   // 手臂关节的起始索引（joint_num_ + joint_waist_num_）
     
     // 控制模式
-    ControlMode arm_control_mode_{ControlMode::kAutoSwing};
+    // 控制线程更新，切换服务回调读取。
+    std::atomic<ControlMode> arm_control_mode_{ControlMode::kAutoSwing};
     bool arm_vr_enabled_{false};     // VR控制使能标志
     
     // 当前状态（从update中保存）
@@ -628,7 +631,7 @@ private:
     Eigen::VectorXd default_arm_pos_;  // 默认手臂位置（自动摆臂时站立回家的目标）
     Eigen::VectorXd switch_return_arm_pos_;  // 仅控制器切换归位期间覆盖 default_arm_pos_
     AutoSwingState auto_swing_state_{AutoSwingState::kSwing}; // 自动摆臂内部子状态（门禁：!= kSwing 时本控制器填充手臂指令）
-    bool is_returning_from_external_{false}; // 外部控制→自动摆臂 归位中：外壳保持外部控制，回家完成后翻回
+    std::atomic_bool is_returning_from_external_{false}; // 外部控制→自动摆臂 归位中：外壳保持外部控制，回家完成后翻回
     std::atomic<DefaultPoseReturnState> default_pose_return_for_switch_state_{
         DefaultPoseReturnState::kIdle};
     int default_pose_return_settled_cycles_{0};
@@ -744,7 +747,7 @@ private:
     // 先平滑过渡 joint_q 与 kp/kd（保持阻抗时的电机模式），过渡完成后才放开模式切换
     // → 避免“位置参考跳变 + 增益跳变 + 换律”同时发生导致的冲击/异响
     double impedance_handover_duration_{0.0};   // 过渡时长（s）；<=0 = 关闭
-    bool impedance_handover_active_{false};     // 是否正在过渡
+    std::atomic_bool impedance_handover_active_{false};     // 是否正在过渡
     bool impedance_handover_from_cartesian_{false};
     ros::Time impedance_handover_start_time_;   // 过渡开始时间
     Eigen::VectorXd handover_from_q_;           // 过渡起点：阻抗时的位置参考（arm-sized）

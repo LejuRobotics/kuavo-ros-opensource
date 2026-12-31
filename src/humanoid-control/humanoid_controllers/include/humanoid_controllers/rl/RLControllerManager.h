@@ -441,6 +441,7 @@ namespace humanoid_controller
 
   private:
     bool ampMpcSwitchReadyLocked() const;
+    bool ampMpcSampleFreshLocked() const;
     bool ampMpcStationarySampleReadyLocked() const;
     bool directMpcManipulateEntryReadyLocked() const;
     bool amp_mpc_stationary_ = false;
@@ -660,7 +661,7 @@ namespace humanoid_controller
     std::optional<bool> routeAmpFamilySwitchLocked(const std::string& name);
     // Owns its lock boundary: child advance must run without mutex_.
     bool processAmpFamilySwitch(bool outer_blend_active);
-    bool notifyAmpFamilyExternalControlLocked();
+    bool notifyAmpFamilyExternalControlLocked(bool waist = false);
     void applyPendingAmpMemberRequestLocked();
     bool logAmpFamilyExitRetry(const std::string& message) const;
 
@@ -720,6 +721,7 @@ namespace humanoid_controller
     Eigen::VectorXd mpc_stand_arm_pos_;             ///< WBC 站立手臂，AMP→MPC 归位终点
     bool pending_amp_family_exit_ = false;         ///< Includes an empty target for MPC.
     bool pending_direct_mpc_exit_ = false;          ///< Explicit stationary MANIPULATE -> MPC only.
+    std::optional<ros::SteadyTime> amp_mpc_arm_return_start_;  ///< 仅本次 AMP 族退出持有手臂归位请求
     bool completing_amp_family_exit_ = false;      ///< Only the control cycle commits a queued exit.
     bool outer_blend_active_ = false;
     std::string pending_amp_family_exit_source_name_;

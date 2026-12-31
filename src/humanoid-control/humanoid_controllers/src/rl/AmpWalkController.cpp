@@ -2726,7 +2726,8 @@ namespace humanoid_controller
           jointNum_,      // 腿部关节数量
           waistNum_,      // 腰部关节数量
           jointArmNum_,   // 手臂关节数量
-          ros_logger_     // ROS日志发布器
+          ros_logger_,    // ROS日志发布器
+          ArmController::ExternalHandover::kInterpolateAbsoluteTarget
         );
         arm_controller_->setExternalCommandBufferCallback(external_command_buffer_callback_);
         

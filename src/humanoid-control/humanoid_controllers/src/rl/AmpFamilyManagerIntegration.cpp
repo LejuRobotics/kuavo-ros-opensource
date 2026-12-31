@@ -31,13 +31,20 @@ namespace humanoid_controller
 
   void RLControllerManager::clearPendingAmpFamilyExitLocked(bool cancel_exit)
   {
-    if (cancel_exit)
+    if (cancel_exit || amp_mpc_arm_return_start_)
     {
       const auto it = controllers_.find(pending_amp_family_exit_source_name_);
       if (it != controllers_.end())
         if (auto* family = dynamic_cast<AmpAssembleController*>(it->second.get()))
-          family->cancelFamilyExit();
+        {
+          if (amp_mpc_arm_return_start_ && family->getArmController())
+            family->getArmController()->cancelDefaultPoseReturnForSwitch(/*resume_default_pose=*/cancel_exit);
+          // FallStand 抢占收臂时源控制器仍是 AMP，需撤销族退出，但不启动回到 AMP 默认臂位的插值。
+          if (cancel_exit || current_controller_name_ == pending_amp_family_exit_source_name_)
+            family->cancelFamilyExit();
+        }
     }
+    amp_mpc_arm_return_start_.reset();
     pending_amp_family_exit_ = false;
     pending_direct_mpc_exit_ = false;
     pending_amp_family_exit_source_name_.clear();
@@ -115,6 +122,20 @@ namespace humanoid_controller
         }
         else
         {
+          if (amp_mpc_arm_return_start_)
+          {
+            // 回调只受理一次。重复请求不能重启插值，也不能抢在控制线程之前完成切换。
+            if (!name.empty())
+            {
+              logSwitchBlocked("AMP->MPC arm return in progress");
+              return false;
+            }
+            if (!completing_amp_family_exit_) return true;
+            if (!ampMpcSwitchReadyLocked() || !family->familyExitReady(/*returning_arm=*/true) ||
+                !isTorsoVelocityStable())
+              return true;
+            return std::nullopt;
+          }
           // MPC never inherits the per-member permission for direct RL exits.
           if (name.empty() && !ampMpcSwitchReadyLocked())
           {
@@ -131,11 +152,14 @@ namespace humanoid_controller
             clearPendingAmpFamilyExitLocked(true);
             return false;
           }
-          const auto ready = family->requestFamilyExit(!name.empty(), direct_mpc_exit);
+          const auto* arm = family->getArmController();
+          const bool return_arm = direct_mpc_exit && arm && arm->getMode() == 2;
+          const auto ready = family->requestFamilyExit(!name.empty(), direct_mpc_exit,
+                                                       return_arm ? &mpc_stand_arm_pos_ : nullptr);
           if (!ready.has_value())
           {
             logSwitchBlocked(direct_mpc_exit
-                ? "AMP->MPC direct exit requires MANIPULATE with no active walking, arm action, or external control"
+                ? "AMP->MPC requires stationary MANIPULATE with no conflicting arm, waist or walking request"
                 : "AMP RUN/retirement blend blocks ordinary family exit; retire to WALK first, then request again");
             return false;
           }
@@ -148,11 +172,18 @@ namespace humanoid_controller
           pending_direct_mpc_exit_ = direct_mpc_exit;
           pending_amp_family_exit_source_name_ = current_controller_name_;
           pending_amp_family_exit_target_name_ = name;
+          if (return_arm)
+          {
+            amp_mpc_arm_return_start_ = ros::SteadyTime::now();
+            changeArmCtrlModeAsync(1, current_controller_name_);
+            ROS_INFO("[RLControllerManager] AMP->MPC: returning arms to MPC stand pose before torso interpolation");
+            return true;
+          }
           // Keep the target until member routing and arm preparation complete.
           // Direct RL exits retain the current member; MPC keeps its own gate.
           if (!completing_amp_family_exit_ || !*ready || outer_blend_active_)
             return true;
-          if (direct_mpc_exit && !family->familyExitReady())
+          if (direct_mpc_exit && !family->familyExitReady(/*returning_arm=*/false))
             return true;
           if (!allowWalkingPhaseSyncSwitchRequest(name) && !isTorsoVelocityStable())
             return true;
@@ -179,16 +210,29 @@ namespace humanoid_controller
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       if (currentAmpFamilyLocked() != family)
         return true;
-      if (pending_direct_mpc_exit_ &&
-          (!ampMpcSwitchReadyLocked() || !family->directMpcExitIntentStillSafe()))
+      const bool returning_arm = amp_mpc_arm_return_start_.has_value();
+      if (returning_arm &&
+          (ros::SteadyTime::now() - *amp_mpc_arm_return_start_).toSec() > pending_arm_switch_timeout_)
       {
+        ROS_WARN("[RLControllerManager] AMP->MPC: arm return or stabilization timed out, staying in AMP");
+        clearPendingAmpFamilyExitLocked(true);
+        return true;
+      }
+      if (pending_direct_mpc_exit_ &&
+          (!family->directMpcExitIntentStillSafe(returning_arm) || outer_blend_active ||
+           !family->canSwitchToMpc() || !ampMpcSampleFreshLocked() ||
+           (!returning_arm && !amp_mpc_stationary_)))
+      {
+        ROS_WARN("[RLControllerManager] AMP->MPC: exit conditions changed, cancelling switch");
         clearPendingAmpFamilyExitLocked(true);
         pending_mpc_switch_ = false;
         return true;
       }
+      // 收臂会短暂扰动躯干，等待原有站稳条件重新满足，未站稳不允许交接。
+      if (returning_arm && !amp_mpc_stationary_) return true;
       if (pending_amp_family_exit_ && !pending_mpc_switch_ && !outer_blend_active &&
           pending_amp_family_exit_source_name_ == current_controller_name_ &&
-          family->familyExitReady())
+          family->familyExitReady(returning_arm))
       {
         // switchController preserves the request if a legacy outer gate or
         // arm return still blocks it; clear only after an actual activation.
@@ -202,11 +246,11 @@ namespace humanoid_controller
     return false;
   }
 
-  bool RLControllerManager::notifyAmpFamilyExternalControlLocked()
+  bool RLControllerManager::notifyAmpFamilyExternalControlLocked(bool waist)
   {
     if (auto* family = currentAmpFamilyLocked())
     {
-      family->notifyExternalControl();
+      family->notifyExternalControl(waist);
       return true;
     }
     return false;
@@ -235,13 +279,17 @@ namespace humanoid_controller
     }
   }
 
-  bool RLControllerManager::ampMpcStationarySampleReadyLocked() const
+  bool RLControllerManager::ampMpcSampleFreshLocked() const
   {
     // sensor_time is an open-loop 1 ms integrator and drifts away from ros::Time.
     // A changed stamp refreshes the wall clock, so this still rejects a frozen sample.
-    const bool fresh = !amp_mpc_sensor_stamp_.isZero() && !amp_mpc_sample_wall_time_.isZero() &&
+    return !amp_mpc_sensor_stamp_.isZero() && !amp_mpc_sample_wall_time_.isZero() &&
         (ros::WallTime::now() - amp_mpc_sample_wall_time_).toSec() <= 0.1;
-    return fresh && amp_mpc_stationary_;
+  }
+
+  bool RLControllerManager::ampMpcStationarySampleReadyLocked() const
+  {
+    return ampMpcSampleFreshLocked() && amp_mpc_stationary_;
   }
 
   bool RLControllerManager::directMpcManipulateEntryReadyLocked() const
