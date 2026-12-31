@@ -110,13 +110,9 @@ public:
     // ========== 需要时间戳校验的接口 ==========
     // 传感器数据
     bool getRealtimeSensorData(SensorData& out) const;
-    bool getDaggerSensorData(SensorData& out) const;
     
     // 里程计数据 [x, y, yaw, vx, vy, vyaw]
     bool getRealtimeOdomData(vector6_t& out) const;
-    // 最近一帧 /odom。steady_age_sec 用单调钟，系统对时不会把它算成断流或新鲜数据。
-    // 从未收到时返回 false，steady_age_sec 置为很大的数。
-    bool getLatestOdom(vector6_t& out, ros::Time& header_stamp, double& steady_age_sec) const;
     void setOdomReset(void) {is_odom_reset_ = true; }  // 设置里程计重置标志位
     
     // 基座位姿 [x, y, z, qw, qx, qy, qz]
@@ -139,7 +135,7 @@ public:
     vector_t getHeadExternalControlState();
 
     // 带 disable 保护的关节轨迹读取 helper
-    ArmJointTrajectory getJointTrajectoryWithDisableGuard(const TimestampedData<ArmJointTrajectory>& storage, ros::Time* receivedAt = nullptr) const;
+    ArmJointTrajectory getJointTrajectoryWithDisableGuard(const TimestampedData<ArmJointTrajectory>& storage) const;
 
     // 计算头部控制扭矩（内部获取传感器数据）
     vector_t computeHeadControl(const vector_t& target_pos) const;
@@ -149,9 +145,7 @@ public:
     void resetVrTorsoPose();  // 重置VR躯干姿态为单位姿态
     
     // 手臂轨迹
-    ArmJointTrajectory getArmExternalControlState(ros::Time* receivedAt = nullptr) const;
-    // 手臂轨迹接收时间戳（用于 WBC 处理延迟测量）
-    ros::Time getArmExternalControlStateTimestamp() const;
+    ArmJointTrajectory getArmExternalControlState() const;
 
     // 下肢轨迹
     ArmJointTrajectory getLegExternalControlState() const;
@@ -303,9 +297,6 @@ private:
     // 2. 位置和速度命令（高优先级）
     mutable std::mutex motion_mutex_;
     TimestampedData<vector6_t> odom_data_;        // 里程计
-    ros::Time odom_header_stamp_;                 // /odom header.stamp，对时跳变检测用
-    std::chrono::steady_clock::time_point odom_recv_steady_{};  // 回调到达的单调钟
-    bool odom_recv_seen_{false};
     TimestampedData<vector_t> base_link_pose_;    // 基座位姿
     TimestampedData<geometry_msgs::Twist> cmd_vel_;  // 速度命令
 
@@ -336,7 +327,6 @@ private:
     ros::Publisher arm_traj_receive_latency_ms_pub_;
     ros::Publisher arm_traj_receive_period_ms_pub_;
     ros::Publisher arm_traj_receive_stamp_period_ms_pub_;
-    ros::Publisher arm_traj_received_pub_;  // 发布实际收到的手臂轨迹（含原始时间戳），用于延迟估计
     std::chrono::steady_clock::time_point last_arm_traj_receive_wall_{};
     ros::Time last_arm_traj_header_stamp_;
     bool has_last_arm_traj_receive_wall_{false};

@@ -20,10 +20,8 @@
 #include <std_msgs/Int32.h>
 #include <std_msgs/Float32MultiArray.h>
 #include <iomanip>
-#include <array>
 #include <sstream>
 #include <cmath>
-#include <cstdlib>
 #include <algorithm>
 #include <XmlRpcValue.h>
 
@@ -37,134 +35,9 @@
 #include "motion_capture_ik/json.hpp"
 #include "motion_capture_ik/WheelIncrementalControlModule.h"
 #include "motion_capture_ik/WheelJoyStickHandler.h"
-#include "motion_capture_ik/drake_parser_compat.hpp"
 
 namespace HighlyDynamic {
 using namespace leju_utils::ros_msg_convertor;
-
-// ========================================================================================
-// Dual VR 躯干 ownership（torso_control_side）
-// ========================================================================================
-
-void WheelQuest3IkIncrementalROS::parseTorsoControlSideParam() {
-  if (torsoControlSideParsed_) {
-    return;
-  }
-  torsoControlSideParsed_ = true;
-
-  std::string sideStr("left");
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/torso_control_side", sideStr, sideStr);
-  // 兼容非私有写法（launch 中写作 /quest3/torso_control_side 时落在 /ik_ros_uni_cpp_node/quest3/...，
-  // 与上面同 key；这里额外容忍直接设置 /quest3/torso_control_side 的情况）。
-  if (sideStr == "left" && !nodeHandle_.hasParam("/ik_ros_uni_cpp_node/quest3/torso_control_side")) {
-    nodeHandle_.param("/quest3/torso_control_side", sideStr, sideStr);
-  }
-
-  if (sideStr == "left") {
-    torsoControlSide_ = TorsoControlSide::LEFT;
-  } else if (sideStr == "right") {
-    torsoControlSide_ = TorsoControlSide::RIGHT;
-  } else {
-    ROS_FATAL("[DualVR] invalid torso_control_side='%s', expected 'left' or 'right'", sideStr.c_str());
-    ros::shutdown();
-    std::exit(EXIT_FAILURE);
-  }
-
-  ROS_INFO("[DualVR] torso_control_side=%s (input_mode=%s, effective=%s)",
-           sideStr.c_str(),
-           inputMode_.c_str(),
-           isDualVrMode() ? "dual_vr" : "single_vr(ignored)");
-}
-
-bool WheelQuest3IkIncrementalROS::getTorsoOwnerHumanChestPos(Eigen::Vector3d& humanChestPos) {
-  if (!isDualVrMode()) {
-    // single_vr：保持历史路径（/robot_chest_pose -> chestPoseCallback），不改动。
-    std::lock_guard<std::mutex> lock(chestPoseMutex_);
-    if (!hasChestPose_) return false;
-    humanChestPos = latestChestPositionInRobot_;
-    return true;
-  }
-  // dual_vr：真正取 owner 侧 Quest 的 Chest（left -> A 实例，right -> B 实例）。
-  // Transformer 的可变状态只由骨骼回调在 transformerDataMutex_ 内写入，所以
-  // "实例存在 + 数据新鲜 + Chest 有效 + 位置拷贝"必须在同一把锁内一次性完成，
-  // 不能再用 chestPoseMutex_（那把锁保护的是 /robot_chest_pose 的成员，与之无关）。
-  // 另外 hasValidChestPose() 的语义是"历史上曾经收到过"，断连/丢帧不会复位，
-  // 因此由 getFreshSideChestPose 叠加按侧骨骼接收时刻的新鲜度判定，
-  // 避免 Quest 断开后一直把过期 Chest 当成有效输入。
-  return getFreshSideChestPose(torsoSideRight() ? "Right" : "Left", kChestStaleTimeoutMs, humanChestPos);
-}
-
-bool WheelQuest3IkIncrementalROS::enterOwnerChestIncrementalMode(
-    const Eigen::Vector3d& robotChestPosForPlaceholder) {
-  Eigen::Vector3d humanChestPos;
-  const bool hasValidOwnerChest = getTorsoOwnerHumanChestPos(humanChestPos);
-  // owner Chest 尚无效时用机器人当前 chest 目标做占位锚点：本帧增量为 0，
-  // 机器人 chest 保持当前目标，且不用零向量污染人体锚点。
-  chestAnchorNeedsRefresh_ = !hasValidOwnerChest;
-  incrementalController_->enterIncrementalModeChest(hasValidOwnerChest ? humanChestPos : robotChestPosForPlaceholder,
-                                                    latestPoseConstraintList_);
-  return hasValidOwnerChest;
-}
-
-bool WheelQuest3IkIncrementalROS::advanceOwnerChestIncremental() {
-  if (!incrementalController_ || !incrementalController_->isIncrementalModeChest()) {
-    // chest 增量未激活：本帧没有锚点需要推进
-    return false;
-  }
-  Eigen::Vector3d humanChestPos;
-  const bool hasValidOwnerChest = getTorsoOwnerHumanChestPos(humanChestPos);
-  if (!hasValidOwnerChest) {
-    // owner Chest 本帧无效：不推进 chest 位置增量，机器人 chest 位置/朝向参考保持上一帧值。
-    // 机械臂增量（computeIncrementalPose*）、Wheel IK 与 Drake 求解都不受这里影响。
-    chestAnchorNeedsRefresh_ = true;
-    return false;
-  }
-  if (chestAnchorNeedsRefresh_) {
-    // 首次拿到有效 Chest / 失效后恢复：用当前机器人 chest 目标重建锚点，
-    // 使本帧增量为 0，避免腰部目标跳变（复用 exit 锚点刷新机制，不新增状态机）。
-    incrementalController_->updateChestAnchorOnExit(humanChestPos, latestPoseConstraintList_);
-    chestAnchorNeedsRefresh_ = false;
-  }
-  incrementalController_->computeIncrementalChestPos(humanChestPos, true);
-  if (latestPoseConstraintList_.size() > POSE_DATA_LIST_INDEX_CHEST) {
-    latestPoseConstraintList_[POSE_DATA_LIST_INDEX_CHEST].position = incrementalController_->getLatestRobotChestPos();
-  }
-  return true;
-}
-
-Eigen::Quaterniond WheelQuest3IkIncrementalROS::getTorsoOwnerChestQuat() {
-  // 求解线程会写 latestTorsoOwnerChestQuat_，FSM 线程会读；Eigen::Quaterniond
-  // 是多分量的非原子对象，必须整份在 chestPoseMutex_ 下拷贝后再在锁外使用。
-  // 只覆盖四元数拷贝本身，锁内不做任何解算/变换。
-  std::lock_guard<std::mutex> lock(chestPoseMutex_);
-  if (!isDualVrMode()) {
-    return chestRotationQuaternion_;
-  }
-  return latestTorsoOwnerChestQuat_;
-}
-
-bool WheelQuest3IkIncrementalROS::torsoOwnerActiveNow() const {
-  if (!isDualVrMode()) return true;
-  const bool leftGrip = joyStickHandlerPtr_ ? joyStickHandlerPtr_->isLeftGrip() : false;
-  const bool rightGrip = joyStickHandlerPtr_ ? joyStickHandlerPtr_->isRightGrip() : false;
-  return torsoSideRight() ? rightGrip : leftGrip;
-}
-
-void WheelQuest3IkIncrementalROS::logDualTorsoOwnerDiagnostics(bool leftGripReady, bool rightGripReady) const {
-  ROS_INFO_THROTTLE(1.0,
-                    "[DualTorsoOwner] side=%s source=%s dual=%d Lgrip=%d Rgrip=%d Lready=%d Rready=%d "
-                    "owner_active=%d chest_pos_update=%d chest_ori_update=%d",
-                    torsoControlSide_ == TorsoControlSide::RIGHT ? "right" : "left",
-                    torsoSideRight() ? "right/Chest-B" : "left/Chest-A",
-                    isDualVrMode() ? 1 : 0,
-                    (joyStickHandlerPtr_ && joyStickHandlerPtr_->isLeftGrip()) ? 1 : 0,
-                    (joyStickHandlerPtr_ && joyStickHandlerPtr_->isRightGrip()) ? 1 : 0,
-                    leftGripReady ? 1 : 0,
-                    rightGripReady ? 1 : 0,
-                    torsoOwnerActiveNow() ? 1 : 0,
-                    drakeSolveUpdateChestPosition_ ? 1 : 0,
-                    drakeSolveUpdateChestOrientation_ ? 1 : 0);
-}
 
 bool WheelQuest3IkIncrementalROS::loadStandArmAnglesFromRosParam() {
   if (standArmAnglesLoaded_) {
@@ -196,7 +69,6 @@ bool WheelQuest3IkIncrementalROS::loadStandArmAnglesFromRosParam() {
 }
 
 void WheelQuest3IkIncrementalROS::activateController() {
-  if (daggerCandidateOnly_) return;
   if (controllerActivated_.load()) return;
 
   if (!changeMobileCtrlModeClient_.exists()) return;
@@ -215,7 +87,6 @@ void WheelQuest3IkIncrementalROS::activateController() {
 }
 
 void WheelQuest3IkIncrementalROS::deactivateController() {
-  if (daggerCandidateOnly_) return;
   if (!controllerActivated_.load()) return;
   if (!changeMobileCtrlModeClient_.exists()) return;
   if (!changeArmCtrlModeClient_.exists()) return;
@@ -238,7 +109,6 @@ void WheelQuest3IkIncrementalROS::deactivateController() {
 }
 
 void WheelQuest3IkIncrementalROS::armModeCallback(const std_msgs::Int32::ConstPtr& msg) {
-  if (daggerCandidateOnly_) return;
   // print arm mode callback
   ROS_INFO("[WheelQuest3IkIncrementalROS] Arm mode callback: %d", msg->data);
   int newMode = msg->data;
@@ -254,9 +124,6 @@ void WheelQuest3IkIncrementalROS::armModeCallback(const std_msgs::Int32::ConstPt
     if ((oldMode == 0 || oldMode == 1) && newMode == 2) {
       std::lock_guard<std::mutex> lock(mode2EnterTimeMutex_);
       mode2EnterTime_ = ros::Time::now();
-      reseedPublishedArmSmoother_.store(true);
-      // X+B 固定期间 TUI 可能已改躯干：恢复跟随时必须按当前 FK 重锚映射。
-      pendingResumeUpperBodyReanchor_.store(true);
       ROS_INFO("[WheelQuest3IkIncrementalROS] Mode 2 entered at time: %.3f, timeout duration: %.1f seconds",
                mode2EnterTime_.toSec(),
                MODE_2_TIMEOUT_DURATION);
@@ -264,7 +131,6 @@ void WheelQuest3IkIncrementalROS::armModeCallback(const std_msgs::Int32::ConstPt
         ROS_ERROR("[WheelQuest3IkIncrementalROS] Failed to enable SHM on mode 2 enter");
       }
     } else if (oldMode == 2 && newMode != 2) {
-      reseedPublishedArmSmoother_.store(true);
       if (!arm_traj_writer_.setTransport(Request::TRANSPORT_NONE)) {
         ROS_ERROR("[WheelQuest3IkIncrementalROS] Failed to disable SHM on mode 2 exit");
       }
@@ -272,19 +138,6 @@ void WheelQuest3IkIncrementalROS::armModeCallback(const std_msgs::Int32::ConstPt
   } else {
     armControlMode_.store(newMode);
   }
-}
-
-bool WheelQuest3IkIncrementalROS::setLockKneeLegCallback(std_srvs::SetBool::Request& req,
-                                                         std_srvs::SetBool::Response& res) {
-  lockKneeLegEnabled_.store(req.data);
-  // 同步写 param，保证 rosparam get 与 service 调用结果一致
-  ros::param::set("/ik_ros_uni_cpp_node/quest3/lock_knee_leg", req.data);
-  res.success = true;
-  res.message = req.data ? "Knee/leg joints LOCKED (waist_pitch/waist_yaw remain free)"
-                         : "Knee/leg joints UNLOCKED (all 4 lower-body joints follow VR)";
-  ROS_INFO("[WheelQuest3IkIncrementalROS] lock_knee_leg -> %s (via /quest3/set_lock_knee_leg)",
-           req.data ? "true" : "false");
-  return true;
 }
 
 void WheelQuest3IkIncrementalROS::updateLeftConstraintList(const Eigen::Vector3d& leftHandPos,
@@ -300,7 +153,7 @@ void WheelQuest3IkIncrementalROS::updateLeftConstraintList(const Eigen::Vector3d
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_LINK6].position = leftLink6Position_;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_VIRTUAL_THUMB].position = leftVirtualThumbPosition_;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_CHEST].rotation_matrix =
-      (chestIncrementalUpdateEnabled_ ? getTorsoOwnerChestQuat() : getRobotChestQuatRef()).toRotationMatrix();
+      (chestIncrementalUpdateEnabled_ ? chestRotationQuaternion_ : getRobotChestQuatRef()).toRotationMatrix();
 }
 
 void WheelQuest3IkIncrementalROS::updateRightConstraintList(const Eigen::Vector3d& rightHandPos,
@@ -315,7 +168,7 @@ void WheelQuest3IkIncrementalROS::updateRightConstraintList(const Eigen::Vector3
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_LINK6].position = rightLink6Position_;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_VIRTUAL_THUMB].position = rightVirtualThumbPosition_;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_CHEST].rotation_matrix =
-      (chestIncrementalUpdateEnabled_ ? getTorsoOwnerChestQuat() : getRobotChestQuatRef()).toRotationMatrix();
+      (chestIncrementalUpdateEnabled_ ? chestRotationQuaternion_ : getRobotChestQuatRef()).toRotationMatrix();
 }
 
 Eigen::Quaterniond WheelQuest3IkIncrementalROS::getRobotChestQuatRef() const {
@@ -344,11 +197,6 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
     ROS_ERROR("[WheelQuest3IkIncrementalROS] chestElbowHandPointOptSolverPtr_ is not initialized");
     return false;
   }
-  applyElbowSafetyClearance();
-  latestLeftElbowTrackingActivation_ =
-      std::clamp(input.leftElbowTrackingActivation, 0.0, 1.0);
-  latestRightElbowTrackingActivation_ =
-      std::clamp(input.rightElbowTrackingActivation, 0.0, 1.0);
   bool chestIncrementalUpdateEnabled =
       chestIncrementalUpdateEnabled_ && (lastLeftGripPressed_ || lastRightGripPressed_);
   const bool bothGripsReleased = !lastLeftGripPressed_ && !lastRightGripPressed_;
@@ -358,8 +206,8 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
     mode2EnterTime = mode2EnterTime_;
   }
   const bool isInMode2Warmup =
-      !daggerCandidateOnly_ && (armControlMode_ == 2) && !mode2EnterTime.isZero() && ((ros::Time::now() - mode2EnterTime).toSec() <= 2.0);
-  const bool freezeHeightEnabled = !daggerCandidateOnly_ && !isInMode2Warmup && bothGripsReleased && !chestIncrementalUpdateEnabled;
+      (armControlMode_ == 2) && !mode2EnterTime.isZero() && ((ros::Time::now() - mode2EnterTime).toSec() <= 2.0);
+  const bool freezeHeightEnabled = !isInMode2Warmup && bothGripsReleased && !chestIncrementalUpdateEnabled;
 
   Eigen::Vector3d chestPosRef = input.chestPosRef;
   Eigen::Quaterniond chestQuatRef = input.chestQuatRef;
@@ -411,9 +259,8 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
   Eigen::Vector3d rightShoulderPosRel =
       hasLatestRightShoulderFk_ ? (latestRightShoulderFkPos_ - offset) : (robotRightFixedShoulderPos_ - offset);
 
-  // 总开关只改变躯干跟随权限，不改变手臂可达域和肘部投影规则。
-  // 两侧始终使用同一肩部 FK 参考，避免关闭时突然裁剪、开启时又恢复原始手部目标。
-  remapUpperBodyRefPoints(chestPos,
+  if (!chestIncrementalUpdateEnabled_) {
+    remapUpperBodyRefPoints(chestPos,
                             chestQuatRef,
                             leftShoulderPosRel,
                             rightShoulderPosRel,
@@ -421,15 +268,7 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
                             rightHandRefRel,
                             leftElbowRefRel,
                             rightElbowRefRel);
-  auto activeBounds = chestElbowHandBoundsConfig_;
-  if (chestIncrementalUpdateEnabled && !isInMode2Warmup) {
-    // VR uses a tighter height limit. Preserve the frozen robot height when
-    // TUI has already raised it above that limit, without allowing further rise.
-    // Do not use live FK here: doing so would move the cap upwards every cycle.
-    activeBounds.chestUb.z() = std::min(activeBounds.chestUb.z(),
-                                      std::max(vrChestUpperBoundZ_, frozenRobotChestPos_.z()));
   }
-  chestElbowHandPointOptSolverPtr_->setBounds(activeBounds);
   const DrakeChestElbowHandSolution sol =
       chestElbowHandPointOptSolverPtr_->solve(chestPos,
                                               chestQuatRef,
@@ -438,13 +277,8 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
                                               rightElbowRefRel,  // rightElbowRef - offset,
                                               rightHandRefRel,   // rightHandRef - offset;
                                               drakeSolveUpdateChestOrientation_,
-                                              drakeSolveUpdateChestPosition_,
-                                              resetJointToDefaultWheel_ || !justEnteredMode2_,
-                                              input.leftElbowTrackingActivation,
-                                              input.rightElbowTrackingActivation,
-                                               daggerCandidateOnly_);
+                                              drakeSolveUpdateChestPosition_);
   recordTimestamp("chestElbowHandPointOptSolverPtr_->solveFinish", loopSyncCount_);
-  if (daggerCandidateOnly_ && !sol.success) return false;
   const bool freezeFeedAfterOpt =
       !isInMode2Warmup && bothGripsReleased && !chestIncrementalUpdateEnabled && sol.success;
   {
@@ -522,12 +356,6 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_HAND].position = rightHandOut;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_HAND].rotation_matrix = rightHandQuat.toRotationMatrix();
 
-  if (daggerCandidateOnly_) {
-    latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_LINK6].position = leftHandOut;
-    latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_LINK6].position = rightHandOut;
-    latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_END_EFFECTOR].position = leftEndEffectorPosition_;
-    latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_END_EFFECTOR].position = rightEndEffectorPosition_;
-  } else {
   leftLink6Position_ = leftHandOut;
   rightLink6Position_ = rightHandOut;
   leftEndEffectorPosition_ = leftLink6Position_ + (leftHandQuat * leftEE2Link6Offset_);
@@ -542,7 +370,6 @@ bool WheelQuest3IkIncrementalROS::updateWholeBodyConstraintList(const WholeBodyR
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_VIRTUAL_THUMB].position = leftVirtualThumbPosition_;
   latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_VIRTUAL_THUMB].position = rightVirtualThumbPosition_;
 
-  }
   return true;
 }
 
@@ -646,7 +473,6 @@ void WheelQuest3IkIncrementalROS::forceActivateAllArmCtrlMode() {
 }
 
 bool WheelQuest3IkIncrementalROS::setLbArmQuickMode(int quickMode) {
-  if (daggerCandidateOnly_) return false;
   // 设置轮臂快速模式服务调用函数
   // 参数：quickMode - 快速模式类型：0-关闭, 1-下肢快, 2-上肢快, 3-上下肢快
   // 返回：成功返回true，失败返回false
@@ -695,7 +521,6 @@ bool WheelQuest3IkIncrementalROS::setLbArmQuickMode(int quickMode) {
 }
 
 bool WheelQuest3IkIncrementalROS::setControlMode(int targetMode) {
-  if (daggerCandidateOnly_) return false;
   // 设置移动机械臂控制模式服务调用函数（对应lb_ctrl_api.set_control_mode）
   // 参数：targetMode - 控制模式：0-NoControl, 1-ArmOnly, 2-BaseOnly, 3-BaseArm, 4-ArmEeOnly
   // 返回：成功返回true，失败返回false
@@ -754,108 +579,8 @@ bool WheelQuest3IkIncrementalROS::setControlMode(int targetMode) {
   }
 }
 
-bool WheelQuest3IkIncrementalROS::copyChestPositionFreezeAnchor(Eigen::Vector3d& anchor) {
-  std::lock_guard<std::mutex> lock(chestPositionFreezeMutex_);
-  if (!chestPositionFreezeActive_ || !chestPositionFreezeAnchor_.allFinite()) {
-    return false;
-  }
-  anchor = chestPositionFreezeAnchor_;
-  return true;
-}
-
-void WheelQuest3IkIncrementalROS::updateChestPositionFreezeState(bool freezeRequested) {
-  bool freezeActive = false;
-  {
-    std::lock_guard<std::mutex> lock(chestPositionFreezeMutex_);
-    freezeActive = chestPositionFreezeActive_;
-  }
-  if (freezeRequested == freezeActive) {
-    return;
-  }
-
-  if (!freezeRequested) {
-    {
-      std::lock_guard<std::mutex> lock(chestPositionFreezeMutex_);
-      chestPositionFreezeActive_ = false;
-      chestPositionFreezeAnchor_.setZero();
-    }
-    ROS_INFO("[WheelQuest3IkIncrementalROS] Chest position follow enabled: released q0-q2 freeze");
-    return;
-  }
-
-  // Capture the q0/knee, q1/leg and q2/waist_pitch snapshot once at the
-  // position-follow falling edge.  Prefer the coherent joint vector used for
-  // Drake FK; fall back to the latest measured lower-body joints, then to the
-  // last whole-body IK lower-body command.
-  Eigen::Vector3d anchor = Eigen::Vector3d::Zero();
-  bool hasAnchor = false;
-  {
-    std::lock_guard<std::mutex> jointLock(jointStateMutex_);
-    if (filterJointDataForDrakeFK_.size() == drakeJointStateSize_ &&
-        filterJointDataForDrakeFK_.size() >= 3 && filterJointDataForDrakeFK_.allFinite() &&
-        hasDrakeFkJointMeasurement_) {
-      anchor = filterJointDataForDrakeFK_.head<3>();
-      hasAnchor = true;
-    } else if (latest_lb_q_.size() == 4 && latest_lb_q_.allFinite()) {
-      anchor = latest_lb_q_.head<3>();
-      hasAnchor = true;
-    }
-  }
-  if (!hasAnchor) {
-    std::lock_guard<std::mutex> ikLock(ikResultMutex_);
-    if (ikLowerBodyJointCommand_.size() == 4 && ikLowerBodyJointCommand_.allFinite()) {
-      anchor = ikLowerBodyJointCommand_.head<3>();
-      hasAnchor = true;
-    }
-  }
-  if (!hasAnchor || !anchor.allFinite()) {
-    ROS_ERROR_THROTTLE(1.0,
-                       "[WheelQuest3IkIncrementalROS] Cannot freeze chest position: no finite q0-q2 source");
-    return;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(chestPositionFreezeMutex_);
-    chestPositionFreezeAnchor_ = anchor;
-    chestPositionFreezeActive_ = true;
-  }
-  ROS_INFO("[WheelQuest3IkIncrementalROS] Chest position follow disabled: froze q0-q2 at "
-           "[%.3f, %.3f, %.3f] deg",
-           anchor(0) * 180.0 / M_PI,
-           anchor(1) * 180.0 / M_PI,
-           anchor(2) * 180.0 / M_PI);
-}
-
 void WheelQuest3IkIncrementalROS::reset() {
-  candidateSensorStateInitialized_ = false;
-  if (daggerCandidateOnly_) {
-    std::lock_guard<std::mutex> lock(jointStateMutex_);
-    candidateLeftAnchorReady_ = candidateRightAnchorReady_ = false;
-    candidateLeftIkReady_ = candidateRightIkReady_ = false;
-    candidateLeftPublishActive_ = candidateRightPublishActive_ = false;
-    ++candidateLeftGripGeneration_;
-    ++candidateRightGripGeneration_;
-  }
-  {
-    std::lock_guard<std::mutex> commandLock(lbLegCommandMutex_);
-    lbLegMasterPublishEnabled_ = chestIncrementalUpdateEnabled_;
-    lowerBodyMasterFreezeActive_ = !chestIncrementalUpdateEnabled_ && hasPublishedLbCommand_;
-    lowerBodyMasterFreezeAnchor_ = lastPublishedLbCommand_;
-  }
   // 持续重置各类状态，确保进入系统时正常
-  // chest 人体锚点需要重建：下次推进 chest 增量前先按当时的人体 Chest 复位锚点
-  chestAnchorNeedsRefresh_ = true;
-  // owner Chest 朝向的有效性/恢复锚点状态：回到"启动首帧"语义（不触发恢复偏移，
-  // 首次有效时仍按原来的绝对跟随），避免把上一段 mode 2 的恢复基准带入下一次。
-  torsoOwnerChestFreshThisCycle_ = true;
-  torsoOwnerChestFreshPrevCycle_ = true;
-  torsoOwnerChestQuatRecoveryOffset_.setIdentity();
-  // 清除 chest 位置快照冻结状态；位置跟随再次关闭时在 solve 循环里重新捕获
-  {
-    std::lock_guard<std::mutex> lock(chestPositionFreezeMutex_);
-    chestPositionFreezeActive_ = false;
-    chestPositionFreezeAnchor_.setZero();
-  }
   // 重置左右手状态管理：maintain为false，instant为false
   if (leftHandSmoother_) {
     leftHandSmoother_->reset();
@@ -871,16 +596,6 @@ void WheelQuest3IkIncrementalROS::reset() {
   if (incrementalController_) {
     incrementalController_->reset();
   }
-  if (leftNaturalElbowGuide_) {
-    leftNaturalElbowGuide_->reset();
-  }
-  if (rightNaturalElbowGuide_) {
-    rightNaturalElbowGuide_->reset();
-  }
-  latestHumanLeftArmPoseValid_ = false;
-  latestHumanRightArmPoseValid_ = false;
-  latestLeftElbowTrackingActivation_ = 1.0;
-  latestRightElbowTrackingActivation_ = 1.0;
   // 重置 grip 状态跟踪变量，避免系统重置后出现错误的上升沿检测
   lastLeftGripPressed_ = false;
   lastRightGripPressed_ = false;
@@ -888,53 +603,12 @@ void WheelQuest3IkIncrementalROS::reset() {
   hasRightHandPoseInChest_ = false;
   hasLeftElbowPosInChest_ = false;
   hasRightElbowPosInChest_ = false;
-  hasLeftActiveChestAnchor_ = false;
-  hasRightActiveChestAnchor_ = false;
-  resetLivePathElbowFade(true);
-  resetLivePathElbowFade(false);
   leftHandPosInChest_.setZero();
   rightHandPosInChest_.setZero();
   leftElbowPosInChest_.setZero();
   rightElbowPosInChest_.setZero();
   leftHandQuatInChest_.setIdentity();
   rightHandQuatInChest_.setIdentity();
-  leftActiveChestAnchorPos_.setZero();
-  rightActiveChestAnchorPos_.setZero();
-  leftActiveChestAnchorQuat_.setIdentity();
-  rightActiveChestAnchorQuat_.setIdentity();
-  // mode 1/2 切换时不能携带上一次增量模式的 grip 过渡状态。
-  // 否则重新进入 mode 2 后，旧的释放快照会覆盖 mode 2 初始化的默认手部位置，
-  // 使按下 grip 时手臂直接跳回上一次模式中的目标位置。
-  leftGripTransferPending_ = false;
-  rightGripTransferPending_ = false;
-  leftGripOrientationHoldFrames_ = 0;
-  rightGripOrientationHoldFrames_ = 0;
-  leftGripTransferLockFrames_ = 0;
-  rightGripTransferLockFrames_ = 0;
-  leftGripTransferAccepted_ = false;
-  rightGripTransferAccepted_ = false;
-  hasPreviousLeftGripQuat_ = false;
-  hasPreviousRightGripQuat_ = false;
-  previousLeftGripQuat_.setIdentity();
-  previousRightGripQuat_.setIdentity();
-  hasLeftGripReleaseSnapshot_ = false;
-  hasRightGripReleaseSnapshot_ = false;
-  leftGripReleaseHandPos_.setZero();
-  rightGripReleaseHandPos_.setZero();
-  leftGripReleaseElbowPos_.setZero();
-  rightGripReleaseElbowPos_.setZero();
-  leftGripReleaseHandQuat_.setIdentity();
-  rightGripReleaseHandQuat_.setIdentity();
-
-  // 这些值会参与未激活手臂和躯干的冻结约束，也必须回到默认参考，
-  // 避免 mode 1 中的躯干位置/高度被带入下一次 mode 2。
-  frozenRobotChestPos_ = robotFixedWaistYawPos_;
-  frozenChestQuat_.setIdentity();
-  chestFollowRecoveryOffset_.setIdentity();
-  frozenLeftHandHeightOffset_ = 0.0;
-  frozenRightHandHeightOffset_ = 0.0;
-  frozenLeftElbowHeightOffset_ = 0.0;
-  frozenRightElbowHeightOffset_ = 0.0;
   // 重置 grip 超时机制状态
   {
     std::lock_guard<std::mutex> lock(leftGripTimeMutex_);
@@ -971,8 +645,6 @@ void WheelQuest3IkIncrementalROS::reset() {
   }
   frozenLbJointCommand_ = Eigen::VectorXd::Zero(4);
   hasLbJointCommandFrozen_ = false;
-  lbFreezeRuckigResetPending_.store(false, std::memory_order_relaxed);
-  lbGripResumePending_.store(false, std::memory_order_relaxed);
   // 重置pose约束列表，使用默认手部位置初始化，确保进入增量模式时能正确初始化到默认位置
   latestPoseConstraintList_.resize(POSE_DATA_LIST_SIZE_PLUS, PoseData());
   Eigen::Quaterniond defaultHandQuat = Eigen::Quaterniond::Identity();
@@ -1010,7 +682,6 @@ void WheelQuest3IkIncrementalROS::reset() {
     if (lbJointRuckigFilterPtr_ && lb_q_.size() == 4) {
       lbJointRuckigFilterPtr_->reset(lb_q_);
     }
-    lbGripHandoff_.active = false;
   }
   {
     std::lock_guard<std::mutex> lock(lbLegMoveTimeMutex_);
@@ -1087,474 +758,6 @@ void WheelQuest3IkIncrementalROS::initializeFilter(std::unique_ptr<ocs2::mobile_
   }
 }
 
-void WheelQuest3IkIncrementalROS::daggerWaistConfigCallback(const std_msgs::String::ConstPtr& msg) {
-  try {
-    const auto packet = nlohmann::json::parse(msg->data);
-    DaggerWaistConfig config;
-    config.session = packet.at("session").get<std::string>();
-    config.whichArm = packet.at("which_arm").get<std::string>();
-    config.maxSpeed = packet.at("max_speed").get<double>();
-    config.actionTimeout = packet.at("action_timeout").get<double>();
-    config.signalTimeout = packet.at("signal_timeout").get<double>();
-    if (packet.at("schema_version") != 1 || config.session.empty() ||
-        (config.whichArm != "left" && config.whichArm != "right" && config.whichArm != "both") ||
-        !std::isfinite(config.maxSpeed) || config.maxSpeed <= 0. ||
-        !std::isfinite(config.actionTimeout) || config.actionTimeout <= 0. ||
-        !std::isfinite(config.signalTimeout) || config.signalTimeout <= 0.) {
-      throw std::invalid_argument("invalid waist configuration");
-    }
-    for (const auto* key : {"lower", "upper", "lock_mask", "lock_position"}) {
-      if (!packet.at(key).is_array() || packet.at(key).size() != 4) {
-        throw std::invalid_argument("waist configuration requires four joints");
-      }
-    }
-    for (int i = 0; i < 4; ++i) {
-      config.lower[i] = packet.at("lower").at(i).get<double>();
-      config.upper[i] = packet.at("upper").at(i).get<double>();
-      const double locked = packet.at("lock_position").at(i).get<double>();
-      if (!std::isfinite(config.lower[i]) || !std::isfinite(config.upper[i]) ||
-          config.lower[i] >= config.upper[i] || !std::isfinite(locked)) {
-        throw std::invalid_argument("invalid waist limits/lock position");
-      }
-      if (packet.at("lock_mask").at(i).get<bool>()) {
-        if (locked < config.lower[i] || locked > config.upper[i]) {
-          throw std::invalid_argument("locked waist position is outside limits");
-        }
-        config.lower[i] = config.upper[i] = locked;
-      }
-    }
-    std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-    if (config.session == daggerWaistConfig_.session) return;
-    daggerWaistConfig_ = config;
-    ++daggerWaistInputEpoch_;
-    daggerWaistCandidate_["config_session"] = config.session;
-    daggerWaistCandidate_["ready"] = false;
-    daggerWaistCandidate_["requested"] = false;
-    ROS_INFO("[WheelQuest3IkIncrementalROS] DAgger waist configuration: %s, max_speed=%.3f rad/s",
-             config.whichArm.c_str(), config.maxSpeed);
-  } catch (const std::exception& error) {
-    ROS_WARN_THROTTLE(1.0, "Invalid DAgger waist configuration: %s", error.what());
-  }
-}
-
-bool WheelQuest3IkIncrementalROS::daggerWaistRequestedLocked(const ros::Time& now) const {
-  const auto& config = daggerWaistConfig_;
-  const auto fresh = [&](const ros::Time& stamp) {
-    const double age = (now - stamp).toSec();
-    return !stamp.isZero() && age >= -0.05 && age <= config.signalTimeout;
-  };
-  return !config.session.empty() &&
-      ((config.whichArm != "right" && daggerWaistLeftGrip_ && fresh(daggerWaistLeftStamp_)) ||
-       (config.whichArm != "left" && daggerWaistRightGrip_ && fresh(daggerWaistRightStamp_)));
-}
-
-void WheelQuest3IkIncrementalROS::updateDaggerWaistGrip(bool left, bool requested) {
-  std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-  const auto now = ros::Time::now();
-  const bool previous = daggerWaistRequestedLocked(now);
-  (left ? daggerWaistLeftGrip_ : daggerWaistRightGrip_) = requested;
-  (left ? daggerWaistLeftStamp_ : daggerWaistRightStamp_) = now;
-  if (previous != daggerWaistRequestedLocked(now)) ++daggerWaistInputEpoch_;
-}
-
-void WheelQuest3IkIncrementalROS::daggerBodyPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
-  std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-  // Ignore queued frames; readiness is tied to the source stamp, not receipt time.
-  if (msg->header.stamp > daggerBodyPose_.header.stamp) daggerBodyPose_ = *msg;
-}
-
-nlohmann::json WheelQuest3IkIncrementalROS::daggerWaistMetadata() {
-  std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-  auto result = daggerWaistCandidate_;
-  const auto now = ros::Time::now();
-  result["requested"] = daggerWaistRequestedLocked(now);
-  const double age = now.toSec() - result.at("stamp_ns").get<uint64_t>() / 1e9;
-  if (!result.at("requested").get<bool>() || daggerWaistInputEpoch_ != daggerWaistEpoch_ ||
-      age < -0.05 || age > daggerWaistConfig_.actionTimeout) result["ready"] = false;
-  return result;
-}
-
-void WheelQuest3IkIncrementalROS::updateDaggerWaistCandidate() {
-  DaggerWaistConfig config;
-  geometry_msgs::PoseStamped body;
-  uint64_t epoch;
-  bool requested;
-  const auto now = ros::Time::now();
-  {
-    std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-    config = daggerWaistConfig_;
-    body = daggerBodyPose_;
-    epoch = daggerWaistInputEpoch_;
-    requested = daggerWaistRequestedLocked(now);
-  }
-  Eigen::VectorXd measured;
-  ros::Time sensorStamp;
-  if (requested && drakeJointStateSize_ == 18) {
-    std::lock_guard<std::mutex> lock(sensorDataRawMutex_);
-    if (sensorDataRaw_ && sensorDataRaw_->joint_data.joint_q.size() >= 18) {
-      measured = Eigen::Map<const Eigen::VectorXd>(sensorDataRaw_->joint_data.joint_q.data(), 18);
-      sensorStamp = sensorDataRaw_->header.stamp;
-    }
-  }
-  const auto fresh = [&](const ros::Time& stamp) {
-    const double age = (now - stamp).toSec();
-    return !stamp.isZero() && age >= -0.05 && age <= config.actionTimeout;
-  };
-  const auto& p = body.pose.position;
-  const auto& q = body.pose.orientation;
-  const Eigen::Vector3d position(p.x, p.y, p.z);
-  Eigen::Quaterniond quaternion(q.w, q.x, q.y, q.z);
-  bool ready = requested && measured.size() == 18 && measured.allFinite() &&
-      fresh(sensorStamp) && fresh(body.header.stamp) && position.allFinite() &&
-      quaternion.coeffs().allFinite() && quaternion.norm() > 1e-8;
-  if (!ready || epoch != daggerWaistEpoch_) daggerWaistAnchored_ = false;
-  if (ready) {
-    quaternion.normalize();
-    const Eigen::Vector3d forward = quaternion * Eigen::Vector3d::UnitZ();
-    const double pitch = std::atan2(-forward.z(), std::hypot(forward.x(), forward.y()));
-    const double yaw = std::atan2(forward.y(), forward.x());
-    const double elapsed = (body.header.stamp - daggerWaistPoseStamp_).toSec();
-    if (!daggerWaistAnchored_ || elapsed > config.actionTimeout || elapsed < 0.) {
-      daggerWaistTarget_ = measured.head(4);
-      {
-        std::lock_guard<std::mutex> ikLock(oneStageIkMutex_);
-        daggerWaistRobotPosition_ = oneStageIkEndEffectorPtr_->FK(measured, "waist_yaw_link").first;
-      }
-      daggerWaistRobotPitch_ = measured.head(3).sum();
-      daggerWaistRobotYaw_ = measured[3];
-      daggerWaistOperatorPosition_ = position;
-      daggerWaistHeading_ = Eigen::Vector3d(std::cos(yaw), std::sin(yaw), 0.);
-      daggerWaistAnchorPitch_ = pitch;
-      daggerWaistPreviousYaw_ = yaw;
-      daggerWaistRelativeYaw_ = 0.;
-      daggerWaistAnchored_ = true;
-      ++daggerWaistGeneration_;
-    } else if (elapsed > 0.) {
-      const double deltaYaw = yaw - daggerWaistPreviousYaw_;
-      daggerWaistRelativeYaw_ += std::atan2(std::sin(deltaYaw), std::cos(deltaYaw));
-      daggerWaistPreviousYaw_ = yaw;
-      const Eigen::Vector3d displacement = position - daggerWaistOperatorPosition_;
-      Eigen::Vector3d targetPosition = daggerWaistRobotPosition_;
-      targetPosition.x() += .6 * std::clamp(displacement.dot(daggerWaistHeading_), -.15, .5);
-      targetPosition.z() += std::clamp(displacement.z(), -.2, .3);
-      const double targetPitch = daggerWaistRobotPitch_ +
-          std::clamp(pitch - daggerWaistAnchorPitch_, -M_PI / 12., M_PI / 6.);
-      const double targetYaw = std::clamp(daggerWaistRobotYaw_ + daggerWaistRelativeYaw_, -M_PI / 4., M_PI / 4.);
-      measured.head(4) = daggerWaistTarget_;
-      Eigen::Vector4d desired;
-      {
-        std::lock_guard<std::mutex> ikLock(oneStageIkMutex_);
-        ready = oneStageIkEndEffectorPtr_->solveDaggerWaistCandidate(
-            targetPosition, targetPitch, targetYaw, measured, config.lower, config.upper, desired);
-      }
-      if (ready) {
-        const double delta = config.maxSpeed * std::min(elapsed, .05);
-        daggerWaistTarget_ += (desired - daggerWaistTarget_).cwiseMax(-delta).cwiseMin(delta);
-      } else {
-        daggerWaistAnchored_ = false;
-        ROS_WARN_THROTTLE(1.0, "DAgger waist IK did not converge; candidate marked unready");
-      }
-    }
-    daggerWaistPoseStamp_ = body.header.stamp;
-  }
-  {
-    std::lock_guard<std::mutex> lock(daggerWaistMutex_);
-    if (epoch != daggerWaistInputEpoch_) return;  // Grip/config changed during IK.
-    daggerWaistEpoch_ = epoch;
-    daggerWaistCandidate_ = {{"config_session", config.session}, {"requested", requested},
-        {"ready", ready}, {"generation", daggerWaistGeneration_},
-        {"stamp_ns", ready ? std::min(body.header.stamp, sensorStamp).toNSec() : uint64_t(0)},
-        {"position", std::vector<double>(daggerWaistTarget_.data(), daggerWaistTarget_.data() + 4)}};
-  }
-}
-
-void WheelQuest3IkIncrementalROS::syncDaggerTorsoReference() {
-  if (!daggerCandidateOnly_ || !hasLatestWaistYawFk_ ||
-      !hasLatestLeftShoulderFk_ || !hasLatestRightShoulderFk_) {
-    return;
-  }
-  if (latestPoseConstraintList_.size() < POSE_DATA_LIST_SIZE_PLUS) {
-    latestPoseConstraintList_.resize(POSE_DATA_LIST_SIZE_PLUS, PoseData());
-  }
-  frozenRobotChestPos_ = latestWaistYawFkPos_;
-  frozenChestQuat_ = getRobotChestQuatRef();
-  latestPoseConstraintList_[POSE_DATA_LIST_INDEX_CHEST].position = frozenRobotChestPos_;
-  latestPoseConstraintList_[POSE_DATA_LIST_INDEX_CHEST].rotation_matrix = frozenChestQuat_.toRotationMatrix();
-  latestPoseConstraintList_[POSE_DATA_LIST_INDEX_LEFT_SHOULDER].position = latestLeftShoulderFkPos_;
-  latestPoseConstraintList_[POSE_DATA_LIST_INDEX_RIGHT_SHOULDER].position = latestRightShoulderFkPos_;
-}
-
-bool WheelQuest3IkIncrementalROS::syncDaggerArmStateLocked(
-    const Eigen::VectorXd& measuredArms, bool isLeft) {
-  const int first = isLeft ? 0 : 7;
-  if (measuredArms.size() != 14 || !measuredArms.allFinite() ||
-      q_.size() != 14 || dq_.size() != 14 || latest_q_.size() != 14 ||
-      latest_dq_.size() != 14 || lowpass_dq_.size() != 14 || q_init_cmd_.size() != 14) {
-    return false;
-  }
-  if (armJointRuckigFilterPtr_) {
-    for (int i = first; i < first + 7; ++i) armJointRuckigFilterPtr_->resetDof(i, measuredArms(i));
-  }
-  if (hasPublishedArmSmoother_ && publishedArmQ_.size() == 14 && publishedArmV_.size() == 14) {
-    publishedArmQ_.segment(first, 7) = measuredArms.segment(first, 7);
-    publishedArmV_.segment(first, 7).setZero();
-  }
-  q_.segment(first, 7) = measuredArms.segment(first, 7);
-  latest_q_.segment(first, 7) = measuredArms.segment(first, 7);
-  q_init_cmd_.segment(first, 7) = measuredArms.segment(first, 7);
-  dq_.segment(first, 7).setZero();
-  latest_dq_.segment(first, 7).setZero();
-  lowpass_dq_.segment(first, 7).setZero();
-  return true;
-}
-
-// Callers hold jointStateMutex_; invalidation also rejects in-flight IK from
-// the old generation. Keep the other side's anchor/generation when possible.
-void WheelQuest3IkIncrementalROS::invalidateDaggerArmCandidatesLocked(bool left, bool right) {
-  auto invalidate = [](bool& anchored, bool& ready, bool& active, uint64_t& generation) {
-    if (anchored || ready || active) ++generation;
-    anchored = ready = active = false;
-  };
-  if (left) invalidate(candidateLeftAnchorReady_, candidateLeftIkReady_,
-                       candidateLeftPublishActive_, candidateLeftGripGeneration_);
-  if (right) invalidate(candidateRightAnchorReady_, candidateRightIkReady_,
-                        candidateRightPublishActive_, candidateRightGripGeneration_);
-}
-
-bool WheelQuest3IkIncrementalROS::isDaggerArmMeasurementValid(const Eigen::VectorXd& measured) const {
-  if (measured.size() != 14 || !measured.allFinite() || daggerArmHardLimits_.size() != 14) return false;
-  for (int i = 0; i < 14; ++i) {
-    const auto& hard = daggerArmHardLimits_[static_cast<size_t>(i)];
-    if (!hard.valid || measured(i) < hard.lower || measured(i) > hard.upper) return false;
-  }
-  return true;
-}
-
-bool WheelQuest3IkIncrementalROS::applyDaggerArmJointLimits(
-    const Eigen::VectorXd& previousQ, const Eigen::VectorXd& previousDq, double cycle,
-    bool syncLeft, bool syncRight, Eigen::VectorXd& position, Eigen::VectorXd& velocity) const {
-  if (!isDaggerArmMeasurementValid(previousQ) || previousDq.size() != 14 || !previousDq.allFinite() ||
-      armJointLimits_.size() != 14 || position.size() != 14 || !position.allFinite() ||
-      velocity.size() != 14 || !velocity.allFinite()) return false;
-
-  auto daggerLimits = armJointLimits_;
-  for (int i = 0; i < 14; ++i) {
-    auto& limit = daggerLimits[static_cast<size_t>(i)];
-    const auto& hard = daggerArmHardLimits_[static_cast<size_t>(i)];
-    if (!limit.valid) return false;
-    // A measured anchor can lie between the soft and hard URDF limits. Do not
-    // pull it abruptly back to the soft limit or allow any further outward
-    // motion. These effective bounds follow each published inward step until
-    // the normal soft interval is reached; raw URDF limits never expand.
-    limit.lower = std::max(hard.lower, std::min(limit.lower + wristJointLimitHardEpsilon_, previousQ(i)));
-    limit.upper = std::min(hard.upper, std::max(limit.upper - wristJointLimitHardEpsilon_, previousQ(i)));
-    if (!(limit.upper > limit.lower)) return false;
-    // Idle/waiting/first-ready sides bypass soft damping; restore their exact
-    // measured pose and zero velocity after filtering the continuing side.
-    if ((i < 7 && syncLeft) || (i >= 7 && syncRight)) limit.valid = false;
-  }
-  if (wristJointLimitVelocityDamperEnabled_) {
-    applyArmJointLimitVelocityDamper(previousQ, previousDq, cycle, position, velocity, &daggerLimits);
-  }
-  for (int i = 0; i < 14; ++i) {
-    if ((i < 7 && syncLeft) || (i >= 7 && syncRight)) {
-      position(i) = previousQ(i);
-      velocity(i) = 0.0;
-    } else {
-      clampArmJointCommand(i, position(i), &velocity(i), &daggerLimits);
-    }
-  }
-  return position.allFinite() && velocity.allFinite();
-}
-
-namespace {
-// /kuavo_arm_traj 顺序：左臂 7 + 右臂 7，与 NUM_ARM_JOINT=14 对齐
-constexpr std::array<const char*, 14> kArmLimitJointNames = {
-    "zarm_l1_joint", "zarm_l2_joint", "zarm_l3_joint", "zarm_l4_joint",
-    "zarm_l5_joint", "zarm_l6_joint", "zarm_l7_joint",
-    "zarm_r1_joint", "zarm_r2_joint", "zarm_r3_joint", "zarm_r4_joint",
-    "zarm_r5_joint", "zarm_r6_joint", "zarm_r7_joint",
-};
-}  // namespace
-
-// Capture the original URDF limits before the candidate IK model narrows
-// wrist bounds. That IK-only restriction must not reject a legal measured
-// handoff pose between the solver's limits and the physical URDF limits.
-void WheelQuest3IkIncrementalROS::cacheDaggerArmHardLimitsFromPlant(
-    const drake::multibody::MultibodyPlant<double>& plant) {
-  daggerArmHardLimits_.assign(kArmLimitJointNames.size(), ArmJointLimit{});
-  for (size_t i = 0; i < kArmLimitJointNames.size(); ++i) {
-    try {
-      const auto& joint = plant.GetJointByName(kArmLimitJointNames[i]);
-      if (joint.num_positions() <= 0) continue;
-      const double lower = joint.position_lower_limits()(0);
-      const double upper = joint.position_upper_limits()(0);
-      if (std::isfinite(lower) && std::isfinite(upper) && upper > lower) {
-        daggerArmHardLimits_[i] = {lower, upper, true};
-      }
-    } catch (const std::exception& error) {
-      ROS_WARN("[DAgger] Cannot cache URDF limit for %s: %s", kArmLimitJointNames[i], error.what());
-    }
-  }
-}
-
-// 从 URDF（drake plant）读取双臂关节限位，按 armJointSoftLimitScale_ 内收成软限位。
-// 与 Quest3IkIncrementalROS::loadArmJointLimitsFromPlant 保持一致。
-void WheelQuest3IkIncrementalROS::loadArmJointLimitsFromPlant(
-    const drake::multibody::MultibodyPlant<double>& plant) {
-  const int dim = static_cast<int>(kArmLimitJointNames.size());
-  armJointLimits_.assign(static_cast<size_t>(dim), ArmJointLimit{});
-
-  const double softScale = std::min(std::max(armJointSoftLimitScale_, 0.5), 1.0);
-  int loaded = 0;
-  for (int i = 0; i < dim; ++i) {
-    const char* jointName = kArmLimitJointNames[static_cast<size_t>(i)];
-    try {
-      const auto& joint = plant.GetJointByName(jointName);
-      if (joint.num_positions() <= 0) {
-        ROS_WARN("[WheelQuest3IkIncrementalROS] %s has no position DOF, skip limit", jointName);
-        continue;
-      }
-      const double lower = joint.position_lower_limits()(0);
-      const double upper = joint.position_upper_limits()(0);
-      if (!std::isfinite(lower) || !std::isfinite(upper) || !(upper > lower)) {
-        ROS_WARN("[WheelQuest3IkIncrementalROS] invalid URDF limit for %s: [%.4f, %.4f]",
-                 jointName, lower, upper);
-        continue;
-      }
-      armJointLimits_[static_cast<size_t>(i)].lower = softScale * lower;
-      armJointLimits_[static_cast<size_t>(i)].upper = softScale * upper;
-      armJointLimits_[static_cast<size_t>(i)].valid = true;
-      ++loaded;
-      ROS_INFO("[WheelQuest3IkIncrementalROS] arm limit %2d %-16s URDF[%+.4f, %+.4f] soft[%+.4f, %+.4f]",
-               i, jointName, lower, upper, softScale * lower, softScale * upper);
-    } catch (const std::exception& e) {
-      ROS_WARN("[WheelQuest3IkIncrementalROS] failed to read URDF limit for %s: %s",
-               jointName, e.what());
-    }
-  }
-  ROS_INFO("[WheelQuest3IkIncrementalROS] arm joint-limit protection: %d/%d joints, soft_scale=%.3f, "
-           "damper=%s",
-           loaded, dim, softScale, wristJointLimitVelocityDamperEnabled_ ? "true" : "false");
-}
-
-// 位置硬夹到软限位；若已贴边界且速度还朝边界外，则把该关节速度归零。
-void WheelQuest3IkIncrementalROS::clampArmJointCommand(int index, double& position,
-                                                       double* velocity,
-                                                       const std::vector<ArmJointLimit>* daggerLimits) const {
-  const auto& limits = daggerLimits ? *daggerLimits : armJointLimits_;
-  if (index < 0 || index >= static_cast<int>(limits.size()) ||
-      !limits[static_cast<size_t>(index)].valid) {
-    return;
-  }
-  const ArmJointLimit& limit = limits[static_cast<size_t>(index)];
-  position = std::min(std::max(position, limit.lower), limit.upper);
-  if (velocity == nullptr) {
-    return;
-  }
-  if ((position <= limit.lower && *velocity < 0.0) ||
-      (position >= limit.upper && *velocity > 0.0)) {
-    *velocity = 0.0;
-  }
-}
-
-// 软限位边界速度阻尼：仅在关节朝边界运动且进入制动区时接管该关节，
-// 其余区域保持原有位置平滑与速度低通行为不变。
-void WheelQuest3IkIncrementalROS::applyArmJointLimitVelocityDamper(
-    const Eigen::VectorXd& previousQ, const Eigen::VectorXd& previousDq, double cycle,
-    Eigen::VectorXd& position, Eigen::VectorXd& velocity,
-    const std::vector<ArmJointLimit>* daggerLimits) const {
-  const auto& limits = daggerLimits ? *daggerLimits : armJointLimits_;
-  const int dim = static_cast<int>(limits.size());
-  if (dim <= 0 || previousQ.size() != dim || previousDq.size() != dim ||
-      position.size() != dim || velocity.size() != dim) {
-    return;
-  }
-  const double dt = std::min(std::max(cycle, 1e-4), 0.02);
-
-  for (int i = 0; i < dim; ++i) {
-    if (!limits[static_cast<size_t>(i)].valid) {
-      continue;
-    }
-    const ArmJointLimit& limit = limits[static_cast<size_t>(i)];
-    // DAgger supplies usable bounds with the epsilon already accounted for.
-    const double epsilon = daggerLimits ? 0.0 : wristJointLimitHardEpsilon_;
-    const double lower = limit.lower + epsilon;
-    const double upper = limit.upper - epsilon;
-    if (!(upper > lower)) {
-      continue;
-    }
-
-    const double previousQClamped = std::min(std::max(previousQ(i), lower), upper);
-    const double requestedQ = std::min(std::max(position(i), lower), upper);
-    const double rawRequestedV = (requestedQ - previousQClamped) / dt;
-    const double requestedV =
-        std::min(std::max(rawRequestedV, -wristJointLimitMaxVelocity_), wristJointLimitMaxVelocity_);
-    const double previousV = std::isfinite(previousDq(i)) ? previousDq(i) : 0.0;
-
-    const double upperDistance = std::max(0.0, upper - previousQClamped);
-    const double lowerDistance = std::max(0.0, previousQClamped - lower);
-    const double upperReferenceSpeed = std::max(std::max(requestedV, 0.0), std::max(previousV, 0.0));
-    const double lowerReferenceSpeed = std::max(std::max(-requestedV, 0.0), std::max(-previousV, 0.0));
-    const double upperActivationDistance =
-        std::max(wristJointLimitSoftZone_,
-                 upperReferenceSpeed * upperReferenceSpeed / (2.0 * wristJointLimitStopAcceleration_));
-    const double lowerActivationDistance =
-        std::max(wristJointLimitSoftZone_,
-                 lowerReferenceSpeed * lowerReferenceSpeed / (2.0 * wristJointLimitStopAcceleration_));
-    const bool upperDamperActive =
-        upperReferenceSpeed > 0.0 && upperDistance < upperActivationDistance;
-    const bool lowerDamperActive =
-        lowerReferenceSpeed > 0.0 && lowerDistance < lowerActivationDistance;
-    if (!upperDamperActive && !lowerDamperActive) {
-      continue;
-    }
-
-    double damperTargetV = requestedV;
-    if (requestedV > 0.0 && upperDamperActive) {
-      const double ratio = std::min(std::max(upperDistance / upperActivationDistance, 0.0), 1.0);
-      const double smoothScale = ratio * ratio * (3.0 - 2.0 * ratio);
-      const double softLimit = requestedV * smoothScale;
-      const double brakeLimit = std::sqrt(2.0 * wristJointLimitStopAcceleration_ * upperDistance);
-      damperTargetV = std::min({requestedV, softLimit, brakeLimit, upperDistance / dt});
-    } else if (requestedV < 0.0 && lowerDamperActive) {
-      const double ratio = std::min(std::max(lowerDistance / lowerActivationDistance, 0.0), 1.0);
-      const double smoothScale = ratio * ratio * (3.0 - 2.0 * ratio);
-      const double softLimit = std::abs(requestedV) * smoothScale;
-      const double brakeLimit = std::sqrt(2.0 * wristJointLimitStopAcceleration_ * lowerDistance);
-      damperTargetV = -std::min({std::abs(requestedV), softLimit, brakeLimit, lowerDistance / dt});
-    }
-
-    const double maxDeltaV = wristJointLimitMaxAcceleration_ * dt;
-    double boundedV = std::min(std::max(damperTargetV, previousV - maxDeltaV), previousV + maxDeltaV);
-    if (boundedV > 0.0) {
-      const double discreteBrakeLimit =
-          -wristJointLimitStopAcceleration_ * dt +
-          std::sqrt(wristJointLimitStopAcceleration_ * wristJointLimitStopAcceleration_ * dt * dt +
-                    2.0 * wristJointLimitStopAcceleration_ * upperDistance);
-      boundedV = std::min({boundedV, upperDistance / dt, std::max(0.0, discreteBrakeLimit)});
-    } else if (boundedV < 0.0) {
-      const double discreteBrakeLimit =
-          -wristJointLimitStopAcceleration_ * dt +
-          std::sqrt(wristJointLimitStopAcceleration_ * wristJointLimitStopAcceleration_ * dt * dt +
-                    2.0 * wristJointLimitStopAcceleration_ * lowerDistance);
-      boundedV = -std::min({std::abs(boundedV), lowerDistance / dt, std::max(0.0, discreteBrakeLimit)});
-    }
-
-    const bool movingOutwardInSoftZone =
-        (boundedV > 0.0 && upperDistance < wristJointLimitSoftZone_) ||
-        (boundedV < 0.0 && lowerDistance < wristJointLimitSoftZone_);
-    if (movingOutwardInSoftZone && std::abs(boundedV) < wristJointLimitSettleVelocity_) {
-      boundedV = 0.0;
-    }
-
-    const double candidateQ = previousQClamped + boundedV * dt;
-    const double boundedQ = std::min(std::max(candidateQ, lower), upper);
-    position(i) = boundedQ;
-    velocity(i) = (boundedQ - previousQClamped) / dt;
-  }
-}
-
 void WheelQuest3IkIncrementalROS::chestPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
   // 保存最新 chest position（用于胸部位置增量输入）
   {
@@ -1574,7 +777,6 @@ void WheelQuest3IkIncrementalROS::chestPoseCallback(const geometry_msgs::PoseSta
 // ========================================================================================
 
 void WheelQuest3IkIncrementalROS::updateSensorArmJointMeanFromSensorData() {
-  if (daggerCandidateOnly_) { updateDaggerMeasuredState(); return; }
   const auto currentSensorData = getSensorData();
   if (!currentSensorData) {
     ROS_ERROR("[WheelQuest3IkIncrementalROS] currentSensorData is not valid");
@@ -1606,12 +808,10 @@ void WheelQuest3IkIncrementalROS::updateSensorArmJointMeanFromSensorData() {
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart)
                                 .count());
     filterJointDataForDrakeFK_ = kKeep * filterJointDataForDrakeFK_ + kNew * qNew;
-    hasDrakeFkJointMeasurement_ = true;
   }
 }
 
 void WheelQuest3IkIncrementalROS::updateSensorArmJointFromSensorData() {
-  if (daggerCandidateOnly_) return;
   const auto currentSensorData = getSensorData();
   if (!currentSensorData) {
     return;
@@ -1639,11 +839,6 @@ void WheelQuest3IkIncrementalROS::updateSensorArmJointFromSensorData() {
       for (int i = 0; i < drakeJointStateSize_; ++i) {
         jointDataForDrakeFK_(i) = currentSensorData->joint_data.joint_q[i];
       }
-    }
-    if (!hasDrakeFkJointMeasurement_ && jointDataForDrakeFK_.size() == drakeJointStateSize_ &&
-        jointDataForDrakeFK_.allFinite()) {
-      filterJointDataForDrakeFK_ = jointDataForDrakeFK_;
-      hasDrakeFkJointMeasurement_ = true;
     }
   }
 }
@@ -1896,19 +1091,6 @@ WheelPointTrackIKSolverConfig WheelQuest3IkIncrementalROS::loadPointTrackIKSolve
         ROS_INFO("  ✅ chestTrackingWeight: %.2e", config.chestTrackingWeight);
       }
 
-      if (ikConfig.contains("enableWaistElbowClearanceConstraint")) {
-        config.enableWaistElbowClearanceConstraint =
-            ikConfig["enableWaistElbowClearanceConstraint"].get<bool>();
-        ROS_INFO("  ✅ enableWaistElbowClearanceConstraint: %s",
-                 config.enableWaistElbowClearanceConstraint ? "true" : "false");
-      }
-      if (ikConfig.contains("waistElbowLateralClearance")) {
-        config.waistElbowLateralClearance =
-            std::max(0.0, ikConfig["waistElbowLateralClearance"].get<double>());
-        ROS_INFO("  ✅ waistElbowLateralClearance: %.3f m",
-                 config.waistElbowLateralClearance);
-      }
-
       // Load IKSolverConfig base class fields
       if (ikConfig.contains("constraintTolerance")) {
         config.constraintTolerance = ikConfig["constraintTolerance"].get<double>();
@@ -2151,17 +1333,6 @@ DrakeChestElbowHandBoundsConfig WheelQuest3IkIncrementalROS::loadDrakeChestElbow
       };
       readVec3("chest_lower_bound", config.chestLb);
       readVec3("chest_upper_bound", config.chestUb);
-      // Missing VR limit preserves legacy behavior for other robot configs.
-      vrChestUpperBoundZ_ = config.chestUb.z();
-      if (b.contains("vr_chest_upper_bound_z")) {
-        const double z = b["vr_chest_upper_bound_z"].get<double>();
-        if (std::isfinite(z) && z >= config.chestLb.z() && z <= config.chestUb.z()) {
-          vrChestUpperBoundZ_ = z;
-        } else {
-          ROS_ERROR("[WheelQuest3IkIncrementalROS] vr_chest_upper_bound_z must be finite and within "
-                    "chest Z bounds; using chest_upper_bound[2]");
-        }
-      }
       readVec3("left_hand_lower_bound", config.leftHandLb);
       readVec3("left_hand_upper_bound", config.leftHandUb);
       readVec3("right_hand_lower_bound", config.rightHandLb);
@@ -2192,7 +1363,7 @@ DrakeChestElbowHandBoundsConfig WheelQuest3IkIncrementalROS::loadDrakeChestElbow
 
 void WheelQuest3IkIncrementalROS::publishAuxiliaryStates() {
   // 发布底盘速度控制命令
-  if (!daggerCandidateOnly_ && joyStickHandlerPtr_ != nullptr && armControlMode_ == 2) {
+  if (joyStickHandlerPtr_ != nullptr && armControlMode_ == 2) {
     geometry_msgs::Twist cmdVelMsg;
     const double nx = std::clamp(joyStickHandlerPtr_->getLeftJoyStickY(), -1.0, 1.0);
     const double ny = std::clamp(-joyStickHandlerPtr_->getLeftJoyStickX(), -1.0, 1.0);
@@ -2425,110 +1596,8 @@ void WheelQuest3IkIncrementalROS::publishAuxiliaryStates() {
   }
 }
 
-Eigen::VectorXd WheelQuest3IkIncrementalROS::velocityFromPublishedArmPosition(
-    const Eigen::VectorXd& previousQ, const Eigen::VectorXd& currentQ, const ros::Time& now) const {
-  Eigen::VectorXd vel = Eigen::VectorXd::Zero(currentQ.size());
-  if (previousQ.size() != currentQ.size() || currentQ.size() == 0) {
-    return vel;
-  }
-
-  double dt = 1.0 / std::max(jointStatePublishRateHz_, 1.0);
-  if (hasLastArmTrajPublishStamp_ && !lastArmTrajPublishStamp_.isZero()) {
-    const double measuredDt = (now - lastArmTrajPublishStamp_).toSec();
-    if (std::isfinite(measuredDt) && measuredDt >= 1e-4 && measuredDt <= 0.1) {
-      dt = measuredDt;
-    }
-  }
-
-  vel = (currentQ - previousQ) / dt;
-  const double vmax = std::max(maxJointVelocity_, 0.0);
-  for (int i = 0; i < vel.size(); ++i) {
-    if (!std::isfinite(vel(i))) {
-      vel(i) = 0.0;
-    } else if (vmax > 0.0) {
-      vel(i) = std::clamp(vel(i), -vmax, vmax);
-    }
-  }
-  return vel;
-}
-
-void WheelQuest3IkIncrementalROS::resetPublishedArmSmoother(const Eigen::VectorXd& q, const ros::Time& now) {
-  seedPublishedArmSmoother(q, Eigen::VectorXd::Zero(q.size()));
-  (void)now;
-}
-
-void WheelQuest3IkIncrementalROS::seedPublishedArmSmoother(const Eigen::VectorXd& q, const Eigen::VectorXd& v) {
-  publishedArmQ_ = q;
-  publishedArmV_ = (v.size() == q.size()) ? v : Eigen::VectorXd::Zero(q.size());
-  hasPublishedArmSmoother_ = q.size() > 0;
-}
-
-void WheelQuest3IkIncrementalROS::smoothPublishedArmCommand(const Eigen::VectorXd& desiredQ, const ros::Time& now,
-                                                            Eigen::VectorXd& qOut, Eigen::VectorXd& vOut) {
-  const Eigen::Index n = desiredQ.size();
-  qOut = desiredQ;
-  vOut = Eigen::VectorXd::Zero(n);
-  if (n == 0) {
-    return;
-  }
-  for (Eigen::Index i = 0; i < n; ++i) {
-    if (!std::isfinite(desiredQ(i))) {
-      if (hasPublishedArmSmoother_ && publishedArmQ_.size() == n) {
-        qOut = publishedArmQ_;
-        vOut = publishedArmV_;
-      }
-      return;
-    }
-  }
-
-  if (!hasPublishedArmSmoother_ || publishedArmQ_.size() != n || publishedArmV_.size() != n) {
-    resetPublishedArmSmoother(desiredQ, now);
-    qOut = publishedArmQ_;
-    vOut = publishedArmV_;
-    return;
-  }
-
-  double dt = 1.0 / std::max(jointStatePublishRateHz_, 1.0);
-  if (hasLastArmTrajPublishStamp_ && !lastArmTrajPublishStamp_.isZero()) {
-    const double measuredDt = (now - lastArmTrajPublishStamp_).toSec();
-    if (std::isfinite(measuredDt) && measuredDt > 1e-4) {
-      dt = measuredDt;
-    }
-  }
-  if (dt > 0.05) {
-    resetPublishedArmSmoother(desiredQ, now);
-    qOut = publishedArmQ_;
-    vOut = publishedArmV_;
-    return;
-  }
-
-  dt = std::clamp(dt, 0.006, 0.018);
-  const double wn = std::clamp(armTrajSmoothWn_, 1.0, 0.45 / dt);
-  const double zeta = std::clamp(armTrajSmoothZeta_, 0.7, 1.5);
-  const double amax = std::max(armTrajSmoothAccLimit_, 1.0);
-  const double vmax = std::max(maxJointVelocity_, 0.0);
-
-  Eigen::VectorXd q = publishedArmQ_;
-  Eigen::VectorXd v = publishedArmV_;
-  for (Eigen::Index i = 0; i < n; ++i) {
-    double acc = wn * wn * (desiredQ(i) - q(i)) - 2.0 * zeta * wn * v(i);
-    acc = std::clamp(acc, -amax, amax);
-    v(i) += acc * dt;
-    if (vmax > 0.0) {
-      v(i) = std::clamp(v(i), -vmax, vmax);
-    }
-    q(i) += v(i) * dt;
-  }
-  publishedArmQ_ = q;
-  publishedArmV_ = v;
-  qOut = q;
-  vOut = v;
-}
-
-void WheelQuest3IkIncrementalROS::publishKuavoArmTrajJointStates(sensor_msgs::JointState armJintStateMsg, nlohmann::json candidateMetadata) {
-  if (armJintStateMsg.header.stamp.isZero()) {
-    armJintStateMsg.header.stamp = ros::Time::now();
-  }
+void WheelQuest3IkIncrementalROS::publishKuavoArmTrajJointStates(sensor_msgs::JointState armJintStateMsg) {
+  armJintStateMsg.header.stamp = ros::Time::now();
   logArmTrajPublishStampPeriod(armJintStateMsg.header.stamp);
 
   sensor_msgs::JointState armJintStateMsgRad = armJintStateMsg;
@@ -2540,20 +1609,6 @@ void WheelQuest3IkIncrementalROS::publishKuavoArmTrajJointStates(sensor_msgs::Jo
   incrementalArmTrajRecordPublisher_.publish(armJintStateMsg);
   incrementalArmTrajRadRecordPublisher_.publish(armJintStateMsgRad);
 
-  if (daggerCandidateOnly_) {
-    if (!candidateMetadata.is_null()) {
-      candidateMetadata["schema_version"] = 1;
-      candidateMetadata["session"] = candidateSessionId_;
-      candidateMetadata["sequence"] = ++candidateSequence_;
-      candidateMetadata["stamp_ns"] = armJintStateMsgRad.header.stamp.toNSec();
-      candidateMetadata["position"] = armJintStateMsgRad.position;
-      candidateMetadata["velocity"] = armJintStateMsgRad.velocity;
-      candidateMetadata["waist"] = daggerWaistMetadata();
-      std_msgs::String packet;
-      packet.data = candidateMetadata.dump();
-      daggerArmCandidatePublisher_.publish(packet);
-    }
-  } else {
   // 始终发布：MPC 等节点需订阅 /kuavo_arm_traj 同步手臂位置；WBC 增量 VR 期间改走 SHM
   kuavoArmTrajControlPublisher_.publish(armJintStateMsg);
 
@@ -2566,7 +1621,6 @@ void WheelQuest3IkIncrementalROS::publishKuavoArmTrajJointStates(sensor_msgs::Jo
                                    armJintStateMsgRad.effort.data(), stamp_nsec);
   }
 
-  }
   if (enableArmTrajShadowPublish_ && kuavoArmTrajShadowPublisher_) {
     sensor_msgs::JointState shadowMsg = armJintStateMsgRad;
     shadowMsg.header.frame_id = "vr_incremental_arm_traj_shadow_probe";
@@ -2577,9 +1631,8 @@ void WheelQuest3IkIncrementalROS::publishKuavoArmTrajJointStates(sensor_msgs::Jo
 void WheelQuest3IkIncrementalROS::publishJointStates() {
   Eigen::VectorXd finalArmAngles;
   Eigen::VectorXd finalLbAngles;
-  nlohmann::json candidateMetadata = nullptr;
-  const bool leftGripPressed = isDaggerLeftGripRequested();
-  const bool rightGripPressed = isDaggerRightGripRequested();
+  const bool leftGripPressed = joyStickHandlerPtr_ ? joyStickHandlerPtr_->isLeftGrip() : false;
+  const bool rightGripPressed = joyStickHandlerPtr_ ? joyStickHandlerPtr_->isRightGrip() : false;
   {
     const auto waitStart = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(ikResultMutex_);
@@ -2619,7 +1672,7 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
   }
 
   auto computeGripAlpha = [&](bool armMoved, const ros::Time& gripStartTime) -> double {
-    double alpha = 0.00;
+    double alpha = 0.01;
     if (armMoved && !gripStartTime.isZero()) {
       const double elapsedTime = (now - gripStartTime).toSec();
       if (elapsedTime > 0.0) {
@@ -2639,15 +1692,11 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
     std::lock_guard<std::mutex> lock(mode2EnterTimeMutex_);
     mode2EnterTime = mode2EnterTime_;
   }
-  const bool inMode2 = (armControlMode_.load() == 2);
-  // 回调尚未写入 mode2EnterTime_ 时也按 0s 处理，避免先发出上一轮增量姿态。
-  const double mode2Elapsed =
-      (inMode2 && !mode2EnterTime.isZero()) ? (now - mode2EnterTime).toSec() : 0.0;
+  const bool inMode2 = (armControlMode_.load() == 2) && !mode2EnterTime.isZero();
+  const double mode2Elapsed = inMode2 ? (now - mode2EnterTime).toSec() : 0.0;
 
   Eigen::VectorXd armPositionForPublish;
   Eigen::VectorXd armVelocityForPublish;
-  Eigen::VectorXd previousPublishedQ;
-  Eigen::VectorXd previousPublishedDq;
   {
     const auto waitStart = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> jointLock(jointStateMutex_);
@@ -2655,48 +1704,6 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart)
                                 .count());
     const auto holdStart = std::chrono::steady_clock::now();
-    bool syncLeft = false, syncRight = false;
-    bool leftGripForPublish = leftGripPressed;
-    bool rightGripForPublish = rightGripPressed;
-    if (daggerCandidateOnly_) {
-      // The request can arrive before the solve thread re-anchors IK. During
-      // that interval publish current measured pose and zero velocity. The
-      // first ready tick also ignores any IK snapshot copied before readiness.
-      const double feedbackAge = (now - daggerSensorStamp_).toSec();
-      if (!candidateSensorStateInitialized_ || feedbackAge < -0.05 || feedbackAge > 0.2 ||
-          jointDataForDrakeFK_.size() < 14 || !jointDataForDrakeFK_.allFinite() ||
-          !isDaggerArmMeasurementValid(jointDataForDrakeFK_.tail(14))) {
-        invalidateDaggerArmCandidatesLocked(true, true);
-        candidateSensorStateInitialized_ = false;
-        ROS_WARN_THROTTLE(1.0, "[DAgger] Skip candidate: stale/invalid feedback or outside URDF hard limits");
-        return;
-      }
-      const Eigen::VectorXd measuredArms = jointDataForDrakeFK_.tail(14);
-      leftGripForPublish = isDaggerLeftGripRequested() && candidateLeftIkReady_;
-      rightGripForPublish = isDaggerRightGripRequested() && candidateRightIkReady_;
-      syncLeft = !leftGripForPublish || !candidateLeftPublishActive_;
-      syncRight = !rightGripForPublish || !candidateRightPublishActive_;
-      if ((syncLeft && !syncDaggerArmStateLocked(measuredArms, true)) ||
-          (syncRight && !syncDaggerArmStateLocked(measuredArms, false))) {
-        invalidateDaggerArmCandidatesLocked(true, true);
-        ROS_WARN_THROTTLE(1.0, "[WheelQuest3IkIncrementalROS] Skip candidate: arm filter sync failed");
-        return;
-      }
-      if (syncLeft) finalArmAngles.head(7) = measuredArms.head(7);
-      if (syncRight) finalArmAngles.tail(7) = measuredArms.tail(7);
-      candidateLeftPublishActive_ = leftGripForPublish;
-      candidateRightPublishActive_ = rightGripForPublish;
-      // Metadata and the q/v snapshot share this lock. Never pair an old q/v
-      // with readiness read after a concurrent new grip request.
-      candidateMetadata = {
-          {"left_generation", candidateLeftGripGeneration_},
-          {"right_generation", candidateRightGripGeneration_},
-          {"left_ready", leftGripForPublish}, {"right_ready", rightGripForPublish},
-          {"left_requested", isDaggerLeftGripRequested()}, {"right_requested", isDaggerRightGripRequested()}};
-    }
-
-    previousPublishedQ = latest_q_;
-    previousPublishedDq = lowpass_dq_;
     if (armJointRuckigFilterPtr_) {
       const Eigen::VectorXd filteredArmQ = armJointRuckigFilterPtr_->update(finalArmAngles);
       if (filteredArmQ.size() == q_.size()) {
@@ -2716,14 +1723,14 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
       dq_(i) = dq_(i) < -18.0 ? -18.0 : dq_(i);
     }
 
-    if (leftGripForPublish) {
+    if (leftGripPressed) {
       latest_q_.head(7) = (1.0 - leftGripAlpha) * latest_q_.head(7) + leftGripAlpha * q_.head(7);
       latest_dq_.head(7) = (1.0 - leftGripAlpha) * latest_dq_.head(7) + leftGripAlpha * dq_.head(7);
       lowpass_dq_.head(7) =
           (1.0 - lowpassDqAlpha_) * lowpass_dq_.head(7) + lowpassDqAlpha_ * latest_dq_.head(7);
     }
 
-    if (rightGripForPublish) {
+    if (rightGripPressed) {
       latest_q_.tail(7) = (1.0 - rightGripAlpha) * latest_q_.tail(7) + rightGripAlpha * q_.tail(7);
       latest_dq_.tail(7) = (1.0 - rightGripAlpha) * latest_dq_.tail(7) + rightGripAlpha * dq_.tail(7);
       lowpass_dq_.tail(7) =
@@ -2731,16 +1738,16 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
     }
 
     armPositionForPublish = latest_q_;
+    armVelocityForPublish = lowpass_dq_;
 
-    // 根据 mode2EnterTime_ 严格按时间区间分阶段处理，避免切入 mode2 初期关节指令突变。
-    // 时长与非全身 IK（Quest3IkIncrementalROS）复位窗口对齐：
-    // 区间 1: [0, 0.3s)          — 传感器同步
-    // 区间 2: [0.3s, 1.0s)      — 从 q_init_cmd_ 线性平滑到目标（若 q_init_cmd_ 有效）
-    // 区间 3: [1.0s, +infty)    — 不在此处改写
-    // 速度一律由最终发布位置差分得到，不再单独清零，避免 q/v 不一致。
-    constexpr double kMode2SensorSyncDurationSec = 0.3;
-    constexpr double kMode2SmoothDurationSec = 2.0;
-    if (inMode2 && !daggerCandidateOnly_) {
+    // 根据 mode2EnterTime_ 严格按时间区间分阶段处理，避免切入 mode2 初期关节指令突变：
+    // 区间 1: [0, 0.3s)          — 传感器同步，速度清零
+    // 区间 2: [0.3s, 5.0s)      — 从 q_init_cmd_ 线性平滑到 q_（若 q_init_cmd_ 有效），速度清零
+    // 区间 3: [5.0s, +infty)    — 不在此处改写
+    if (inMode2) {
+      constexpr double kMode2SensorSyncDurationSec = 0.3;
+      constexpr double kMode2SmoothDurationSec = 2.0;
+
       if (mode2Elapsed < kMode2SensorSyncDurationSec) {
         Eigen::VectorXd sensorArmQ = q_;
         if (jointDataForDrakeFK_.size() >= sensorDataArmOffset_ + 14) {
@@ -2750,7 +1757,10 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
         }
         q_init_cmd_ = sensorArmQ;
         armPositionForPublish = sensorArmQ;
+        armVelocityForPublish.setZero();
         latest_q_ = sensorArmQ;
+        latest_dq_.setZero();
+        lowpass_dq_.setZero();
       } else if (mode2Elapsed < kMode2SmoothDurationSec) {
         if (q_init_cmd_.size() == 14) {
           const double alpha = std::min(
@@ -2758,66 +1768,14 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
                            (kMode2SmoothDurationSec - kMode2SensorSyncDurationSec),
                        0.0),
               1.0);
-          if(resetJointToDefaultWheel_)
-          {
-            armPositionForPublish = (1.0 - alpha) * q_init_cmd_ + alpha * Eigen::VectorXd::Zero(14);
-          }
-          else
-          {
-            armPositionForPublish = q_init_cmd_;
-          }
+          armPositionForPublish = (1.0 - alpha) * q_init_cmd_ + alpha * Eigen::VectorXd::Zero(14);
           latest_q_ = armPositionForPublish;
         }
+        armVelocityForPublish.setZero();
+        latest_dq_.setZero();
+        lowpass_dq_.setZero();
       }
     }
-
-    const bool mode2Warmup = !daggerCandidateOnly_ && inMode2 && mode2Elapsed < kMode2SmoothDurationSec;
-    const bool mode2SensorHold = !daggerCandidateOnly_ && inMode2 && mode2Elapsed < kMode2SensorSyncDurationSec;
-    const bool reseedSmoother = reseedPublishedArmSmoother_.exchange(false);
-    if (mode2SensorHold || reseedSmoother) {
-      // 切入时从当前关节/传感器起步，禁止二阶平滑从上一轮增量姿态往回追。
-      resetPublishedArmSmoother(armPositionForPublish, now);
-      armVelocityForPublish = Eigen::VectorXd::Zero(armPositionForPublish.size());
-    } else if (mode2Warmup) {
-      armVelocityForPublish =
-          velocityFromPublishedArmPosition(previousPublishedQ, armPositionForPublish, now);
-      seedPublishedArmSmoother(armPositionForPublish, armVelocityForPublish);
-    } else if (enableArmTrajSmooth_) {
-      const Eigen::VectorXd desiredQ = armPositionForPublish;
-      smoothPublishedArmCommand(desiredQ, now, armPositionForPublish, armVelocityForPublish);
-    } else {
-      armVelocityForPublish =
-          velocityFromPublishedArmPosition(previousPublishedQ, armPositionForPublish, now);
-    }
-    const double armLimitCycle = 1.0 / std::max(jointStatePublishRateHz_, 1.0);
-    if (daggerCandidateOnly_) {
-      if (!applyDaggerArmJointLimits(previousPublishedQ, previousPublishedDq,
-                                    armLimitCycle, syncLeft, syncRight,
-                                    armPositionForPublish, armVelocityForPublish)) {
-        invalidateDaggerArmCandidatesLocked(true, true);
-        ROS_WARN_THROTTLE(1.0, "[DAgger] Skip candidate: invalid arm limit state/command");
-        return;
-      }
-      // Match filter history to the command after protection. A synchronized
-      // side must keep the measured anchor, including on its first ready tick.
-      if (syncLeft) syncDaggerArmStateLocked(armPositionForPublish, true);
-      if (syncRight) syncDaggerArmStateLocked(armPositionForPublish, false);
-      seedPublishedArmSmoother(armPositionForPublish, armVelocityForPublish);
-    } else {
-      // Keep the upstream VR limit/damper path unchanged.
-      if (wristJointLimitVelocityDamperEnabled_) {
-        applyArmJointLimitVelocityDamper(previousPublishedQ, previousPublishedDq,
-                                         armLimitCycle, armPositionForPublish,
-                                         armVelocityForPublish);
-      }
-      for (int i = 0; i < static_cast<int>(armPositionForPublish.size()); ++i) {
-        clampArmJointCommand(i, armPositionForPublish(i), &armVelocityForPublish(i));
-      }
-    }
-
-    latest_q_ = armPositionForPublish;
-    latest_dq_ = armVelocityForPublish;
-    lowpass_dq_ = armVelocityForPublish;
 
     publishLockWaitTimingMs(lockHoldPubJointStateMsPublisher_,
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - holdStart)
@@ -2825,7 +1783,6 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
   }
 
   sensor_msgs::JointState armJintStateMsg;
-  armJintStateMsg.header.stamp = now;
   armJintStateMsg.position.resize(14);
   armJintStateMsg.velocity.resize(14);
   armJintStateMsg.effort.resize(14);
@@ -2837,7 +1794,7 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
     armJintStateMsg.effort[i] = 0.0;
   }
 
-  publishKuavoArmTrajJointStates(armJintStateMsg, std::move(candidateMetadata));
+  publishKuavoArmTrajJointStates(armJintStateMsg);
   {
     std::lock_guard<std::mutex> lock(lbLegTargetMutex_);
     hasLatestLbTargetAngles_ = (finalLbAngles.size() == 4);
@@ -2851,29 +1808,27 @@ void WheelQuest3IkIncrementalROS::publishJointStates() {
 }
 
 void WheelQuest3IkIncrementalROS::publishDefaultJointStates() {
-  if (daggerCandidateOnly_) return;
   loadStandArmAnglesFromRosParam();
   const Eigen::VectorXd defaultArmAngles = standArmAngles_;
 
   Eigen::VectorXd armPositionForPublish;
   Eigen::VectorXd armVelocityForPublish;
-  const ros::Time stamp = ros::Time::now();
   {
     std::lock_guard<std::mutex> jointLock(jointStateMutex_);
 
     q_ = defaultArmAngles;
     dq_.setZero();
-    latest_q_ = defaultArmAngles;
-    armPositionForPublish = defaultArmAngles;
-    reseedPublishedArmSmoother_.store(false);
-    resetPublishedArmSmoother(armPositionForPublish, stamp);
-    armVelocityForPublish = Eigen::VectorXd::Zero(armPositionForPublish.size());
-    latest_dq_ = armVelocityForPublish;
-    lowpass_dq_ = armVelocityForPublish;
+
+    const double alpha = 0.01;
+    latest_q_ = (1.0 - alpha) * latest_q_ + alpha * q_;
+    latest_dq_.setZero();
+    lowpass_dq_ = lowpassDqAlpha_ * lowpass_dq_ + (1.0 - lowpassDqAlpha_) * latest_dq_;
+
+    armPositionForPublish = latest_q_;
+    armVelocityForPublish = lowpass_dq_;
   }
 
   sensor_msgs::JointState armJintStateMsg;
-  armJintStateMsg.header.stamp = stamp;
   armJintStateMsg.position.resize(14);
   armJintStateMsg.velocity.resize(14);
   armJintStateMsg.effort.resize(14);
@@ -2891,11 +1846,6 @@ void WheelQuest3IkIncrementalROS::publishDefaultJointStates() {
 }
 
 void WheelQuest3IkIncrementalROS::publishLegJointStates() {
-  if (daggerCandidateOnly_) return;
-  std::lock_guard<std::mutex> commandLock(lbLegCommandMutex_);
-  if (!lbLegMasterPublishEnabled_) {
-    return;
-  }
   // 从 latestLbTargetAngles_ 读取 IK 解的下肢目标角度
   Eigen::VectorXd targetLbAngles;
   bool shouldPublish = false;
@@ -2912,63 +1862,8 @@ void WheelQuest3IkIncrementalROS::publishLegJointStates() {
   }
 
   sensor_msgs::JointState lbLegTrajMsg;
-  Eigen::Vector3d lbFreezeAlignHead = Eigen::Vector3d::Zero();
-  bool lbFreezeAlignReady = false;
   {
     std::lock_guard<std::mutex> jointLock(jointStateMutex_);
-    // 双手 grip 刚松开并冻结 knee/leg/waist_pitch：以最终发布值对齐冻结目标，并清零这三轴
-    // Ruckig/EMA 速度。否则目标骤停时滤波器仍带着旧速度过冲再回摆 → 下肢折叠臂肉眼「抽一下」。
-    if (lbFreezeRuckigResetPending_.exchange(false, std::memory_order_acq_rel) && lb_q_.size() == 4 &&
-        targetLbAngles.size() == 4) {
-      for (int i = 0; i < 3; ++i) {
-        const double qFreeze = hasPublishedLbCommand_ ? lastPublishedLbCommand_(i) : latest_lb_q_(i);
-        lb_q_(i) = qFreeze;
-        lbFreezeAlignHead(i) = qFreeze;
-        targetLbAngles(i) = qFreeze;
-        if (lbJointRuckigFilterPtr_) {
-          lbJointRuckigFilterPtr_->resetDof(static_cast<size_t>(i), qFreeze);
-        }
-      }
-      if (lb_dq_.size() >= 3) {
-        lb_dq_.head(3).setZero();
-      }
-      if (latest_lb_q_.size() >= 3) {
-        latest_lb_q_.head(3) = lb_q_.head(3);
-      }
-      if (latest_lb_dq_.size() >= 3) {
-        latest_lb_dq_.head(3).setZero();
-      }
-      if (lowpass_lb_dq_.size() >= 3) {
-        lowpass_lb_dq_.head(3).setZero();
-      }
-      lbFreezeAlignReady = true;
-      lbGripHandoff_.freeze(lbFreezeAlignHead);
-      {
-        std::lock_guard<std::mutex> moveLock(lbLegMoveTimeMutex_);
-        lbLegMoveStartTime_ = ros::Time(0);
-      }
-    }
-
-    // A new grip must start at the last emitted command, not the latent IK
-    // target or the pre-EMA Ruckig state. Only the first three axes are bridged.
-    if (lbGripResumePending_.exchange(false, std::memory_order_acq_rel)) {
-      const Eigen::Vector3d anchor = hasPublishedLbCommand_
-          ? lastPublishedLbCommand_.head<3>().eval() : latest_lb_q_.head<3>().eval();
-      lbGripHandoff_.resume(anchor, ros::Time::now().toSec());
-      for (int i = 0; i < 3; ++i) {
-        lb_q_(i) = anchor(i);
-        latest_lb_q_(i) = anchor(i);
-        if (lbJointRuckigFilterPtr_) lbJointRuckigFilterPtr_->resetDof(i, anchor(i));
-      }
-      lb_dq_.head(3).setZero();
-      latest_lb_dq_.head(3).setZero();
-      lowpass_lb_dq_.head(3).setZero();
-      std::lock_guard<std::mutex> moveLock(lbLegMoveTimeMutex_);
-      lbLegMoveStartTime_ = ros::Time(0);
-    }
-    targetLbAngles.head(3) = lbGripHandoff_.apply(
-        targetLbAngles.head(3), ros::Time::now().toSec(), lbGripResumeDuration_);
-
     // 1) ruckig 限速度/加速度平滑
     if (lbJointRuckigFilterPtr_) {
       const Eigen::VectorXd filteredLbQ = lbJointRuckigFilterPtr_->update(targetLbAngles);
@@ -3045,34 +1940,10 @@ void WheelQuest3IkIncrementalROS::publishLegJointStates() {
     }
   }
 
-  // 在已释放 jointStateMutex_ 后再写冻结快照，避免与 publishJointStates 的锁序死锁；
-  // 用当前滤波位置覆盖 IK 瞬时快照，防止下一拍目标又跳回松手前的 IK 值。
-  if (lbFreezeAlignReady) {
-    {
-      std::lock_guard<std::mutex> lock(ikResultMutex_);
-      if (frozenLbJointCommand_.size() == 4) {
-        frozenLbJointCommand_.head(3) = lbFreezeAlignHead;
-      }
-    }
-    {
-      std::lock_guard<std::mutex> lock(lbLegTargetMutex_);
-      if (hasLatestLbTargetAngles_ && latestLbTargetAngles_.size() == 4) {
-        latestLbTargetAngles_.head(3) = lbFreezeAlignHead;
-      }
-    }
-  }
-
   lbLegTrajPublisher_.publish(lbLegTrajMsg);
-  // Record exactly the post-filter, post-clamp message accepted by publish().
-  for (int i = 0; i < 4; ++i) {
-    lastPublishedLbCommand_(i) = lbLegTrajMsg.position[i] * M_PI / 180.0;
-  }
-  hasPublishedLbCommand_ = true;
 }
 
 void WheelQuest3IkIncrementalROS::publishDefaultLegJointStates() {
-  if (daggerCandidateOnly_) return;
-  std::lock_guard<std::mutex> commandLock(lbLegCommandMutex_);
   // 下肢默认角度：[0, 0, 0, 0] 度
   Eigen::VectorXd defaultLbAngles = Eigen::VectorXd::Zero(4);
 
@@ -3115,11 +1986,6 @@ void WheelQuest3IkIncrementalROS::publishDefaultLegJointStates() {
   }
 
   lbLegTrajPublisher_.publish(lbLegTrajMsg);
-  // Record exactly the post-filter, post-clamp message accepted by publish().
-  for (int i = 0; i < 4; ++i) {
-    lastPublishedLbCommand_(i) = lbLegTrajMsg.position[i] * M_PI / 180.0;
-  }
-  hasPublishedLbCommand_ = true;
 }
 // ========================================================================================
 // [AUTO-MOVED][stage 5] moved from WheelQuest3IkIncrementalROS.cpp
@@ -3128,35 +1994,6 @@ void WheelQuest3IkIncrementalROS::publishDefaultLegJointStates() {
 
 void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   initializeBase(configJson);
-  if (daggerCandidateOnly_) {
-    if (isDualVrMode()) throw std::runtime_error("DAgger requires single_vr input");
-    daggerWaistConfigSubscriber_ = nodeHandle_.subscribe("/dagger/vr/waist_config", 1,
-        &WheelQuest3IkIncrementalROS::daggerWaistConfigCallback, this, ros::TransportHints().tcpNoDelay());
-    daggerBodyPoseSubscriber_ = nodeHandle_.subscribe("/dagger/vr/body_pose", 1,
-        &WheelQuest3IkIncrementalROS::daggerBodyPoseCallback, this, ros::TransportHints().tcpNoDelay());
-    daggerLeftInterventionSubscriber_ = nodeHandle_.subscribe("/dagger/vr/left_intervention", 1,
-        &WheelQuest3IkIncrementalROS::daggerLeftInterventionCallback, this, ros::TransportHints().tcpNoDelay());
-    daggerRightInterventionSubscriber_ = nodeHandle_.subscribe("/dagger/vr/right_intervention", 1,
-        &WheelQuest3IkIncrementalROS::daggerRightInterventionCallback, this, ros::TransportHints().tcpNoDelay());
-  }
-
-  // Dual VR 躯干 ownership：启动阶段解析一次（高频解算循环内不再读参数）。
-  // 必须在 initializeBase 之后，此时 input_mode / useDualVr_ 已就绪。
-  parseTorsoControlSideParam();
-
-  // SG100 heiman 手指：仅当本机型末端为 heiman 时加载手势库
-  // （service 与 /sg100_hand_command publisher 均在该函数内注册）
-  const bool enableSg100Hand =
-      (joyStickHandlerPtr_ != nullptr &&
-       joyStickHandlerPtr_->getEndEffectorType() == EndEffectorType::HEIMAN);
-  if (enableSg100Hand) {
-    sg100_vr_client_ = std::make_unique<HighlyDynamic::SG100VrGestureClient>(
-        nodeHandle_, makeSg100VrInput());
-    sg100_vr_client_->start();
-  } else {
-    ROS_INFO("[WheelQuest3IkIncrementalROS] end_effector_type is not heiman; "
-             "SG100 VR trigger/gesture client disabled");
-  }
 
   {
     nodeHandle_.param("/vr_cmd_vel/linear_scale_x", chassisCmdVelLinearXLimit_, chassisCmdVelLinearXLimit_);
@@ -3278,17 +2115,8 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
 
   drake::multibody::Parser parser(&plant);
   parser.package_map().Add("kuavo_assets", ros::package::getPath("kuavo_assets"));
-  (void)motion_capture_ik::drake_parser_compat::AddUrdfModel(parser, urdfFilePath);
+  auto modelInstance = parser.AddModelFromFile(urdfFilePath);
 
-  if (daggerCandidateOnly_) {
-    cacheDaggerArmHardLimitsFromPlant(plant);
-    for (const char* name : {"zarm_l7_joint", "zarm_r7_joint"}) {
-      auto& joint = plant.GetMutableJointByName(name);
-      joint.set_position_limits(
-          Eigen::VectorXd::Constant(1, std::max(joint.position_lower_limits()(0), -0.60)),
-          Eigen::VectorXd::Constant(1, std::min(joint.position_upper_limits()(0), 0.60)));
-    }
-  }
   const auto& baseFrame = plant.GetFrameByName("base_link");
   plant.WeldFrames(plant.world_frame(), baseFrame);  // Weld base_link to world frame
 
@@ -3303,13 +2131,12 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   for (drake::multibody::JointIndex i(0); i < plant.num_joints(); ++i) {
     const auto& joint = plant.get_joint(i);
     if (joint.num_positions() > 0) {
-      const Eigen::Index ji = static_cast<Eigen::Index>(static_cast<int>(i));
-      mec_limit_lower_(ji) = joint.position_lower_limits()(0);
-      mec_limit_upper_(ji) = joint.position_upper_limits()(0);
+      mec_limit_lower_(i) = joint.position_lower_limits()(0);
+      mec_limit_upper_(i) = joint.position_upper_limits()(0);
 
       std::cout << std::left << std::setw(10) << i << std::setw(30) << joint.name() << std::fixed
-                << std::setprecision(4) << std::setw(20) << joint.position_lower_limits()(0) << std::setw(20)
-                << joint.position_upper_limits()(0) << std::endl;
+                << std::setprecision(4) << std::setw(20) << mec_limit_lower_(i) << std::setw(20) << mec_limit_upper_(i)
+                << std::endl;
     }
   }
 
@@ -3338,9 +2165,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
            plant.num_velocities(),
            plant.num_multibody_states());
   drakeJointStateSize_ = plant.num_positions();
-
-  // 手臂关节限位保护：从同一份 URDF（plant）读取限位并内收成软限位
-  loadArmJointLimitsFromPlant(plant);
   jointMidValues_.resize(drakeJointStateSize_);
   // 初始化 sensorData 双臂关节角（维度从 JSON 加载，rad）指数均值滤波状态
   filterJointDataForDrakeFK_ = Eigen::VectorXd::Zero(drakeJointStateSize_);
@@ -3353,7 +2177,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   latest_q_ = standArmAngles_;
   latest_dq_ = Eigen::VectorXd::Zero(14);
   lowpass_dq_ = Eigen::VectorXd::Zero(14);
-  resetPublishedArmSmoother(latest_q_, ros::Time(0));
 
   ikLowerBodyJointCommand_ = Eigen::VectorXd::Zero(4);
   ikUpperBodyJointCommand_ = Eigen::VectorXd::Zero(14);
@@ -3370,19 +2193,7 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   }
 
   std::vector<std::string> frameNames = loadFrameNamesFromConfig(configJson);
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/natural_elbow/safety_min_lateral_distance",
-                    elbowSafetyMinLateralDistance_, 0.22);
-  if (!std::isfinite(elbowSafetyMinLateralDistance_) || elbowSafetyMinLateralDistance_ < 0.0) {
-    ROS_WARN("[WheelQuest3IkIncrementalROS] Invalid safety_min_lateral_distance, using 0.22 m");
-    elbowSafetyMinLateralDistance_ = 0.22;
-  }
   auto pointTrackConfig = loadPointTrackIKSolverConfigFromJson(configJson);
-  pointTrackConfig.daggerTrackEndEffectorOrientation = daggerCandidateOnly_;
-  if (elbowSafetyMinLateralDistance_ > 0.0) {
-    // 安全下限开启时，最终 IK 必须启用硬约束，不能只有前级点位隔离。
-    pointTrackConfig.enableWaistElbowClearanceConstraint = true;
-  }
-  livePathElbowKeepOutClearanceNom_ = std::max(0.0, pointTrackConfig.waistElbowLateralClearance);
   oneStageIkEndEffectorPtr_ =
       std::make_unique<HighlyDynamic::WheelOneStageIKEndEffector>(&plant, frameNames, pointTrackConfig);
 
@@ -3501,12 +2312,23 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   leftEndEffectorPosition_ = leftEndEffectorPosition;
   rightEndEffectorPosition_ = rightEndEffectorPosition;
 
-  latestHumanLeftShoulderPos_.setZero();
-  latestHumanRightShoulderPos_.setZero();
-  latestHumanLeftElbowPos_.setZero();
-  latestHumanRightElbowPos_.setZero();
-  latestHumanLeftArmPoseValid_ = false;
-  latestHumanRightArmPoseValid_ = false;
+  // 初始化人肘参考（沿着ee->手腕方向，长度为l2_）
+  {
+    const Eigen::Vector3d leftEeToWrist = leftLink6Position_ - leftEndEffectorPosition_;
+    const double leftNorm = leftEeToWrist.norm();
+    if (leftNorm > 1e-6) {
+      latestHumanLeftElbowPos_ = leftLink6Position_ + leftEeToWrist * (l2_ / leftNorm);
+    } else {
+      latestHumanLeftElbowPos_ = leftLink6Position_;
+    }
+    const Eigen::Vector3d rightEeToWrist = rightLink6Position_ - rightEndEffectorPosition_;
+    const double rightNorm = rightEeToWrist.norm();
+    if (rightNorm > 1e-6) {
+      latestHumanRightElbowPos_ = rightLink6Position_ + rightEeToWrist * (l2_ / rightNorm);
+    } else {
+      latestHumanRightElbowPos_ = rightLink6Position_;
+    }
+  }
 
   ROS_INFO("✅ [WheelQuest3IkIncrementalROS] Initial positions calculated by FK (zero joint angles):");
   ROS_INFO("   Left Link6: [%.6f, %.6f, %.6f]", leftLink6Position_.x(), leftLink6Position_.y(), leftLink6Position_.z());
@@ -3555,14 +2377,8 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   incrementalArmTrajRadRecordPublisher_ =
       nodeHandle_.advertise<sensor_msgs::JointState>("/vr_incremental/arm_traj_rad", 2);
   kuavoArmTrajControlPublisher_ = nodeHandle_.advertise<sensor_msgs::JointState>("/kuavo_arm_traj", 2);
-  armTrajLatencyPublisher_ = nodeHandle_.advertise<std_msgs::Float64>("/vr_incremental/arm_traj_latency_ms", 10);
-  if (daggerCandidateOnly_) {
-    candidateSessionId_ = std::to_string(ros::WallTime::now().toNSec());
-    daggerArmCandidatePublisher_ = nodeHandle_.advertise<std_msgs::String>("/dagger/vr/arm_candidate", 1);
-  } else {
   arm_traj_writer_.init(nodeHandle_, "/humanoid_wheel/set_incremental_arm_traj_link",
                         "/wheel_ik/set_incremental_arm_traj_link");
-  }
   nodeHandle_.param("vr_ik/enable_arm_traj_shadow_publish", enableArmTrajShadowPublish_, false);
   if (enableArmTrajShadowPublish_) {
     kuavoArmTrajShadowPublisher_ =
@@ -3606,8 +2422,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
       nodeHandle_.advertise<geometry_msgs::PoseStamped>("/ik_debug/right_hand_pose_from_transformer", 2);
   ikSolvedEefPosePublisher_ = nodeHandle_.advertise<kuavo_msgs::twoArmHandPose>("/ik_fk_result/eef_pose", 10);
   ikInputPosPublisher_ = nodeHandle_.advertise<kuavo_msgs::Float32MultiArrayStamped>("/ik_fk_result/input_pos", 10);
-  incrementalQuatDebugPublisher_ =
-      nodeHandle_.advertise<kuavo_msgs::Float32MultiArrayStamped>("/ik_debug/incremental_quat_pipeline", 2);
 
   wholeBodyRefMarkerArrayPublisher_ =
       nodeHandle_.advertise<visualization_msgs::MarkerArray>("/ik_debug/whole_body_ref_markers", 2);
@@ -3665,10 +2479,7 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
 
                                 // armMode!=2 或 mode2过渡窗口内，统一走默认下肢发布；其余 mode2 情况走 IK 下肢发布
                                 if (armMode != 2 || inMode2Warmup) {
-                                  if(resetJointToDefaultWheel_)
-                                  {
-                                    publishDefaultLegJointStates();
-                                  }
+                                  publishDefaultLegJointStates();
                                 } else {
                                   publishLegJointStates();
                                 }
@@ -3756,20 +2567,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   PARAM_AND_PRINT_FLOAT(
       nodeHandle_, "/ik_ros_uni_cpp_node/quest3/joint_space_jerk_limit", jointSpaceJerkLimit_, 600.0, 1);
   PARAM_AND_PRINT_FLOAT(nodeHandle_, "/ik_ros_uni_cpp_node/quest3/max_joint_velocity", maxJointVelocity_, 10.0, 3);
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/arm_traj_smooth_enable", enableArmTrajSmooth_, true);
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/lb_grip_resume_duration", lbGripResumeDuration_, 1.0);
-  if (!std::isfinite(lbGripResumeDuration_) || lbGripResumeDuration_ < 0.2 || lbGripResumeDuration_ > 5.0) {
-    ROS_WARN("Invalid lb_grip_resume_duration; using 1.0 s (allowed 0.2..5.0 s)");
-    lbGripResumeDuration_ = 1.0;
-  }
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/arm_traj_smooth_wn", armTrajSmoothWn_, 40.0);
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/arm_traj_smooth_zeta", armTrajSmoothZeta_, 1.0);
-  nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/arm_traj_smooth_acc_limit", armTrajSmoothAccLimit_, 60.0);
-  ROS_INFO("[WheelQuest3IkIncrementalROS] arm traj publish smoother enable=%s wn=%.1f zeta=%.2f acc_limit=%.1f",
-           enableArmTrajSmooth_ ? "true" : "false",
-           armTrajSmoothWn_,
-           armTrajSmoothZeta_,
-           armTrajSmoothAccLimit_);
   {
     const double armRuckigDt = 1.0 / std::max(jointStatePublishRateHz_, 1.0);
     const double lbRuckigDt = lbLegPublishRateMultiplier_ / std::max(jointStatePublishRateHz_, 1.0);
@@ -3806,102 +2603,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
       "/ik_ros_uni_cpp_node/quest3/use_incremental_hand_orientation", useIncrementalHandOrientation_, true);
   std::cout << "/ik_ros_uni_cpp_node/quest3/use_incremental_hand_orientation="
             << (useIncrementalHandOrientation_ ? "true" : "false") << std::endl;
-
-  const std::string naturalElbowParam = "/ik_ros_uni_cpp_node/quest3/natural_elbow/";
-  nodeHandle_.param(naturalElbowParam + "enabled", enableWheelNaturalElbowGuide_, true);
-  nodeHandle_.param(naturalElbowParam + "natural_direction_blend",
-                    wheelNaturalElbowGuideConfig_.naturalDirectionBlend,
-                    0.90);
-  nodeHandle_.param(naturalElbowParam + "down_projection_min_norm",
-                    wheelNaturalElbowGuideConfig_.downProjectionMinNorm,
-                    0.05);
-  nodeHandle_.param(naturalElbowParam + "down_projection_full_norm",
-                    wheelNaturalElbowGuideConfig_.downProjectionFullNorm,
-                    0.18);
-  nodeHandle_.param(naturalElbowParam + "max_command_direction_step_rad",
-                    wheelNaturalElbowGuideConfig_.maxCommandDirectionStepRad,
-                    0.30);
-  nodeHandle_.param(naturalElbowParam + "reach_margin",
-                    wheelNaturalElbowGuideConfig_.reachMargin,
-                    0.002);
-  nodeHandle_.param(naturalElbowParam + "extension_fade_start_distance",
-                    wheelNaturalElbowGuideConfig_.extensionFadeStartDistance,
-                    0.002);
-  nodeHandle_.param(naturalElbowParam + "extension_fade_full_distance",
-                    wheelNaturalElbowGuideConfig_.extensionFadeFullDistance,
-                    0.030);
-  nodeHandle_.param(naturalElbowParam + "soft_tracking_scale",
-                    wheelNaturalElbowSoftTrackingScale_,
-                    0.10);
-  nodeHandle_.param(naturalElbowParam + "waist_avoidance_enabled",
-                    wheelNaturalElbowGuideConfig_.waistAvoidanceEnabled,
-                    true);
-  nodeHandle_.param(naturalElbowParam + "waist_soft_clearance",
-                    wheelNaturalElbowGuideConfig_.waistSoftClearance,
-                    0.260);
-  nodeHandle_.param(naturalElbowParam + "waist_full_activation_clearance",
-                    wheelNaturalElbowGuideConfig_.waistFullActivationClearance,
-                    0.200);
-  wheelNaturalElbowSoftTrackingScale_ =
-      std::clamp(wheelNaturalElbowSoftTrackingScale_, 0.0, 1.0);
-  wheelNaturalElbowGuideConfig_.downProjectionMinNorm =
-      std::max(0.0, wheelNaturalElbowGuideConfig_.downProjectionMinNorm);
-  wheelNaturalElbowGuideConfig_.downProjectionFullNorm = std::max(
-      wheelNaturalElbowGuideConfig_.downProjectionMinNorm,
-      wheelNaturalElbowGuideConfig_.downProjectionFullNorm);
-  wheelNaturalElbowGuideConfig_.maxCommandDirectionStepRad =
-      std::max(0.0, wheelNaturalElbowGuideConfig_.maxCommandDirectionStepRad);
-  wheelNaturalElbowGuideConfig_.waistSoftClearance =
-      std::max(0.0, wheelNaturalElbowGuideConfig_.waistSoftClearance);
-  wheelNaturalElbowGuideConfig_.waistFullActivationClearance =
-      std::clamp(wheelNaturalElbowGuideConfig_.waistFullActivationClearance,
-                 0.0,
-                 wheelNaturalElbowGuideConfig_.waistSoftClearance);
-  nodeHandle_.param(naturalElbowParam + "live_path_fade_enable", livePathElbowFadeEnable_, true);
-  nodeHandle_.param(naturalElbowParam + "live_path_fade_vmin", livePathElbowFadeVMin_, 0.18);
-  nodeHandle_.param(naturalElbowParam + "live_path_fade_vmax", livePathElbowFadeVMax_, 0.55);
-  nodeHandle_.param(naturalElbowParam + "live_path_keepout_min_p1", livePathElbowKeepOutMinP1_, 0.04);
-  nodeHandle_.param(naturalElbowParam + "live_path_keepout_clearance", livePathElbowKeepOutClearance_, 0.03);
-  livePathElbowFadeVMin_ = std::max(0.0, livePathElbowFadeVMin_);
-  livePathElbowFadeVMax_ = std::max(livePathElbowFadeVMin_ + 1.0e-3, livePathElbowFadeVMax_);
-  livePathElbowKeepOutMinP1_ = std::max(0.0, livePathElbowKeepOutMinP1_);
-  livePathElbowKeepOutClearance_ = std::max(0.0, livePathElbowKeepOutClearance_);
-  leftNaturalElbowGuide_ =
-      std::make_unique<WheelNaturalElbowGuide>(l1_, l2_, wheelNaturalElbowGuideConfig_);
-  rightNaturalElbowGuide_ =
-      std::make_unique<WheelNaturalElbowGuide>(l1_, l2_, wheelNaturalElbowGuideConfig_);
-  ROS_INFO(
-      "[WheelQuest3IkIncrementalROS] Natural elbow circle: enabled=%s, "
-      "gravity=%.2f, human=%.2f, soft_tracking_scale=%.2f, "
-      "down_projection=[min %.3f, full %.3f], max_cmd_step=%.3f rad, "
-      "reach_margin=%.3f m, extension_fade_retraction=[%.3f, %.3f] m, "
-      "waist_avoidance=%s, waist_clearance=[full %.3f, soft %.3f] m, "
-      "live_path_fade=%s vmin=%.2f vmax=%.2f keep_tracking=true "
-      "legacy keepout relaxation ignored (minP1=%.3f clearance=%.3f)",
-      enableWheelNaturalElbowGuide_ ? "true" : "false",
-      std::clamp(wheelNaturalElbowGuideConfig_.naturalDirectionBlend, 0.0, 1.0),
-      1.0 - std::clamp(wheelNaturalElbowGuideConfig_.naturalDirectionBlend, 0.0, 1.0),
-      wheelNaturalElbowSoftTrackingScale_,
-      wheelNaturalElbowGuideConfig_.downProjectionMinNorm,
-      wheelNaturalElbowGuideConfig_.downProjectionFullNorm,
-      wheelNaturalElbowGuideConfig_.maxCommandDirectionStepRad,
-      wheelNaturalElbowGuideConfig_.reachMargin,
-      wheelNaturalElbowGuideConfig_.extensionFadeStartDistance,
-      wheelNaturalElbowGuideConfig_.extensionFadeFullDistance,
-      wheelNaturalElbowGuideConfig_.waistAvoidanceEnabled ? "true" : "false",
-      wheelNaturalElbowGuideConfig_.waistFullActivationClearance,
-      wheelNaturalElbowGuideConfig_.waistSoftClearance,
-      livePathElbowFadeEnable_ ? "true" : "false",
-      livePathElbowFadeVMin_,
-      livePathElbowFadeVMax_,
-      livePathElbowKeepOutMinP1_,
-      livePathElbowKeepOutClearance_);
-
-  // 读取进入增量控制时是否重置到默认位置
-  nodeHandle_.param(
-      "/reset_joint_to_default", resetJointToDefaultWheel_, true);
-  std::cout << "reset_joint_to_default="
-            << (resetJointToDefaultWheel_ ? "true" : "false") << std::endl;
 
   // 读取 box 边界参数（向量形式）
   PARAM_AND_PRINT_VECTOR3D(nodeHandle_,
@@ -3975,15 +2676,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
   incrementalController_ = std::make_unique<WheelIncrementalControlModule>(incrementalConfig);
 
   quest3ArmInfoTransformerPtr_->setDeltaScale(deltaScale_);
-  // Dual VR（input_mode=dual_vr）：两个按侧实例必须使用同一 delta_scale，
-  // 否则左右臂增量映射尺度不一致。single_vr 下两侧指向同一实例，
-  // 重复设置同值是幂等的，行为与改造前完全一致。
-  if (auto* leftTransformer = getArmInfoTransformerForSide("Left")) {
-    leftTransformer->setDeltaScale(deltaScale_);
-  }
-  if (auto* rightTransformer = getArmInfoTransformerForSide("Right")) {
-    rightTransformer->setDeltaScale(deltaScale_);
-  }
 
   // print clip result
   {
@@ -3994,11 +2686,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
         Eigen::IOFormat(Eigen::FullPrecision, 0, ", ", ", ", "", "", "", ""));
     ROS_INFO("[WheelQuest3IkIncrementalROS] Left hand clip result: %s", oss_left.str().c_str());
     ROS_INFO("[WheelQuest3IkIncrementalROS] Right hand clip result: %s", oss_right.str().c_str());
-    if(!resetJointToDefaultWheel_)
-    {
-      defaultLeftHandPosOnExit_ = leftLink6Position;
-      defaultRightHandPosOnExit_ = rightLink6Position;
-    }
   }
 
   // 使用默认手部位置初始化 latestPoseConstraintList_，确保进入增量模式时能正确初始化
@@ -4039,26 +2726,10 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
         drakeSolveUpdateChestPositionConfig_ = alwaysUpdateChest;
       }
     }
-    drakeSolveUpdateChestOrientationConfig_ = drakeSolveUpdateChestOrientation_;
     drakeSolveUpdateChestPosition_ = drakeSolveUpdateChestPositionConfig_;
-    if (configJson.contains("lock_knee_leg")) {
-      lockKneeLegEnabled_.store(configJson["lock_knee_leg"].get<bool>());
-    }
-    // launch 入参覆盖 json 默认值（/quest3/lock_knee_leg 由 launch arg 传入），并注册动态切换 service
-    {
-      bool lockKneeLegParam = lockKneeLegEnabled_.load();
-      nodeHandle_.param("/ik_ros_uni_cpp_node/quest3/lock_knee_leg", lockKneeLegParam, lockKneeLegParam);
-      lockKneeLegEnabled_.store(lockKneeLegParam);
-      setLockKneeLegServer_ = nodeHandle_.advertiseService(
-          "/quest3/set_lock_knee_leg", &WheelQuest3IkIncrementalROS::setLockKneeLegCallback, this);
-      ROS_INFO(
-          "[WheelQuest3IkIncrementalROS] lock_knee_leg switch ready: service=/quest3/set_lock_knee_leg, "
-          "param=/ik_ros_uni_cpp_node/quest3/lock_knee_leg");
-    }
-    ROS_INFO("[WheelQuest3IkIncrementalROS] drake solve update flags: orientation=%s, position=%s, lock_knee_leg=%s",
+    ROS_INFO("[WheelQuest3IkIncrementalROS] drake solve update flags: orientation=%s, position=%s",
              drakeSolveUpdateChestOrientation_ ? "true" : "false",
-             drakeSolveUpdateChestPosition_ ? "true" : "false",
-             lockKneeLegEnabled_.load() ? "true" : "false");
+             drakeSolveUpdateChestPosition_ ? "true" : "false");
 
     chestElbowHandWeightConfig_ = loadDrakeChestElbowHandWeightsFromJson(configJson);
     chestElbowHandBoundsConfig_ = loadDrakeChestElbowHandBoundsFromJson(configJson);
@@ -4089,12 +2760,6 @@ void WheelQuest3IkIncrementalROS::initialize(const nlohmann::json& configJson) {
         std::make_unique<DrakeChestElbowHandPointOptSolver>(vClsInChest, vCrsInChest, l1_, l2_, &initFkResult);
     chestElbowHandPointOptSolverPtr_->setWeights(chestElbowHandWeightConfig_);
     chestElbowHandPointOptSolverPtr_->setBounds(chestElbowHandBoundsConfig_);
-    livePathElbowKeepOutMinP1Nom_ = std::max(0.0, chestElbowHandBoundsConfig_.minP1XyNorm);
-    applyElbowSafetyClearance();
-    ROS_INFO("[WheelQuest3IkIncrementalROS] Fixed elbow lateral clearance for point-opt and IK: %.3f m "
-             "(not relaxed by live_path_fade)",
-             std::max(elbowSafetyMinLateralDistance_,
-                      std::max(livePathElbowKeepOutMinP1Nom_, livePathElbowKeepOutClearanceNom_)));
 
     ROS_INFO("[WheelQuest3IkIncrementalROS] DrakeChestElbowHandPointOptSolver initialized with FK result (l1=%.4f, l2=%.4f)",
              l1_,
@@ -4298,34 +2963,28 @@ void WheelQuest3IkIncrementalROS::remapUpperBodyRefPoints(const Eigen::Vector3d&
                                                      Eigen::Vector3d& rightHandRef,
                                                      Eigen::Vector3d& leftElbowRef,
                                                      Eigen::Vector3d& rightElbowRef) {
-  (void)chestPos;
-  (void)chestQuat;
-  const double reachMargin = enableWheelNaturalElbowGuide_
-                                 ? std::max(0.0, wheelNaturalElbowGuideConfig_.reachMargin)
-                                 : 0.0;
-  const double maxReach = std::max(1.0e-6, l1_ + l2_ - reachMargin);
+  double L = l1_ + l2_;  // total
+
+  // 保存hand elbow 向量（在归一化之前）
+  const Eigen::Vector3d leftHandElbowVec = leftHandRef - leftElbowRef;
+  const Eigen::Vector3d rightHandElbowVec = rightHandRef - rightElbowRef;
 
   // leftHandRef - leftShoulderPos 的模长应该 < L， 否则进行归一化
   const Eigen::Vector3d leftHandToShoulder = leftHandRef - leftShoulderPos;
   const double leftHandToShoulderNorm = leftHandToShoulder.norm();
-  if (leftHandToShoulderNorm > maxReach && leftHandToShoulderNorm > 1e-6) {
-    leftHandRef = leftShoulderPos + leftHandToShoulder.normalized() * maxReach;
+  if (leftHandToShoulderNorm > L && leftHandToShoulderNorm > 1e-6) {
+    leftHandRef = leftShoulderPos + leftHandToShoulder.normalized() * L;
   }
 
   // rightHandRef - rightShoulderPos 的模长应该 < L， 否则进行归一化
   const Eigen::Vector3d rightHandToShoulder = rightHandRef - rightShoulderPos;
   const double rightHandToShoulderNorm = rightHandToShoulder.norm();
-  if (rightHandToShoulderNorm > maxReach && rightHandToShoulderNorm > 1e-6) {
-    rightHandRef = rightShoulderPos + rightHandToShoulder.normalized() * maxReach;
+  if (rightHandToShoulderNorm > L && rightHandToShoulderNorm > 1e-6) {
+    rightHandRef = rightShoulderPos + rightHandToShoulder.normalized() * L;
   }
-
-  // Hand clipping changes the elbow circle. Reproject the already-selected
-  // natural/human bending direction onto the new circle instead of preserving
-  // an arbitrary hand-elbow translation vector.
-  leftElbowRef = WheelNaturalElbowGuide::projectElbowToCircle(
-      leftShoulderPos, leftHandRef, leftElbowRef, l1_, l2_, reachMargin);
-  rightElbowRef = WheelNaturalElbowGuide::projectElbowToCircle(
-      rightShoulderPos, rightHandRef, rightElbowRef, l1_, l2_, reachMargin);
+  // 根据hand elbow向量，重新计算elbow
+  leftElbowRef = leftHandRef - leftHandElbowVec;
+  rightElbowRef = rightHandRef - rightHandElbowVec;
 }
 
 }  // namespace HighlyDynamic

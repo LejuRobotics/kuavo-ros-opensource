@@ -1,8 +1,6 @@
 #include "humanoid_controllers/ControlDataManager.h"
-#include <kuavo_msgs/whole_body_ik_record.h>
 #include <kuavo_msgs/SetIncrementalArmTrajLink.h>
 #include <iostream>
-#include <cmath>
 #include <vector>
 #include <ocs2_core/misc/LoadData.h>
 #include <angles/angles.h>
@@ -168,8 +166,6 @@ void ControlDataManager::initializeSubscribers() {
         "/enable_control_state", 1,
         &ControlDataManager::enableControlStateCallback, this);
 
-    arm_traj_received_pub_ = nh_.advertise<sensor_msgs::JointState>(
-        "/vr_incremental/kuavo_arm_traj_shm", 10);
     ROS_INFO("ControlDataManager: All subscribers initialized "
              "(arm traj via ArmTrajReceiver, leg traj on dedicated CallbackQueue)");
     ensureArmTrajReceiveTimingPublishers();
@@ -254,9 +250,6 @@ void ControlDataManager::odomCallback(const nav_msgs::Odometry::ConstPtr& msg) {
         std::lock_guard<std::mutex> lock(motion_mutex_);
         odom_data_.update(odom);
         base_link_pose_.update(base_pose);
-        odom_header_stamp_ = msg->header.stamp;
-        odom_recv_steady_ = std::chrono::steady_clock::now();
-        odom_recv_seen_ = true;
     }
 }
 
@@ -624,26 +617,6 @@ void ControlDataManager::ingestArmJointTrajectory(const double* pos_rad, const d
         traj.tau[i] = (tau != nullptr) ? tau[i] : 0.0;
     }
 
-    // 发布实际收到的手臂轨迹，格式与 IK 节点发布 /kuavo_arm_traj 一致（deg + name + 原始时间戳）
-    if (arm_traj_received_pub_) {
-        sensor_msgs::JointState receivedMsg;
-        receivedMsg.header.stamp = (stamp_nsec != 0)
-            ? ros::Time(static_cast<uint32_t>(stamp_nsec / 1000000000ULL),
-                        static_cast<uint32_t>(stamp_nsec % 1000000000ULL))
-            : ros::Time::now();
-        receivedMsg.position.resize(arm_num_);
-        receivedMsg.velocity.resize(arm_num_);
-        receivedMsg.effort.resize(arm_num_);
-        receivedMsg.name.resize(arm_num_);
-        for (int i = 0; i < arm_num_; ++i) {
-            receivedMsg.name[i] = "arm_joint_" + std::to_string(i + 1);
-            receivedMsg.position[i] = pos_rad[i] * 180.0 / M_PI;
-            receivedMsg.velocity[i] = (vel_rad != nullptr) ? vel_rad[i] * 180.0 / M_PI : 0.0;
-            receivedMsg.effort[i] = (tau != nullptr) ? tau[i] : 0.0;
-        }
-        arm_traj_received_pub_.publish(receivedMsg);
-    }
-
     {
         std::lock_guard<std::mutex> lock(external_state_mutex_);
         arm_external_control_state_.update(traj);
@@ -651,7 +624,6 @@ void ControlDataManager::ingestArmJointTrajectory(const double* pos_rad, const d
 }
 
 void ControlDataManager::legJointTrajCallback(const sensor_msgs::JointState::ConstPtr& msg) {
-    if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
     // disable 期间丢弃新的下肢轨迹指令
     if (!prev_enable_control_.load(std::memory_order_acquire)) return;
 
@@ -771,20 +743,6 @@ void ControlDataManager::publishJointCmdToShm(const kuavo_msgs::jointCmd& jointC
     }
 }
 
-bool ControlDataManager::getDaggerSensorData(SensorData& out) const {
-    std::lock_guard<std::mutex> lock(sensor_mutex_);
-    // This cache stamp is local ROS receipt time, not the hardware sensor clock.
-    // Never wait for another callback from inside a single-threaded service.
-    const double age = (ros::Time::now() - sensor_data_.timestamp).toSec();
-    if (!sensor_data_.valid || !std::isfinite(age) || age < -0.05 || age > 0.2) {
-        ROS_WARN("[DAgger] Sensor cache is not fresh: valid=%d, receipt_age=%.6fs",
-                 sensor_data_.valid, age);
-        return false;
-    }
-    out = sensor_data_.data;
-    return true;
-}
-
 bool ControlDataManager::getRealtimeSensorData(SensorData& out) const {
     // 如果使用共享内存，直接从共享内存获取数据
     if (use_shm_communication_) 
@@ -818,21 +776,6 @@ bool ControlDataManager::getRealtimeOdomData(vector6_t& out) const {
     }
     out = odom_data_.data;
     return false;
-}
-
-bool ControlDataManager::getLatestOdom(vector6_t& out, ros::Time& header_stamp, double& steady_age_sec) const {
-    std::lock_guard<std::mutex> lock(motion_mutex_);
-    if (!odom_recv_seen_) {
-        out.setZero();
-        header_stamp = ros::Time(0);
-        steady_age_sec = 1.0e9;
-        return false;
-    }
-    out = odom_data_.data;
-    header_stamp = odom_header_stamp_;
-    steady_age_sec = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - odom_recv_steady_).count();
-    return true;
 }
 
 bool ControlDataManager::getRealtimeBaseLinkPose(vector_t& out) const {
@@ -944,13 +887,10 @@ bool ControlDataManager::getWholeTorsoCtrl() const {
     return whole_torso_ctrl_;  // 直接返回VR全身控制模式状态
 }
 
-ArmJointTrajectory ControlDataManager::getJointTrajectoryWithDisableGuard(const TimestampedData<ArmJointTrajectory>& storage, ros::Time* receivedAt) const
+ArmJointTrajectory ControlDataManager::getJointTrajectoryWithDisableGuard(const TimestampedData<ArmJointTrajectory>& storage) const
 {
     std::lock_guard<std::mutex> lock(external_state_mutex_);
     ArmJointTrajectory traj = storage.data;
-    if (receivedAt != nullptr) {
-        *receivedAt = storage.timestamp;
-    }
     // disable 期间速度/力矩保持为零
     if (!prev_enable_control_.load(std::memory_order_acquire)) {
         traj.vel.setZero();
@@ -959,15 +899,9 @@ ArmJointTrajectory ControlDataManager::getJointTrajectoryWithDisableGuard(const 
     return traj;
 }
 
-ArmJointTrajectory ControlDataManager::getArmExternalControlState(ros::Time* receivedAt) const
+ArmJointTrajectory ControlDataManager::getArmExternalControlState() const
 {
-    return getJointTrajectoryWithDisableGuard(arm_external_control_state_, receivedAt);
-}
-
-ros::Time ControlDataManager::getArmExternalControlStateTimestamp() const
-{
-    std::lock_guard<std::mutex> lock(external_state_mutex_);
-    return arm_external_control_state_.timestamp;
+    return getJointTrajectoryWithDisableGuard(arm_external_control_state_);
 }
 
 ArmJointTrajectory ControlDataManager::getLegExternalControlState() const

@@ -71,7 +71,7 @@ struct DrakeChestElbowHandBoundsConfig {
 
   // Lower bound on p1 (elbow) XY-plane projection norm: ||p1_xy|| >= minP1XyNorm
   // Constraint: p1_x^2 + p1XyNormYWeight * p1_y^2 >= minP1XyNorm^2
-  double minP1XyNorm = 0.12;      // [m] minimum body-Y keep-out for elbow; keep below ~0.12 so near-body circles are not folded
+  double minP1XyNorm = 0.22;      // [m] minimum XY-plane projection norm for elbow position
   double p1XyNormYWeight = 0.81;  // weight coefficient for p1_y in the XY norm constraint
 };
 
@@ -149,52 +149,6 @@ class DrakeChestElbowHandPointOptSolver final {
 
   void setBounds(const DrakeChestElbowHandBoundsConfig& config) { boundsConfig_ = config; }
 
-  void reanchorFromFkResult(const UpperBodyPoseList& fkResult) {
-    initFromFkResult(fkResult);
-    // External torso motion is a new starting state, not a solver trajectory.
-    // Do not derive velocity/acceleration/jerk across the pause boundary.
-    historySample2_.clear();
-    // Keep successfulSolveCount_: re-anchoring must not restart the warmup
-    // that temporarily ignores the caller's chest position/orientation locks.
-  }
-
-  bool resetDaggerArmReference(const UpperBodyPoseList& fk, bool left, bool right) {
-    auto valid = [&](UpperBodySide side) {
-      const auto& shoulder = fk[side][SHOULDER].p;
-      const auto& elbow = fk[side][ELBOW].p;
-      const auto& hand = fk[side][HAND].p;
-      return shoulder.allFinite() && elbow.allFinite() && hand.allFinite() &&
-             (elbow - shoulder).norm() > 1e-9 && (hand - elbow).norm() > 1e-9;
-    };
-    // Validate both requested sides before changing any state.
-    if ((left && !valid(LEFT)) || (right && !valid(RIGHT))) return false;
-    if (left) {
-      pLeftElbowPrev_ = fk[LEFT][ELBOW].p;
-      pLeftHandPrev_ = fk[LEFT][HAND].p;
-      u1LeftPrev_ = normalizeSafe(pLeftElbowPrev_ - fk[LEFT][SHOULDER].p);
-      u2LeftPrev_ = normalizeSafe(pLeftHandPrev_ - pLeftElbowPrev_);
-    }
-    if (right) {
-      pRightElbowPrev_ = fk[RIGHT][ELBOW].p;
-      pRightHandPrev_ = fk[RIGHT][HAND].p;
-      u1RightPrev_ = normalizeSafe(pRightElbowPrev_ - fk[RIGHT][SHOULDER].p);
-      u2RightPrev_ = normalizeSafe(pRightHandPrev_ - pRightElbowPrev_);
-    }
-    // Rebase only the selected arm's past positions: its initial velocity,
-    // acceleration and jerk are zero; the other arm and sample times survive.
-    for (auto& sample : historySample2_) {
-      if (left) {
-        sample.p1Left = pLeftElbowPrev_;
-        sample.p2Left = pLeftHandPrev_;
-      }
-      if (right) {
-        sample.p1Right = pRightElbowPrev_;
-        sample.p2Right = pRightHandPrev_;
-      }
-    }
-    return true;
-  }
-
   DrakeChestElbowHandSolution solve(const Eigen::Vector3d& pChestRef,
                                     const Eigen::Quaterniond& qChestRef,  // unit quaternion, yaw/pitch-only; roll=0
                                     const Eigen::Vector3d& pLeftElbowRef,
@@ -202,26 +156,18 @@ class DrakeChestElbowHandPointOptSolver final {
                                     const Eigen::Vector3d& pRightElbowRef,
                                     const Eigen::Vector3d& pRightHandRef,
                                     bool updateChestOrientation = true,
-                                    bool updateChestPosition = true,
-                                    bool freezeChestPosition = true,
-                                    double leftElbowTrackingActivation = 1.0,
-                                    double rightElbowTrackingActivation = 1.0,
-                                    bool daggerFixChestToReference = false) {
+                                    bool updateChestPosition = true) {
     using drake::symbolic::Expression;
 
-    // DAgger's explicit per-arm reset supplies current world-space FK points.
-    // Rebuilding them from the previous torso here would undo that reset.
-    if (!daggerFixChestToReference) {
-      syncCachedPointsFromCachedState();  // 防御性初始化，确保cached points与cached state一致
-    }
+    syncCachedPointsFromCachedState();  // 防御性初始化，确保cached points与cached state一致
 
     const double solveStampSec = steadyClockNowSec();
     const bool enableUpdateFlagsByCaller = successfulSolveCount_ >= kUpdateFlagWarmupSuccessFrames;
     const bool updateChestOrientationEffective = enableUpdateFlagsByCaller ? updateChestOrientation : true;
     const bool updateChestPositionEffective = enableUpdateFlagsByCaller ? updateChestPosition : true;
-    const Eigen::Vector3d pChestRefEffective = (daggerFixChestToReference || updateChestPositionEffective) ? pChestRef : pChestPrev_;
+    const Eigen::Vector3d pChestRefEffective = updateChestPositionEffective ? pChestRef : pChestPrev_;
     const Eigen::Quaterniond qChestRefEffective =
-        (daggerFixChestToReference || updateChestOrientationEffective) ? qChestRef.normalized() : qPrev_.normalized();
+        updateChestOrientationEffective ? qChestRef.normalized() : qPrev_.normalized();
     const auto [yawPrev, pitchPrev] = yawPitchFromQuatZYYawPitch(qPrev_);
 
     drake::solvers::MathematicalProgram prog;
@@ -244,33 +190,17 @@ class DrakeChestElbowHandPointOptSolver final {
     // -----------------------------
     // Bounds constraints (box)
     // -----------------------------
-    if (daggerFixChestToReference) {
-      prog.AddBoundingBoxConstraint(pChestRef, pChestRef, pChest);
-    } else {
-      prog.AddBoundingBoxConstraint(boundsConfig_.chestLb, boundsConfig_.chestUb, pChest);
-    }
+    prog.AddBoundingBoxConstraint(boundsConfig_.chestLb, boundsConfig_.chestUb, pChest);           // chest box
     prog.AddBoundingBoxConstraint(boundsConfig_.leftHandLb, boundsConfig_.leftHandUb, p2Left);     // left hand box
     prog.AddBoundingBoxConstraint(boundsConfig_.rightHandLb, boundsConfig_.rightHandUb, p2Right);  // right hand box
-    if (daggerFixChestToReference) {
-      const auto angles = yawPitchFromQuatZYYawPitch(qChestRefEffective);
-      const double target = angles.first;
-      prog.AddBoundingBoxConstraint(target, target, yaw);
-    } else {
     prog.AddBoundingBoxConstraint(boundsConfig_.yawLb, boundsConfig_.yawUb, yaw);                  // yaw 1 dim limit
-    }
-    if (daggerFixChestToReference) {
-      const auto angles = yawPitchFromQuatZYYawPitch(qChestRefEffective);
-      const double target = angles.second;
-      prog.AddBoundingBoxConstraint(target, target, pitch);
-    } else {
     prog.AddBoundingBoxConstraint(boundsConfig_.pitchLb, boundsConfig_.pitchUb, pitch);            // pitch 1 dim limit
-    }
-    if (!daggerFixChestToReference && !updateChestPositionEffective && freezeChestPosition) {
+    if (!updateChestPositionEffective) {
       for (int i = 0; i < 3; ++i) {
         prog.AddConstraint(pChest(i) == pChestPrev_(i));
       }
     }
-    if (!daggerFixChestToReference && !updateChestOrientationEffective) {
+    if (!updateChestOrientationEffective) {
       prog.AddBoundingBoxConstraint(yawPrev, yawPrev, yaw);
       prog.AddBoundingBoxConstraint(pitchPrev, pitchPrev, pitch);
     }
@@ -333,22 +263,16 @@ class DrakeChestElbowHandPointOptSolver final {
     prog.AddCost(weightConfig_.wqv0.x() * qVec_v0(0) * qVec_v0(0) + weightConfig_.wqv0.y() * qVec_v0(1) * qVec_v0(1) +
                  weightConfig_.wqv0.z() * qVec_v0(2) * qVec_v0(2));
 
-    // Position continuity must reference the previous elbow, never the chest
-    // center.  Pulling p1 toward pChest creates an inward bias that competes
-    // with the natural-elbow guide and drives retraction toward the waist.
-    prog.AddQuadraticErrorCost(weightConfig_.qv1 * I3, pLeftElbowPrev_, p1Left);
-    prog.AddQuadraticErrorCost(weightConfig_.qv1 * I3, pRightElbowPrev_, p1Right);
+    // keep elbows close to previous chest center (pull-back term)
+    prog.AddQuadraticErrorCost(weightConfig_.qv1 * I3, pChestPrev_, p1Left);
+    prog.AddQuadraticErrorCost(weightConfig_.qv1 * I3, pChestPrev_, p1Right);
 
     // left arm tracking
-    const double leftElbowTrackingWeight =
-        weightConfig_.q1 * std::clamp(leftElbowTrackingActivation, 0.0, 1.0);
-    prog.AddQuadraticErrorCost(leftElbowTrackingWeight * I3, pLeftElbowRef, p1Left);
+    prog.AddQuadraticErrorCost(weightConfig_.q1 * I3, pLeftElbowRef, p1Left);
     prog.AddQuadraticErrorCost(weightConfig_.q2 * I3, pLeftHandRef, p2Left);
 
     // right arm tracking
-    const double rightElbowTrackingWeight =
-        weightConfig_.q1 * std::clamp(rightElbowTrackingActivation, 0.0, 1.0);
-    prog.AddQuadraticErrorCost(rightElbowTrackingWeight * I3, pRightElbowRef, p1Right);
+    prog.AddQuadraticErrorCost(weightConfig_.q1 * I3, pRightElbowRef, p1Right);
     prog.AddQuadraticErrorCost(weightConfig_.q2 * I3, pRightHandRef, p2Right);
 
     const SolverStateSample* tMinus1Vel = nullptr;
@@ -450,12 +374,9 @@ class DrakeChestElbowHandPointOptSolver final {
     // -----------------------------
     // Warm-start from cached previous solution
     // -----------------------------
-    prog.SetInitialGuess(pChest, daggerFixChestToReference ? pChestRef : pChestPrev_);
-    const auto initialAngles = daggerFixChestToReference
-                                   ? yawPitchFromQuatZYYawPitch(qChestRefEffective)
-                                   : std::make_pair(yawPrev, pitchPrev);
-    prog.SetInitialGuess(yaw, initialAngles.first);
-    prog.SetInitialGuess(pitch, initialAngles.second);
+    prog.SetInitialGuess(pChest, pChestPrev_);
+    prog.SetInitialGuess(yaw, yawPrev);
+    prog.SetInitialGuess(pitch, pitchPrev);
     prog.SetInitialGuess(u1Left, u1LeftPrev_);
     prog.SetInitialGuess(u2Left, u2LeftPrev_);
     prog.SetInitialGuess(u1Right, u1RightPrev_);

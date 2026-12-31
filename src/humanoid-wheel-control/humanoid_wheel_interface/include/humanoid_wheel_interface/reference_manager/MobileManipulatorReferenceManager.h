@@ -2,14 +2,9 @@
 
 #include <ros/ros.h>
 #include <std_msgs/Float64MultiArray.h>
-#include <std_msgs/Float32MultiArray.h>
 #include <std_msgs/Bool.h>
 #include <std_msgs/Float32.h>
 #include <atomic>
-#include <mutex>
-#include <algorithm>
-#include <chrono>
-#include <cstdint>
 #include <sensor_msgs/JointState.h>
 #include <std_msgs/Int8.h>
 #include <std_msgs/Int8MultiArray.h>
@@ -24,14 +19,11 @@
 #include <kuavo_msgs/accessIkSolve.h>
 #include <kuavo_msgs/eePoseReachError.h>
 #include <kuavo_msgs/sensorsData.h>
-#include <leju_mobile_base_msgs/BaseCmdVelStatus.h>
-#include <kuavo_msgs/ChassisTakeoverState.h>
 #include <std_srvs/SetBool.h>
 #include <std_srvs/Trigger.h>
 
 #include <ocs2_oc/synchronized_module/ReferenceManager.h>
 #include "humanoid_wheel_interface/ManipulatorModelInfo.h"
-#include "humanoid_wheel_interface/motion_planner/TorsoYawTarget.h"
 #include "ocs2_robotic_tools/common/RotationTransforms.h"
 #include "ocs2_pinocchio_interface/PinocchioInterface.h"
 #include "humanoid_interface/common/TopicLogger.h"
@@ -157,52 +149,6 @@ public:
   void setEnableTorsoPoseTargetTrajectories(bool flag) { enableTorsoPoseFlag_ = flag; }
   const bool getEnableBaseTrack() const { return enableBaseTrackFlag_; }
   void setEnableBaseTrack(bool flag) { enableBaseTrackFlag_ = flag; }
-  // 肩部关节的紧约束
-  const bool getEnableShoulderTight() const { return enableShoulderTightFlag_[0] || enableShoulderTightFlag_[1]; }
-  const bool getEnableShoulderTightForArm(int armIdx) const { return enableShoulderTightFlag_[armIdx]; }
-  void setEnableShoulderTight(bool flag,int armIdx) { enableShoulderTightFlag_[armIdx] = flag; }
-  void setEnableShoulderTighteningForArm(int armIdx, bool flag) { enableShoulderTightFlag_[armIdx] = flag; }
-  // 肩部收紧松弛系数 alpha (1=收紧/锁肩, 0=释放), 供 shoulderTightenCost 自适应权重使用
-  const scalar_t getShoulderTightAlpha(int armIdx) const { return shoulderTightAlpha_[armIdx]; }
-  void setShoulderTightAlpha(int armIdx, scalar_t alpha) { shoulderTightAlpha_[armIdx] = alpha; }
-  // α 变化限速 (rate limiter): 每周期最多变化 step, 得到统一爬升/回落速度 (线性斜坡, 非指数)
-  // 上升(锁肩)用 step_up, 下降(释放)用 step_down
-  void updateShoulderTightAlpha(int armIdx, scalar_t alphaRaw) {
-    const scalar_t raw = std::max(0.0, std::min(1.0, alphaRaw));
-    scalar_t& alpha = shoulderTightAlpha_[armIdx];
-    const scalar_t delta = raw - alpha;
-    if (delta >= 0.0) {
-      alpha += std::min(delta, shoulderTightAlphaStepUp_);
-    } else {
-      alpha += std::max(delta, -shoulderTightAlphaStepDown_);
-    }
-  }
-  const scalar_t getShoulderTightAlphaStepUp() const { return shoulderTightAlphaStepUp_; }
-  const scalar_t getShoulderTightAlphaStepDown() const { return shoulderTightAlphaStepDown_; }
-  void setShoulderTightAlphaStepUp(scalar_t step) { shoulderTightAlphaStepUp_ = step; }
-  void setShoulderTightAlphaStepDown(scalar_t step) { shoulderTightAlphaStepDown_ = step; }
-
-  // 方案B: H_task 改用参考末端速度 (消除实测位姿反馈), 速度归一化尺度 v_max [m/s]
-  const scalar_t getShoulderVMax() const { return shoulderVMax_; }
-  void setShoulderVMax(scalar_t v) { shoulderVMax_ = v; }
-  // 方案B: α 临界阻尼二阶低通的自然频率 (rad/s), 去掉斜坡拐点使 α 轨迹 C1 连续
-  const scalar_t getShoulderAlphaW() const { return shoulderAlphaW_; }
-  void setShoulderAlphaW(scalar_t w) { shoulderAlphaW_ = w; }
-  // 方案D: 锚定冻结/跟踪阈值 —— α≥此值冻结参考(收紧), α<此值跟踪当前肩部姿态(释放)
-  const scalar_t getShoulderRefAnchorTh() const { return shoulderRefAnchorTh_; }
-  void setShoulderRefAnchorTh(scalar_t th) { shoulderRefAnchorTh_ = th; }
-  // 方案D: 配置每臂肩关节的状态下标 (由 getShoulderTightenCost 写入), 供锚定参考使用
-  void setShoulderStateIndicesForArm(int armIdx, const std::vector<size_t>& indices) { shoulderStateIndicesForArm_[armIdx] = indices; }
-  // 方案D: 当前锚定参考 (与 stateDim 等长, 仅肩部条目有效), 供 shoulderTightenCost 读取
-  const vector_t& getShoulderRefAnchorState() const { return shoulderRefAnchorState_; }
-  // 方案D: 该臂锚定是否已初始化 (未初始化时 cost 应回退到参考轨迹, 避免锚定为零猛拉)
-  bool getShoulderRefAnchorInit(int armIdx) const { return shoulderRefAnchorInit_[armIdx]; }
-
-  // 每周期计算肩部收紧 α: H_joint(肘腕限位余量) × H_task(参考末端速度) → σ 合成 → 限速+二阶低通, 返回滤波后 α
-  scalar_t computeShoulderTightAlpha(int armIdx, scalar_t initTime, const vector_t& initState);
-
-  // 底盘接管状态 (/odom/chassis_takeover_state): true 表示外部拥有底盘控制权
-  bool isChassisTakeover() const { return chassisTakeoverActive_.load(std::memory_order_acquire); }
 
   // 末端跟踪优先级调整的相关函数
   const bool getIsFocusEeStatus() const { return isFocusEe_; }
@@ -274,15 +220,10 @@ protected:
   void calcRuckigTrajWithTorsoPose(double initTime, const vector_t &targetTorsoPose, double desiredTime = 0.0);
   void generateTorsoPoseTargetWithRuckig(double initTime, double finalTime, double dt);
   void resetTorsoPoseRuckig(double initTime, const vector_t& initState, bool rePlanning);
-  void resetTorsoControlPoseWithRuckig(double initTime, const vector_t& initState, bool isServiceReset);
+  void resetTorsoControlPoseWithRuckig(double initTime, const vector_t& initState);
   // torso vel/delta: integrate onto cmdTorsoPose_ (sole open-loop final target);
   // Ruckig only tracks it. dt = clamp(ΔinitTime) for sim/real period variation.
-  void applyTorsoVelDeltaCommands(scalar_t initTime, const vector_t& initState);
-  void releaseTorsoRotationControl();
-  // z-coupled x envelope（与 mobile_manipulator_joy getTorsoMaxX 一致）：降 z 时收回超限 x，避免 pitch=0 不可达而前倾
-  double getTorsoWorkspaceMaxX(double z_increment) const;
-  // 钳制 cmdTorsoPose_ 到工作空间；若有修改返回 true（调用方需重规划 Ruckig）
-  bool clampCmdTorsoPoseToWorkspace(const vector_t* previousPose = nullptr);
+  void applyTorsoVelDeltaCommands(scalar_t initTime);
   // cmdLegJoint
   void calcRuckigTrajWithLegJoint(double initTime, const vector_t &targetLegJoint, double desiredTime = 0.0);
   void resetLegJointRuckig(double initTime, const vector_t& initState, bool rePlanning);
@@ -292,19 +233,10 @@ protected:
   
   double targetYawPreProcess(double currentYaw, double targetYaw);
   void setChassisControl(scalar_t initTime, scalar_t finalTime, const vector_t& initState);
-  bool isBaseNearStationary() const;
-
-  // 底盘接管状态处理: 接管时停止底盘位置跟踪, 释放时把参考重锚到实测位姿
-  void chassisTakeoverStateCallback(const kuavo_msgs::ChassisTakeoverState::ConstPtr& msg);
-  void enterChassisTakeover(scalar_t initTime, const vector_t& initState);
-  void exitChassisTakeover(scalar_t initTime, const vector_t& initState);
-  void clearBaseCommandStorage(const vector_t& initState);
-  void holdBaseReferenceAtActual(const vector_t& initState);
   void setArmControl(int armIdx, scalar_t initTime, scalar_t finalTime, const vector_t& initState);
   void setTorsoControl(scalar_t initTime, scalar_t finalTime, const vector_t& initState);
-  void updateShoulderRefAnchor(int armIdx, const vector_t& initState, scalar_t alphaPrev);
-  void resetAllMpcTraj(scalar_t initTime, const vector_t& initState, bool isServiceReset);
-  void resetAllMpcTrajAndTarget(scalar_t initTime, const vector_t& initState, bool isServiceReset);
+  void resetAllMpcTraj(scalar_t initTime, const vector_t& initState);
+  void resetAllMpcTrajAndTarget(scalar_t initTime, const vector_t& initState);
   void updateTimedSchedulerCurrentState(scalar_t initTime, const vector_t& initState);
   void updateTimedSchedulerTargetTraj(void);
   void updateTimedOfflineTraj(scalar_t initTime, scalar_t finalTime);
@@ -400,17 +332,8 @@ private:
   // 下肢重置相关
   double resetTorsoTime_{0.0};
   double resetTorsoInitTime_{0.0};
-  // service 线程读取的时间快照；控制线程更新，避免直接读取普通 double。
-  std::atomic<double> currentMpcTime_{0.0};
-  std::atomic<double> resetTorsoWindowEnd_{0.0};
-  std::atomic<bool> isResetTorso_{false};
+  bool isResetTorso_{false};
   bool isResetTorsoRePlanning_{false};
-  // #3973: service 调用起到复位窗口结束期间丢弃躯干开环指令，避免 VR 双击后紧跟的
-  // /cmd_lb_torso_pose 覆盖 cmdTorsoPose_（原先靠开环快照回避，见 #3991）
-  std::atomic<bool> torsoResetWindowActive_{false};
-  // request 与 window 必须作为一组状态迁移，避免 service 线程与控制线程交错写入。
-  std::mutex resetTorsoStateMtx_;
-  ros::Publisher torsoResetWindowActivePub_;
   Eigen::VectorXd torsoResetMaxVel_;
   ros::ServiceServer resetTorsoStatusServiceServer_;
 
@@ -425,10 +348,6 @@ private:
 
   // 声明多线程spinner
   ros::AsyncSpinner asyncSpinner_;
-
-  // 底盘运动模式相关
-  bool baseCmdVelStatus_{true};
-  ros::Subscriber base_cmd_vel_status_sub_;
 
   // 判断末端位姿运动后的误差
   ros::Subscriber sensors_data_sub_;
@@ -479,22 +398,12 @@ private:
   Eigen::Vector4d initialTorsoQuat_;
   Eigen::VectorXd cmdTorsoPose_;
   std::mutex cmdTorsoPose_mtx_;
-  // 躯干开环工作空间（相对 initialTorsoPos_；与 Joy 侧 clamp 对齐）
-  double torsoWsMinX_{0.0};
-  double torsoWsMaxX_{0.25};
-  double torsoWsMinZ_{0.0};
-  double torsoWsMaxZ_{0.32};
-  double torsoWsMinPitch_{0.0};
-  double torsoWsMaxPitch_{0.5235};
-  double torsoWsMinYaw_{-kTorsoYawTargetLimit};
-  double torsoWsMaxYaw_{kTorsoYawTargetLimit};
   bool isCmdTorsoPoseUpdated_{false};
   double cmdTorsoPoseDesiredTime_{0.0};
   ros::Subscriber targetTorsoPoseSubscriber_;
   ros::Publisher targetTorsoPoseReachTimePub_;
   bool torsoModeFlag_{true}; // true: 笛卡尔控制模式, false: 关节控制模式
   ros::ServiceServer getLbTorsoInitialPoseServiceServer_;
-  ros::Publisher shoulderTightAlphaPub_;   // 发布肩部收紧 α [左臂, 右臂] 便于 rqt 监控
 
   // 躯干速度 / 相对位移指令（开环最终目标只在 cmdTorsoPose_）
   // Twist 布局与 /cmd_lb_torso_pose 一致: linear.x/z, angular.z=yaw, angular.y=pitch
@@ -513,18 +422,6 @@ private:
   bool hasTorsoVelIntegrateTime_{false};
   static constexpr scalar_t kTorsoVelTimeout_{0.3};
   ros::Subscriber targetTorsoVelSubscriber_;
-  ros::Subscriber targetTorsoRotationVelSubscriber_;
-  ros::Publisher torsoRotationLockPub_;
-  bool torsoRotationRequested_{false};  // cmdTorsoVel_mtx_ 保护
-  bool torsoRotationActive_{false};     // 仅规划线程访问
-  bool torsoTranslationFromRotation_{false};  // FK 接续的平移目标只允许主动向包络内移动
-  bool torsoReachabilityManaged_{false};  // 速度/增量目标已按关节可达性过滤，空闲时不再投影
-  bool torsoTranslationNeedsReset_{false};  // 平移目标改变后，RT 还需恢复位置
-  bool torsoTranslationResetPending_{false};  // 旋转复位完成后执行位置复位
-  Eigen::Vector4d torsoRotationJointTarget_{Eigen::Vector4d::Zero()};
-  // yaw/pitch-only oneshot 在尚未进入旋转组时暂存；进入时折入关节目标，避免双话题竞态丢 yaw。
-  Eigen::Vector4d pendingTorsoRotationDelta_{Eigen::Vector4d::Zero()};  // [dx,dz,dyaw,dpitch]，仅用 [2]/[3]
-  bool hasPendingTorsoRotationDelta_{false};  // 仅规划线程访问
   ros::Subscriber targetTorsoDeltaSubscriber_;
   ros::Publisher torsoOpenLoopStatePub_;    // /torso_open_loop_state: 4D pose [x,z,yaw,pitch]
 
@@ -604,15 +501,6 @@ private:
   vector_t reset_state_;
   bool isEnableControl() const { return enable_control_.load(std::memory_order_acquire); }
 
-  // 底盘接管状态 (话题 /odom/chassis_takeover_state)
-  // 回调线程只更新原子状态; 参考切换统一在 modifyReferences 中按状态边沿处理
-  ros::Subscriber chassisTakeoverStateSub_;
-  std::atomic<bool> chassisTakeoverActive_{false};              // 当前是否处于接管
-  std::atomic<bool> chassisTakeoverStateReceived_{false};       // 是否收到过接管状态
-  std::atomic<uint64_t> chassisTakeoverEdgeCounter_{0};         // 状态边沿计数, 回调线程自增
-  uint64_t handledChassisTakeoverEdgeCounter_{0};               // MPC 线程已处理的边沿计数
-  bool baseTrackEnabledBeforeTakeover_{true};                   // 进入接管前的底盘跟踪使能, 释放时恢复
-
   // 关节控制默认为外部控制模式
   LbArmControlServiceMode currentArmControlMode_ = LbArmControlServiceMode::EXTERN_CONTROL; 
 
@@ -631,30 +519,6 @@ private:
   bool enableLegJointTrackFlag_{false};
   bool enableTorsoPoseFlag_{false};
   bool enableBaseTrackFlag_{true};
-  bool enableShoulderTightFlag_[2]{false, false};                 // 肩部关节的紧约束
-  ocs2::vector_t shoulderTightAlpha_{ocs2::vector_t::Constant(2, 1.0)};  // 肩部收紧松弛系数 [左臂, 右臂]
-  scalar_t shoulderTightAlphaStepUp_{0.02};                   // α 上升(锁肩)每周期最大变化量: 统一爬升速度
-  scalar_t shoulderTightAlphaStepDown_{0.05};                 // α 下降(释放)每周期最大变化量: 统一回落速度
-  // 肩部收紧 α 调度参数 (对应 mpc_cost.md 自动松弛)
-  scalar_t shoulderHThOn_{0.20};                                 // H_joint 锁肩阈值 (滞回): 余量高于此才锁肩
-  scalar_t shoulderHThOff_{0.15};                                // H_joint 解锁阈值 (滞回): 余量低于此才解锁
-  scalar_t shoulderTThOn_{0.25};                                 // H_task 锁肩阈值 (滞回): 位移低于此才锁肩
-  scalar_t shoulderTThOff_{0.30};                                // H_task 解锁阈值 (滞回): 位移高于此才解锁
-  scalar_t shoulderK1_{30.0};                                   // H_joint sigmoid 斜率
-  scalar_t shoulderK2_{30.0};                                   // H_task sigmoid 斜率
-  scalar_t shoulderDMax_{0.1};                                  // 典型大幅末端位移 [m] (旧 H_task 用, 已由 v_max 替代)
-  scalar_t shoulderVMax_{0.2};                                  // 方案B: 参考末端速度归一化尺度 [m/s], H_task=v/v_max
-  scalar_t shoulderAlphaW_{6.0};                                // 方案B: α 二阶低通自然频率 [rad/s] (临界阻尼)
-  scalar_t shoulderAlphaFilterY_[2]{1.0, 1.0};                  // 方案B: α 二阶低通状态 [左臂, 右臂]
-  scalar_t shoulderAlphaFilterYd_[2]{0.0, 0.0};                 // 方案B: α 二阶低通导数状态 [左臂, 右臂]
-  bool shoulderAlphaFilterInit_[2]{false, false};               // 方案B: α 滤波是否已初始化
-  std::vector<std::vector<size_t>> shoulderRelaxStateIndices_;  // 每臂肘腕关节的状态下标 [左臂, 右臂]
-
-  // 方案D: 肩部收紧参考锚定 —— 释放时跟踪当前肩部姿态, 收紧(α≥阈值)时冻结, 供成本作肩部参考
-  std::vector<std::vector<size_t>> shoulderStateIndicesForArm_{{}, {}};  // 每臂肩关节的状态下标 [左臂, 右臂]
-  vector_t shoulderRefAnchorState_;                            // 与 stateDim 等长的锚定参考 (仅肩部条目有效), 构造时初始化
-  bool shoulderRefAnchorInit_[2]{false, false};                // 每臂锚定是否已初始化 (避免 α 高时锚定为零猛拉)
-  scalar_t shoulderRefAnchorTh_{0.5};                          // 锚定冻结/跟踪阈值: α≥此值冻结, α<此值跟踪当前
 
   // 规划器周期
   double ruckigDt_{0.0};
@@ -674,7 +538,6 @@ private:
   double isofflineTrajUpdateStartTime_{0.0};
   bool offlineTrajDisable_{true};
   bool trajFrameUpdate_{false};
-  std::atomic<bool> mm_no_elbow_data_{false};
 
   // 多规划器时间同步相关
   ros::ServiceServer setLbTimedPosCmdServiceServer_;
@@ -699,11 +562,6 @@ private:
   Eigen::VectorXd cmdVel_prevTargetPose_;
   Eigen::VectorXd cmdVel_prevTargetVel_;
   Eigen::VectorXd cmdVel_prevTargetAcc_;
-
-  // vel→pose hold 切换后：actual 未停稳前持续锚定 ref，避免过早锁定 (#3867)
-  bool chassisPoseHoldFollowActual_{false};
-  int chassisPoseHoldSettleCnt_{0};
-  vector_t actualBaseVel_{vector_t::Zero(3)};
 
   // 当前实际机器人状态
   vector_t currentActualState_;
@@ -740,7 +598,6 @@ private:
 
   // 下肢关节规划器, 单位: rad
   std::shared_ptr<cmdPosePlannerWithRuckig> legJointPlannerRuckigPtr_;
-  std::shared_ptr<cmdPosePlannerWithRuckig> torsoRotationPlannerRuckigPtr_;
   double legJoint_plannerInitialTime_{0.0};
   Eigen::VectorXd legJoint_prevTargetPose_;
   Eigen::VectorXd legJoint_prevTargetVel_;

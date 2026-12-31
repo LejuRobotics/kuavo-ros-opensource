@@ -1,4 +1,3 @@
-from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -7,38 +6,22 @@ from humanoid_plan_arm_trajectory.srv import planArmTrajectoryBezierCurve, planA
 from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveCubicPoint
 from kuavo_msgs.srv import changeArmCtrlMode, switchToNextController, getControllerList, switchController, SetString, SetStringRequest
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
-from utils.h12_log_serial import get_h12_log_channel_error
-from utils.h12_vr_launch_config import (
-    H12VrLaunchConfigError,
-    apply_ik_backend_controller_launch,
-    resolve_vr_remote_launch_command,
-)
-from utils.vr_connect_gate import (
-    DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD,
-    QUEST3_CONNECTED_PARAM,
-    VR_QUEST_CONNECT_TIMEOUT_SEC,
-    capture_tmux_pane_tail,
-    describe_quest_connect_timeout,
-    reset_quest3_connected_for_new_session,
-    resolve_launch_vr_cmd,
-    wait_for_quest3_connected,
-)
+from utils.h12_vr_launch_config import build_vr_launch_args, H12VrLaunchConfigError
 
 # 导入RobotVersion，兼容不同环境
 try:
-    from robot_version import RobotVersion, is_wheel_arm_version
+    from robot_version import RobotVersion
 except ImportError:
     import rospkg
     rospack = rospkg.RosPack()
     import sys
     sys.path.insert(0, os.path.join(rospack.get_path('kuavo_common'), 'python'))
-    from robot_version import RobotVersion, is_wheel_arm_version
+    from robot_version import RobotVersion
 
 import time
 import signal
 import datetime
 import json
-from std_msgs.msg import String, Int8
 from std_srvs.srv import Trigger, TriggerRequest
 
 import threading
@@ -50,10 +33,9 @@ except ImportError:
     print("pyserial 库未安装，正在尝试安装...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "pyserial"])
     import serial
-from kuavo_msgs.srv import playmusic, playmusicRequest, playmusicResponse
+from h12pro_controller_node.srv import playmusic, playmusicRequest, playmusicResponse
 from h12pro_controller_node.srv import ExecuteArmAction, ExecuteArmActionRequest, ExecuteArmActionResponse
 from h12pro_controller_node.msg import RobotActionState
-from kuavo_msgs.msg import ControllerSwitchEvent
 import os
 # import netifaces
 import json
@@ -220,11 +202,6 @@ def send_wifi_info_to_serial(serial_device="/dev/H12_log_channel", baudrate=5760
     :param baudrate: 波特率
     :return: bool, 发送是否成功
     """
-    h12_log_error = get_h12_log_channel_error(serial_device)
-    if h12_log_error:
-        print("拒绝打开 H12 日志串口：{}".format(h12_log_error))
-        return False
-
     try:
         wifi_info = get_wifi_info()
         # 构造指定格式的数据
@@ -258,11 +235,6 @@ def _wifi_report_loop(serial_device, baudrate, interval=1.0):
     :param interval: 上报间隔（秒）
     """
     global _wifi_report_stop_event
-    h12_log_error = get_h12_log_channel_error(serial_device)
-    if h12_log_error:
-        print("拒绝启动 H12 WiFi 上报：{}".format(h12_log_error))
-        return
-
     ser = None
     try:
         ser = serial.Serial(serial_device, baudrate, timeout=1)
@@ -326,13 +298,6 @@ def stop_wifi_info_report():
 _switch_controller_lock = threading.Lock()
 _switch_controller_cooling_until = 0.0  # 冷却期结束时间戳
 SWITCH_CONTROLLER_COOLDOWN = 3.0  # 冷却期时长（秒）
-# 可与 mpc 互相切换的 amp 侧控制器（switch_controller_callback 使用）
-# 当前控制器只要在此列表内即可切到 mpc；从 mpc 切回时固定切到 amp_controller
-AMP_FAMILY_CONTROLLER = "amp_assemble_controller"
-SWITCHABLE_AMP_CONTROLLERS = (
-    "amp_controller", "amp_wild_controller", "amp_run_controller",
-    "amp_wild_imp_controller", AMP_FAMILY_CONTROLLER,
-)
 _depth_loco_restore_controller_name = None  # 进入 depth_loco_controller 前的控制器名
 current_dir = os.path.dirname(os.path.abspath(__file__))
 config_dir = os.path.join(os.path.dirname(current_dir), "config")
@@ -340,43 +305,11 @@ ACTION_FILE_FOLDER = "~/.config/lejuconfig/action_files"
 ROS_BAG_LOG_SAVE_PATH = "~/.log/vr_remote_control/rosbag"
 HUMANOID_ROBOT_SESSION_NAME = "humanoid_robot"
 VR_REMOTE_CONTROL_SESSION_NAME = "vr_remote_control"
-LAUNCH_HUMANOID_ROBOT_SIM_CMD = "roslaunch humanoid_controllers load_kuavo_mujoco_sim.launch joystick_type:=h12 start_way:=auto run_mujoco_camera:=true"
+LAUNCH_HUMANOID_ROBOT_SIM_CMD = "roslaunch humanoid_controllers load_kuavo_mujoco_sim.launch joystick_type:=h12 start_way:=auto"
 # LAUNCH_HUMANOID_ROBOT_SIM_CMD = "roslaunch humanoid_controllers load_kuavo_mujoco_sim.launch joystick_type:=h12"
 LAUNCH_HUMANOID_ROBOT_REAL_CMD = "roslaunch humanoid_controllers load_kuavo_real.launch joystick_type:=h12 start_way:=auto"
 LAUNCH_HUMANOID_ROBOT_REAL_WHEEL_CMD = "roslaunch humanoid_controllers load_kuavo_real_wheel.launch joystick_type:=h12 start_way:=auto"
-
-# ===== G11 屏幕选型(joy_node 进程内共享, 模块级变量) =====
-#   ""         = 未选择(首页直接实体H启动) -> launch_humanoid_robot 走 kuavo.json 推断
-#   "humanoid" = 屏幕选了人型二级菜单 -> 双校验后强制 load_kuavo_real.launch
-#   "wheel"    = 屏幕选了轮臂二级菜单 -> 双校验后强制 load_kuavo_real_wheel.launch
-_g11_robot_kind = ""
-
-def set_g11_robot_kind(kind: str) -> None:
-    """由 joy_node(ocs2_h12pro_node.py) 在 G11 屏幕页面变化时调用: 绑定/清除选型。"""
-    global _g11_robot_kind
-    kind = (kind or "").lower()
-    if kind not in ("", "humanoid", "wheel"):
-        raise ValueError(f"invalid g11 robot kind: {kind}")
-    _g11_robot_kind = kind
-
-def get_g11_robot_kind() -> str:
-    return _g11_robot_kind
-
-# ===== G11 CH14 单 bit 状态(屏幕遥控设置, 持续保持上报) =====
-# CH14 四档组合: 1162(都关)/1170(force)/1178(claw)/1186(都开)
-#   force = 启动前必须选择机器人类型(首页未选按H拒绝启动)
-_g11_boot_force = False
-
-def set_g11_boot_force(force: bool) -> None:
-    """由 joy_node(ocs2_h12pro_node.py) 读取屏幕 CH14 force 位后调用。"""
-    global _g11_boot_force
-    _g11_boot_force = bool(force)
-
-def get_g11_boot_force() -> bool:
-    return _g11_boot_force
-
-_LAUNCH_VR_ENV = os.getenv("LAUNCH_VR_REMOTE_CONTROL_CMD")
-LAUNCH_VR_REMOTE_CONTROL_CMD, LAUNCH_VR_USED_DEFAULT = resolve_launch_vr_cmd(_LAUNCH_VR_ENV)
+LAUNCH_VR_REMOTE_CONTROL_CMD = os.getenv("LAUNCH_VR_REMOTE_CONTROL_CMD")
 ROS_MASTER_URI = os.getenv("ROS_MASTER_URI")
 ROS_IP = os.getenv("ROS_IP")
 ROS_HOSTNAME = os.getenv("ROS_HOSTNAME")
@@ -422,21 +355,9 @@ def robot_action_state_callback(msg):
     # rospy.loginfo(f" ---------- ROBOT_ACTION_STATUS ---------- : {ROBOT_ACTION_STATUS}")
 rospy.Subscriber('/robot_action_state', RobotActionState, robot_action_state_callback)
 
-# 保留原有两份缓存，仅在机器人启停边界同时清理。
-_action_state_reset_callback = None
-
-def reset_robot_action_state():
-    global ROBOT_ACTION_STATUS, robot_action_executing
-    ROBOT_ACTION_STATUS = 0
-    robot_action_executing = False
-    if _action_state_reset_callback is not None:
-        _action_state_reset_callback()
-
-
 # 全局话题发布
 joy_pub = rospy.Publisher('/joy', Joy, queue_size=10)
 com_pose_pub = rospy.Publisher('/cmd_pose', Twist, queue_size=10)
-nav_switch_pub = rospy.Publisher('/humanoid_controller/nav_switch_rl_controller_by_name', String, queue_size=10)
 # 控制拨杆
 BUTTON_A = 0
 BUTTON_B = 1
@@ -683,11 +604,11 @@ def is_not_wheel_robot(event):
     轮臂机器人版本号以6开头（60-69），禁止切换walk/trot步态
     返回True允许状态切换，返回False阻止切换
     """
-    # 轮臂: major=6，以及 410062/410063（编码后 major 不再是 6）
+    # 判断是否为轮臂机器人(6代: major=6)
     robot_version = os.environ.get('ROBOT_VERSION', '0')
     is_wheel = False
     try:
-        is_wheel = is_wheel_arm_version(robot_version)
+        is_wheel = RobotVersion.create(int(robot_version)).start_with(major=6)
     except (ValueError, TypeError):
         rospy.logerr(f"ROBOT_VERSION环境变量格式错误: {robot_version}，默认不为轮臂")
 
@@ -697,108 +618,18 @@ def is_not_wheel_robot(event):
     rospy.loginfo(f"[Condition] 当前为非轮臂机器人（version={robot_version}），允许切换walk/trot步态。")
     return True
 
-# 机型归类: 优先按 ROBOT_VERSION 的 major 判定(人型 50-59 / 轮臂 60-69);
-# major 判不出来时(如 4x/7x 等型号)再回退按 kuavo.json 的 ROBOT_MODULE 推断 ——
-# 与下方 launch 选择同一真源。否则屏幕端「启动前必须选类型」默认开启时,
-# 4x/7x 机型一选类型就会被判"无法识别"而拒绝启动(屏幕无回读, 表现为点启动没反应)。
-_ROBOT_MODULE_KIND = {
-    "KUAVO": "humanoid",
-    "KUAVO5": "humanoid",
-    "ROBAN2": "humanoid",
-    "LUNBI": "wheel",
-    "LUNBI_V62": "wheel",
-}
-
-def _robot_module_of_version(robot_version: str) -> str:
-    """读 kuavo_v<version>/kuavo.json 的 ROBOT_MODULE; 读取失败返回 ''。"""
-    try:
-        kuavo_json = os.path.join(
-            kuavo_ros_control_ws_path, "src", "kuavo_assets", "config",
-            f"kuavo_v{robot_version}", "kuavo.json")
-        with open(kuavo_json, "r") as f:
-            return str(json.load(f).get("ROBOT_MODULE", ""))
-    except Exception:
-        return ""
-
-def _robot_kind_from_version(robot_version: str) -> str:
-    try:
-        rv = RobotVersion.create(int(robot_version))
-    except (ValueError, TypeError):
-        rv = None
-    if rv is not None:
-        if rv.start_with(major=5):   # 50-59 人型
-            return "humanoid"
-        if is_wheel_arm_version(rv):  # 60-69，以及 410062/410063
-            return "wheel"
-    # major 判不出来: 回退 ROBOT_MODULE(与 launch 选择同一真源)
-    module = _robot_module_of_version(robot_version).strip().upper()
-    return _ROBOT_MODULE_KIND.get(module)
-
 def print_state_transition(trigger, source, target) -> None:
     console.print(
         f"Trigger: [bold blue]{trigger}[/bold blue] From [bold green]{source}[/bold green] to [bold green]{target}[/bold green]"
     )
 
 
-def print_mode_transition(source, target, title="模式切换", details=None) -> None:
-    print(f"========== {title} ==========", flush=True)
-    if details:
-        for label, value in details:
-            print(f"{label}: {value}", flush=True)
-    print(f"上一个模式: {source}", flush=True)
-    print(f"当前模式: {target}", flush=True)
-    print("==================================", flush=True)
-
-
-def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
+def launch_humanoid_robot(real_robot=True,calibrate=False):
     
     robot_version = os.getenv('ROBOT_VERSION')
     print(f"current robot version: {robot_version}")
-
-    # ===== G11 屏幕选型优先(双校验): 屏幕二级菜单选了人型/轮臂时, 以此为准 =====
-    # 未选择(首页直接实体H启动) -> robot_kind 为空, 走下方 kuavo.json 推断(旧逻辑)
-    g11_robot_kind = get_g11_robot_kind()
-
-    # ===== G11 强制先选类型闸门(屏幕 CH14): 开启时未选类型(首页按H)拒绝启动 =====
-    # 关闭(默认) 则维持旧用法: 未选类型也能按原推断启动, 不干扰 H12/G12 与老部署
-    if get_g11_boot_force() and g11_robot_kind not in ("humanoid", "wheel"):
-        print(f"[G11Boot] 强制开关开启且未选择机器人类型, 拒绝启动: "
-              f"请在屏幕人型/轮臂二级菜单选对类型后再启动")
-        raise Exception(
-            "启动被强制开关拦截: 未选择机器人类型。请在遥控器屏幕进入对应 "
-            "『人型』或『轮臂』二级菜单后再启动(或关闭该开关以兼容旧用法)。")
-
-    if g11_robot_kind in ("humanoid", "wheel"):
-        # 双校验: 屏幕选型必须与硬件 ROBOT_VERSION 匹配
-        #   机型只有两种: 人型 50-59 (major=5) / 轮臂 60-69 (major=6)
-        hw_kind = _robot_kind_from_version(robot_version)
-        if hw_kind is None:
-            print(f"[G11Boot] 无法识别的 ROBOT_VERSION={robot_version} "
-                  f"(仅支持 人型50-59 / 轮臂60-69), 拒绝启动")
-            raise Exception(
-                f"机器人类型无法识别: ROBOT_VERSION={robot_version} 不在 "
-                f"人型(50-59)/轮臂(60-69)范围内。")
-        if hw_kind != g11_robot_kind:
-            hw_kind_name = "轮臂" if hw_kind == "wheel" else "人型"
-            print_mode_transition(
-                f"屏幕选择 {g11_robot_kind}",
-                "拒绝启动",
-                "G11启动校验失败",
-                [("硬件类型", f"{hw_kind_name} (ROBOT_VERSION={robot_version})"),
-                 ("失败原因", "屏幕选型与硬件机器人类型不匹配")],
-            )
-            print(f"[G11Boot] 屏幕选型 {g11_robot_kind} 与硬件 ROBOT_VERSION={robot_version} "
-                  f"({'轮臂' if hw_kind == 'wheel' else '人型'}) 不匹配, 拒绝启动")
-            raise Exception(
-                f"机器人类型不匹配: 屏幕选择 {g11_robot_kind}, 但硬件为 "
-                f"{'轮臂' if hw_kind == 'wheel' else '人型'}(ROBOT_VERSION={robot_version})。"
-                f"请返回首页重新选择正确的机器人类型。")
-        print(f"[G11Boot] 屏幕选型 {g11_robot_kind} 与硬件匹配, 使用 "
-              f"{'load_kuavo_real_wheel.launch' if hw_kind == 'wheel' else 'load_kuavo_real.launch'}")
-
     subprocess.run(["tmux", "kill-session", "-t", HUMANOID_ROBOT_SESSION_NAME], 
                     stderr=subprocess.DEVNULL) 
-    reset_robot_action_state()
     
     # 通过读取kuavo.json文件，获取ROBOT_MODULE和only_half_up_body参数
     kuavo_json = os.path.join(kuavo_ros_control_ws_path, "src", "kuavo_assets", "config", f"kuavo_v{robot_version}", "kuavo.json")
@@ -812,31 +643,16 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
     robot_module = kuavo_json_data.get("ROBOT_MODULE", "")
     only_half_up_body = kuavo_json_data["only_half_up_body"]
     
-    # 根据机器人模块类型选择启动命令(无屏幕选型时按 kuavo.json 推断)
+    # 根据机器人模块类型选择启动命令
     if real_robot:
-        # G11 屏幕选型优先: 已通过双校验, 选对应 launch
-        if g11_robot_kind == "humanoid":
-            launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_CMD
-        elif g11_robot_kind == "wheel":
-            launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_WHEEL_CMD
-        # 未选型(旧逻辑): 按 ROBOT_MODULE 推断
-        elif robot_module == "LUNBI" or robot_module == "LUNBI_V62":
+        # 如果是LUNBI或LUNBI_V62，使用轮臂启动命令
+        if robot_module == "LUNBI" or robot_module == "LUNBI_V62":
             launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_WHEEL_CMD
         else:
             launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_CMD
     else:
         launch_cmd = LAUNCH_HUMANOID_ROBOT_SIM_CMD
-
-    try:
-        launch_cmd = apply_ik_backend_controller_launch(
-            launch_cmd,
-            real_robot=real_robot,
-            ws_path=kuavo_ros_control_ws_path,
-        )
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] {e}")
-        raise
-
+    
     if calibrate:
         # LUNBI_V62 只执行 cali:=true，不执行 cali_arm
         if robot_module == "LUNBI_V62":
@@ -855,17 +671,10 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
     if only_half_up_body:
         launch_cmd += " only_half_up_body:=true"
 
-    if use_sit_init:
-        if "load_kuavo_real_velocity_ik.launch" in launch_cmd:
-            print("[h12_vr_launch] 全身速度 IK 控制器没有 use_sit_init，已忽略")
-        else:
-            launch_cmd += " use_sit_init:=true"
-
     if rospy.has_param("h12_log_channel"):
         log_channel_status = rospy.get_param("h12_log_channel")
         if log_channel_status is True:
-            h12_log_error = get_h12_log_channel_error()
-            if not h12_log_error:
+            if os.path.exists("/dev/H12_log_channel"):
                 # 启动 WiFi 信息持续上报（1秒间隔）
                 start_wifi_info_report("/dev/H12_log_channel", baudrate=57600, interval=1.0)
 
@@ -873,7 +682,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
                 log_channel_cmd_end = "2>&1 | sed -u -e 's/\\x1b\\[[0-9;]*[mK]//g' -e 's/$/\\r/' | stdbuf -oL tee /dev/H12_log_channel"
                 launch_cmd = f"{log_channel_cmd_start} {launch_cmd} {log_channel_cmd_end}"
             else:
-                rospy.logerr("H12 日志串口校验失败：%s", h12_log_error)
+                rospy.logerr("未检测到 /dev/H12_log_channel 设备文件，请确认已加载遥控器串口 udev 规则并连接设备。")
 
     print(f"launch_cmd: {launch_cmd}")
     print("If you want to check the session, please run 'tmux attach -t humanoid_robot'")
@@ -907,39 +716,20 @@ def launch_humanoid_robot(real_robot=True,calibrate=False,use_sit_init=False):
         raise Exception("Failed to start humanoid_robot")
         
 
-_vr_hand_handover = VrHandHandover()
-
-
-def _cleanup_vr_hand_process():
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                   stderr=subprocess.DEVNULL)
-
-
-@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    # 读取 h12_vr_launch.yaml 的 ik_backend：
-    #   drake    — 环境变量里的 launch_quest3_ik，并附上增量/控腰参数
-    #   velocity — quest_velocity_ik.launch（不传 use_cpp_incremental_ik）
-    # 配置非法时输出异常日志并终止启动，不回退默认。
-    # #4673：仅当 /quest3/connected 为 True 才提交切到 vr_remote_control（否则会 mute H12）。
-    used_default_launch = LAUNCH_VR_USED_DEFAULT
-    try:
-        launch_cmd = resolve_vr_remote_launch_command(
-            LAUNCH_VR_REMOTE_CONTROL_CMD,
-            kuavo_ros_control_ws_path,
-        )
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
-        raise
-    if used_default_launch and "quest_velocity_ik.launch" not in launch_cmd:
-        print(
-            f"[vr_connect_gate] LAUNCH_VR_REMOTE_CONTROL_CMD 未设置，"
-            f"使用默认: {DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD}"
-        )
-    launch_cmd = _vr_hand_handover.prepare(launch_cmd)
-    robot_version = os.getenv("ROBOT_VERSION", "")
+    # 读取 h12_vr_launch.yaml，将 IP/遥操形式/控腰/急停开关拼成 launch 参数追加到拉起命令。
+    # 仅作用于标准 launch_quest3_ik.launch；videostream 等变体未声明这些 arg，跳过以避免
+    # roslaunch unused args。配置非法时输出异常日志并终止启动，不回退默认。
+    launch_cmd = LAUNCH_VR_REMOTE_CONTROL_CMD
+    if LAUNCH_VR_REMOTE_CONTROL_CMD and "launch_quest3_ik.launch" in LAUNCH_VR_REMOTE_CONTROL_CMD:
+        try:
+            vr_launch_args = build_vr_launch_args()
+        except H12VrLaunchConfigError as e:
+            print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
+            raise
+        launch_cmd = f"{LAUNCH_VR_REMOTE_CONTROL_CMD} {vr_launch_args}"
     print(f"`launch_cmd`: {launch_cmd}")
     tmux_cmd = [
         "tmux", "new-session",
@@ -950,18 +740,10 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
-          export ROBOT_VERSION={robot_version} && \
           {launch_cmd}; exec bash'"
     ]
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                  stderr=subprocess.DEVNULL)
-    # #4673/#review：旧实例残留的 /quest3/connected=True 不得绕过本次启动门禁
-    try:
-        reset_quest3_connected_for_new_session(set_param_fn=rospy.set_param)
-        print(f"[vr_connect_gate] 已复位 {QUEST3_CONNECTED_PARAM}=False，等待本次 monitor 置 True")
-    except Exception as e:
-        print(f"[vr_connect_gate] 复位 {QUEST3_CONNECTED_PARAM} 失败: {e}")
-        raise
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
+                  stderr=subprocess.DEVNULL) 
     process = subprocess.Popen(
         tmux_cmd,
         stdout=subprocess.PIPE,
@@ -969,63 +751,16 @@ def start_vr_remote_control_callback(event):
     )
 
     time.sleep(3)
-    result = subprocess.run(["tmux", "has-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+    result = subprocess.run(["tmux", "has-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
                               capture_output=True)
-    if result.returncode != 0:
+    if result.returncode == 0:
+        print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
+        print_state_transition(trigger, source, "vr_remote_control")
+    else:
         print("Failed to start vr_remote_control")
         raise Exception("Failed to create tmux session")
-
-    print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
-    print(
-        f"[vr_connect_gate] 等待 {QUEST3_CONNECTED_PARAM}=True "
-        f"（超时 {VR_QUEST_CONNECT_TIMEOUT_SEC:.0f}s）后再进入 VR 模式…"
-    )
-    # 复位已在启动前完成：勿再要求轮询内重复看到 False，否则首次轮询前
-    # 已握手写 True 时会被误判超时（fandes !4262 / note_1725913）。
-    connected = wait_for_quest3_connected(
-        timeout_sec=VR_QUEST_CONNECT_TIMEOUT_SEC,
-        has_param_fn=rospy.has_param,
-        get_param_fn=rospy.get_param,
-        sleep_fn=time.sleep,
-        is_shutdown_fn=rospy.is_shutdown,
-        require_false_before_true=False,
-    )
-    if connected:
-        _vr_hand_handover.activate()
-        print(f"[vr_connect_gate] {QUEST3_CONNECTED_PARAM}=True，进入 vr_remote_control")
-        print_state_transition(trigger, source, "vr_remote_control")
-        return
-
-    pane = capture_tmux_pane_tail(VR_REMOTE_CONTROL_SESSION_NAME, subprocess.run)
-    has_param = None
-    connected_value = None
-    try:
-        has_param = rospy.has_param(QUEST3_CONNECTED_PARAM)
-        if has_param:
-            connected_value = bool(rospy.get_param(QUEST3_CONNECTED_PARAM, False))
-    except Exception as e:
-        print(f"[vr_connect_gate] 读取 {QUEST3_CONNECTED_PARAM} 失败: {e}")
-    msg = describe_quest_connect_timeout(
-        timeout_sec=VR_QUEST_CONNECT_TIMEOUT_SEC,
-        used_default_launch=used_default_launch,
-        launch_cmd=launch_cmd,
-        has_param=has_param,
-        connected_value=connected_value,
-        tmux_pane_tail=pane,
-    )
-    print(msg)
-    try:
-        rospy.logerr(msg)
-    except Exception:
-        pass
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                  stderr=subprocess.DEVNULL)
-    raise Exception(
-        f"Quest 未在 {VR_QUEST_CONNECT_TIMEOUT_SEC:.0f}s 内连通，已取消进入 VR 并保持 stance"
-    )
     
 
-@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
@@ -1073,19 +808,6 @@ def trot_callback(event):
 
 def stop_callback(event):
     source = event.kwargs.get("source")
-    # 普通 stop 与急停共用标志; 若急停外层已置位, 由外层负责清除。
-    stopping_param = "/joy_node/stopping"
-    already_stopping = rospy.get_param(stopping_param, False)
-    if not already_stopping:
-        rospy.set_param(stopping_param, True)
-    try:
-        _stop_callback_body(source)
-    finally:
-        if not already_stopping:
-            rospy.set_param(stopping_param, False)
-
-
-def _stop_callback_body(source):
     print_state_transition("stop", source, "initial")
     # 停止 WiFi 信息上报
     stop_wifi_info_report()
@@ -1095,38 +817,15 @@ def _stop_callback_body(source):
     subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
                   stderr=subprocess.DEVNULL)
     kill_record_vr_rosbag()
-
-    # 急停时清理 /hardware_prep_* 参数残留，避免硬件节点重新启动时
-    # 读到蹲姿关节角导致站姿启动变蹲姿（与 ocs2_h12pro_node.py 的
-    # _handle_emergency_stop 和 launch 文件的清零构成三层防护）。
-    _STOP_CLEANUP_KEYS = (
-        "/use_sit_init",
-        "/hardware_sit_prep_ready",
-        "/hardware_prep_joint_pos_deg",
-        "/hardware_prep_joint_pos_offset_deg",
-        "/hardware_prep_joint_pos_leg_first_deg",
-        "/hardware_prep_joint_pos_arm_clear_deg",
-        "/hardware_prep_moves",
-        "/hardware_prep_two_phase",
-        "/hardware_prep_reverse_leg_first",
-        "/hardware_prep_reverse_arm_clear",
-    )
-    for key in _STOP_CLEANUP_KEYS:
-        try:
-            rospy.delete_param(key)
-        except KeyError:
-            pass
-
+    
     manual_h12_init_state = rospy.get_param("manual_h12_init_state", "none")
     if "none" != manual_h12_init_state:
         # 此if分支为命令行启动机器人: joystick_type=h12，遥控器使用和服务启动相同的逻辑。
         # manual_h12_init_state为初始状态，其值为none表示当前是用服务启动的机器人。
         # manual_h12_init_state不是none表示是命令行启动的机器人，此时启动机器人程序没有使用tmux，需要额外关闭
 
-        subprocess.run(["rosnode", "kill", "/nodelet_manager"],
+        subprocess.run(["rosnode", "kill", "/nodelet_manager"], 
                     stderr=subprocess.DEVNULL)
-
-    reset_robot_action_state()
 
 def arm_pose_callback(event):
     source = event.kwargs.get("source")
@@ -1228,18 +927,6 @@ def customize_action_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
     print_state_transition(trigger, source, "stance")
-    action_index = {
-        "customize_action_RR_A": 1,
-        "customize_action_RR_B": 2,
-        "customize_action_RR_C": 3,
-        "customize_action_RR_D": 4,
-        "customize_action_LL_A": 5,
-        "customize_action_LL_B": 6,
-        "customize_action_LL_C": 7,
-        "customize_action_LL_D": 8,
-    }.get(trigger)
-    if action_index is not None:
-        print_mode_transition(source, "stance", f"调用自定义动作{action_index}")
     try:
         # 根据 trigger 查找对应的配置
         if trigger in customize_config_data:
@@ -1398,7 +1085,6 @@ def call_switch_controller_service(controller_name):
                 f"[ControllerSwitch] Switch success: {response.message}. "
                 f"Current controller is now '{current_controller_after}'"
             )
-            print_mode_transition(current_controller_before, current_controller_after)
         else:
             current_controller_after = get_current_controller_name()
             rospy.logwarn(
@@ -1513,19 +1199,6 @@ def get_current_controller_name():
         rospy.logerr(f"Service '{service_name}' not available: {e}")
         return None
 
-def get_active_amp_member_name(controller_name):
-    """只有需要成员能力判定时读取成员状态，外层名称与循环索引保持不变。"""
-    if controller_name != AMP_FAMILY_CONTROLLER:
-        return controller_name
-    try:
-        return rospy.wait_for_message(
-            "/humanoid_controller/amp_family/active_member", String, timeout=0.3
-        ).data
-    except rospy.ROSException as exc:
-        rospy.logwarn(f"[AMPFamily] Active member is unavailable: {exc}")
-        return None
-
-
 def _set_depth_loco_restore_controller_name(controller_name):
     """记录进入 depth_loco_controller 之前的控制器名。"""
     global _depth_loco_restore_controller_name
@@ -1599,11 +1272,11 @@ def switch_controller_callback(event):
             success = call_switch_controller_service("amp_controller")
             if not success:
                 rospy.logwarn("[SwitchController] Failed to switch from MPC to amp_controller. Current controller remains MPC.")
-        elif current_controller_lower in SWITCHABLE_AMP_CONTROLLERS:
-            rospy.loginfo(f"[SwitchController] Current controller is {current_controller}, switching to MPC")
+        elif current_controller_lower == "amp_controller":
+            rospy.loginfo("[SwitchController] Current controller is amp_controller, switching to MPC")
             success = call_switch_controller_service("mpc")
             if not success:
-                rospy.logwarn(f"[SwitchController] Failed to switch from {current_controller} to MPC. Current controller remains {current_controller}.")
+                rospy.logwarn("[SwitchController] Failed to switch from amp_controller to MPC. Current controller remains amp_controller.")
         else:
             rospy.logwarn(f"[SwitchController] Unknown controller type: {current_controller}. Cannot switch.")
 
@@ -1621,57 +1294,16 @@ def switch_controller_callback(event):
     except Exception as e:
         rospy.logerr(f"Error in switch_controller_callback: {e}")
 
-def _publish_and_wait_for_controller_switch(target_controller, timeout=3.0):
-    """发布切换请求并等待 /humanoid_controller/controller_switch_event 确认
-
-    先创建 subscriber 再 publish，避免 TOCTOU 竞态导致事件丢失。
-
-    :param target_controller: 目标控制器名称
-    :param timeout: 超时时间（秒）
-    :return: bool, True 表示确认切换成功，False 表示超时
-    """
-    switch_event = threading.Event()
-    request_time = time.time()
-
-    def callback(msg):
-        if (msg.to_controller.lower() == target_controller.lower() and
-                msg.header.stamp.to_sec() >= request_time):
-            switch_event.set()
-
-    sub = rospy.Subscriber('/humanoid_controller/controller_switch_event',
-                           ControllerSwitchEvent, callback)
-
-    # 先建 subscriber，再 publish — 消除竞态窗口
-    nav_switch_pub.publish(String(data=target_controller))
-    rospy.loginfo(f"[DepthLocoSwitch] Published switch request to "
-                  f"/humanoid_controller/nav_switch_rl_controller_by_name: {target_controller}")
-
-    confirmed = switch_event.wait(timeout=timeout)
-    sub.unregister()
-
-    if confirmed:
-        rospy.loginfo(f"[DepthLocoSwitch] Confirmed switch to '{target_controller}' via controller_switch_event")
-    else:
-        rospy.logwarn(f"[DepthLocoSwitch] Timeout ({timeout}s) waiting for switch to '{target_controller}'")
-
-    return confirmed
-
-
 def depth_loco_switch_callback(event):
     """切换走楼梯斜坡控制器回调函数
-    - 如果当前是 RL 控制器（非 mpc），切换到 depth_loco_controller
-    - 如果当前是 depth_loco_controller，切换回进入前的 RL 控制器
-    - 通过话题 /humanoid_controller/nav_switch_rl_controller_by_name 发布切换请求
-    - 订阅 /humanoid_controller/controller_switch_event 等待确认切换完成
-    - 确认成功后设置冷却期；失败则清理 restore_record、不设冷却期允许重试
+    - 如果当前是 mpc 或 amp_controller，切换到 depth_loco_controller
+    - 如果当前是 depth_loco_controller，切换回进入前的控制器
+    - 执行后设置冷却期，期间不允许其他状态转换
     """
     global _switch_controller_cooling_until
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
     print_state_transition(trigger, source, "stance")
-
-    # 不允许从 mpc 切换：depth_loco 是 RL 控制器，只能走 RL→RL 通道
-    _FORBIDDEN_FROM_CONTROLLERS = {"mpc"}
 
     try:
         current_controller = get_current_controller_name()
@@ -1682,43 +1314,33 @@ def depth_loco_switch_callback(event):
 
         current_controller_lower = current_controller.lower()
 
-        target_controller = None
-        is_entering_depth = False
-        if current_controller_lower == "depth_loco_controller":
-            # 退出 depth_loco：恢复到进入前记录的 RL 控制器
-            restore_controller_name = _get_depth_loco_restore_controller_name()
-            if restore_controller_name is None or restore_controller_name in _FORBIDDEN_FROM_CONTROLLERS:
-                restore_controller_name = "amp_controller"
-            target_controller = restore_controller_name
-            rospy.loginfo(f"[DepthLocoSwitch] Switching back to {target_controller}")
-        elif current_controller_lower in _FORBIDDEN_FROM_CONTROLLERS:
-            rospy.logwarn(f"[DepthLocoSwitch] Current controller '{current_controller}' is not an RL controller."
-                          f" Cannot switch to depth_loco_controller via navigation topic.")
-            return
-        else:
-            # 任意 RL 控制器 → depth_loco_controller
+        success = False
+        if current_controller_lower in ["mpc", "amp_controller"]:
             _set_depth_loco_restore_controller_name(current_controller_lower)
-            target_controller = "depth_loco_controller"
-            is_entering_depth = True
-            rospy.loginfo(f"[DepthLocoSwitch] Switching from {current_controller_lower} to depth_loco_controller")
-
-        if target_controller:
-            confirmed = _publish_and_wait_for_controller_switch(target_controller, timeout=3.0)
-            if confirmed:
-                if not is_entering_depth:
-                    _clear_depth_loco_restore_controller_name()
+            rospy.loginfo("[DepthLocoSwitch] Switching to depth_loco_controller")
+            success = call_switch_controller_service("depth_loco_controller")
+            if not success:
+                _set_depth_loco_restore_controller_name(None)
+                rospy.logwarn("[DepthLocoSwitch] Failed to switch to depth_loco_controller.")
+        elif current_controller_lower == "depth_loco_controller":
+            restore_controller_name = _get_depth_loco_restore_controller_name()
+            if restore_controller_name not in ["mpc", "amp_controller"]:
+                restore_controller_name = "amp_controller"
+            rospy.loginfo(f"[DepthLocoSwitch] Switching back to {restore_controller_name}")
+            success = call_switch_controller_service(restore_controller_name)
+            if not success:
+                rospy.logwarn(f"[DepthLocoSwitch] Failed to switch back to {restore_controller_name}.")
             else:
-                if is_entering_depth:
-                    _set_depth_loco_restore_controller_name(None)
-                    rospy.logerr("[DepthLocoSwitch] Switch to depth_loco_controller not confirmed, restore record cleared")
-                else:
-                    rospy.logerr(f"[DepthLocoSwitch] Switch back to {target_controller} not confirmed, restore record kept")
-                # 切换未确认，不设冷却期，允许用户立即重试
-                return
+                _clear_depth_loco_restore_controller_name()
+        else:
+            rospy.logwarn(f"[DepthLocoSwitch] Unsupported current controller: {current_controller}.")
 
         with _switch_controller_lock:
             _switch_controller_cooling_until = time.time() + SWITCH_CONTROLLER_COOLDOWN
-            rospy.loginfo(f"[DepthLocoSwitch] Cooldown period started. State transitions will be blocked for {SWITCH_CONTROLLER_COOLDOWN} seconds.")
+            if success:
+                rospy.loginfo(f"[DepthLocoSwitch] Controller switched successfully. Cooldown period started for {SWITCH_CONTROLLER_COOLDOWN} seconds.")
+            else:
+                rospy.loginfo(f"[DepthLocoSwitch] Cooldown period started (service call failed). State transitions will be blocked for {SWITCH_CONTROLLER_COOLDOWN} seconds.")
 
         cooldown_thread = threading.Thread(target=_release_switch_controller_cooldown, daemon=True)
         cooldown_thread.start()
@@ -1728,7 +1350,7 @@ def depth_loco_switch_callback(event):
 
 def check_can_switch_to_vmp(event):
     """检查是否可以切换到VMP控制器
-    条件：当前控制器或装配体的活动成员必须是 amp_controller
+    条件：当前控制器必须是 amp_controller
     :return: bool, True表示可以切换，False表示不能切换
     """
     try:
@@ -1740,8 +1362,8 @@ def check_can_switch_to_vmp(event):
         
         current_controller_lower = current_controller.lower()
         
-        if get_active_amp_member_name(current_controller_lower) != "amp_controller":
-            rospy.logwarn(f"[VMPController] Cannot switch to VMP controller mode from '{current_controller}'. The active AMP member must be amp_controller.")
+        if current_controller_lower != "amp_controller":
+            rospy.logwarn(f"[VMPController] Cannot switch to VMP controller mode from '{current_controller}'. Only amp_controller is allowed.")
             return False
         
         return True
@@ -1750,24 +1372,24 @@ def check_can_switch_to_vmp(event):
         return False
 
 def check_is_amp_controller(event):
-    """检查当前控制器是否为 AMP 装配体或旧版平铺 AMP 控制器
-    用于限制某些状态转换只能在 amp 控制器下执行（mpc 不支持）
+    """检查当前控制器是否为 amp_controller
+    用于限制某些状态转换只能在 amp_controller 下执行（mpc 不支持）
     TODO：属于临时添加的回调函数，后续 mpc 支持 trot 之后删除此函数
-    :return: bool, True表示当前是 amp 系列控制器，False表示不是
+    :return: bool, True表示当前是 amp_controller，False表示不是
     """
     try:
         current_controller = get_current_controller_name()
-
+        
         if current_controller is None:
             rospy.logwarn("[StanceTransition] Failed to get current controller name. Cannot switch to stance.")
             return False
-
+        
         current_controller_lower = current_controller.lower()
-
-        if current_controller_lower in SWITCHABLE_AMP_CONTROLLERS:
+        
+        if current_controller_lower == "amp_controller":
             return True
         else:
-            rospy.logwarn(f"[StanceTransition] Cannot switch to stance from '{current_controller}'. An AMP controller is required.")
+            rospy.logwarn(f"[StanceTransition] Cannot switch to stance from '{current_controller}'. Only amp_controller is supported.")
             return False
     except Exception as e:
         rospy.logerr(f"Error in check_is_amp_controller: {e}")
@@ -1790,7 +1412,6 @@ def vmp_controller_callback(event):
             return
         
         rospy.loginfo("[VMPController] Successfully entered VMP controller mode")
-        print_mode_transition("amp_controller", "vmp_controller")
         print_state_transition(trigger, source, "vmp_controller")
     except Exception as e:
         rospy.logerr(f"Error in vmp_controller_callback: {e}")
@@ -1812,7 +1433,6 @@ def exit_vmp_controller_callback(event):
             return
         
         rospy.loginfo("[VMPController] Successfully switched back to amp_controller")
-        print_mode_transition("vmp_controller", "amp_controller")
         print_state_transition(trigger, source, "stance")
     except Exception as e:
         rospy.logerr(f"Error in exit_vmp_controller_callback: {e}")
@@ -1832,7 +1452,6 @@ def dance_controller_callback(event):
             return
 
         rospy.loginfo("[DanceController] Successfully entered Dance controller mode")
-        print_mode_transition("amp_controller", "dance_controller")
         print_state_transition(trigger, source, "dance_controller")
     except Exception as e:
         rospy.logerr(f"Error in dance_controller_callback: {e}")
@@ -1854,7 +1473,6 @@ def exit_dance_controller_callback(event):
             return
 
         rospy.loginfo("[DanceController] Successfully switched back to amp_controller")
-        print_mode_transition("dance_controller", "amp_controller")
         print_state_transition(trigger, source, "stance")
     except Exception as e:
         rospy.logerr(f"Error in exit_dance_controller_callback: {e}")
@@ -1902,237 +1520,3 @@ def vmp_action_callback(event):
             rospy.logwarn(f"VMP No configuration found for trigger: {trigger}")
     except Exception as e:
         rospy.logerr(f"Error in vmp_action_callback: {e}")
-
-
-# ======================== G12 航空箱坐/站 ========================
-
-SIT_STAND_ABORT_PARAM = "/sit_stand_abort"
-
-
-def _is_sit_stand_aborted():
-    """检查是否收到坐/站中断信号（CD 紧急停止触发）"""
-    return rospy.get_param(SIT_STAND_ABORT_PARAM, False)
-
-
-def _clear_sit_stand_abort():
-    """清除坐/站中断信号"""
-    try:
-        rospy.delete_param(SIT_STAND_ABORT_PARAM)
-    except KeyError:
-        pass
-
-
-class SitStandAbortedError(RuntimeError):
-    """坐/站流程被急停中断或超时，用于阻止 transitions 库在 before 回调异常返回后修改状态。"""
-
-
-# ── 坐/站进行中标志：阻断摇杆输入，FSM 尚未切换到 sit 时仍需屏蔽 ──
-
-_sit_stand_in_progress = False
-_sit_stand_lock = threading.Lock()
-
-
-def is_sit_stand_in_progress():
-    """坐/站回调执行中（含等待完成阶段），摇杆应被阻断"""
-    with _sit_stand_lock:
-        return _sit_stand_in_progress
-
-
-def _set_sit_stand_in_progress():
-    global _sit_stand_in_progress
-    with _sit_stand_lock:
-        _sit_stand_in_progress = True
-
-
-def _clear_sit_stand_in_progress():
-    global _sit_stand_in_progress
-    with _sit_stand_lock:
-        _sit_stand_in_progress = False
-
-
-def _wait_for_topic_msg(topic, msg_type, timeout_sec, condition_fn=None):
-    """订阅指定话题等待一条消息，支持中断检测。
-    :param topic: 话题名
-    :param msg_type: 消息类型
-    :param timeout_sec: 超时秒数
-    :param condition_fn: 可选，对消息的判断函数，返回 True 表示满足条件
-    :return: (success, msg) — success=True 表示收到满足条件的消息
-    """
-    result = {"msg": None, "done": False}
-
-    def _callback(msg):
-        if condition_fn is None or condition_fn(msg):
-            result["msg"] = msg
-            result["done"] = True
-
-    sub = rospy.Subscriber(topic, msg_type, _callback)
-    start = time.time()
-    while not result["done"] and not rospy.is_shutdown():
-        if _is_sit_stand_aborted():
-            rospy.logwarn("[SitStand] Aborted by emergency stop")
-            sub.unregister()
-            return False, None
-        if time.time() - start > timeout_sec:
-            rospy.logwarn("[SitStand] Timeout waiting for %s (%.1fs)", topic, timeout_sec)
-            sub.unregister()
-            return False, None
-        rospy.sleep(0.5)
-    sub.unregister()
-    return result["done"], result["msg"]
-
-
-def _wait_for_param_true(param_name, timeout_sec):
-    """轮询 rosparam 直到值为 True，支持中断和超时"""
-    start = time.time()
-    while not rospy.is_shutdown():
-        if _is_sit_stand_aborted():
-            rospy.logwarn("[SitStand] Aborted by emergency stop")
-            return False
-        if rospy.get_param(param_name, False):
-            return True
-        if time.time() - start > timeout_sec:
-            rospy.logwarn("[SitStand] Timeout waiting for param %s (%.1fs)", param_name, timeout_sec)
-            return False
-        rospy.sleep(0.5)
-    return False
-
-
-def _wait_for_service_response(service_name, timeout_sec):
-    """轮询等待服务返回 ready_stance/launched，支持中断"""
-    start = time.time()
-    while not rospy.is_shutdown():
-        if _is_sit_stand_aborted():
-            rospy.logwarn("[SitStand] Aborted by emergency stop")
-            return False
-        try:
-            client = rospy.ServiceProxy(service_name, Trigger)
-            resp = client.call(TriggerRequest())
-            if resp.success and resp.message in ["ready_stance", "launched"]:
-                return True
-        except (rospy.ServiceException, rospy.ROSException):
-            pass
-        if time.time() - start > timeout_sec:
-            rospy.logwarn("[SitStand] Timeout waiting for %s (%.1fs)", service_name, timeout_sec)
-            return False
-        rospy.sleep(1.0)
-    return False
-
-
-# ── 条件函数 ──
-
-
-def check_no_tact_action(event):
-    """坐回条件：无 tact 动作在执行"""
-    if robot_action_executing:
-        rospy.logwarn("[SitStand] sit_down blocked: tact action is executing")
-        return False
-    return True
-
-
-def check_is_mpc_controller(event):
-    """坐回条件：当前控制器为 mpc"""
-    current = get_current_controller_name()
-    if current is None or current.lower() != "mpc":
-        rospy.logwarn("[SitStand] sit_down blocked: current controller is '%s', not mpc", current)
-        return False
-    return True
-
-
-def check_sit_sequence_complete(event):
-    """起身条件：坐姿流程已完成"""
-    complete = rospy.get_param("/seat_sit_sequence_complete", False)
-    if not complete:
-        rospy.logwarn("[SitStand] sit_to_stand blocked: sit sequence not complete")
-        return False
-    return True
-
-
-# ── 回调函数 ──
-
-
-def sit_down_callback(event):
-    """stance → sit: 调 /humanoid/sit_down 服务，等完成"""
-    source = event.kwargs.get("source")
-    trigger = event.kwargs.get("trigger")
-    _clear_sit_stand_abort()
-    _set_sit_stand_in_progress()
-    try:
-        try:
-            rospy.wait_for_service("/humanoid/sit_down", timeout=3.0)
-            client = rospy.ServiceProxy("/humanoid/sit_down", Trigger)
-            resp = client.call(TriggerRequest())
-            if not resp.success:
-                rospy.logerr("[SitStand] sit_down service failed: %s", resp.message)
-                raise SitStandAbortedError("sit_down service returned failure")
-            rospy.loginfo("[SitStand] sit_down service called, waiting for sequence completion...")
-        except (rospy.ServiceException, rospy.ROSException) as e:
-            rospy.logerr("[SitStand] Failed to call /humanoid/sit_down: %s", e)
-            raise SitStandAbortedError("sit_down service call failed") from e
-
-        if not _wait_for_param_true("/seat_sit_sequence_complete", 60.0):
-            raise SitStandAbortedError("Aborted during sit down wait")
-
-        print_state_transition(trigger, source, "sit")
-    finally:
-        _clear_sit_stand_in_progress()
-
-
-def sit_to_stand_callback(event):
-    """起身：initial→stance（首次开机）或 sit→stance（坐姿起身）"""
-    source = event.kwargs.get("source")
-    trigger = event.kwargs.get("trigger")
-    _clear_sit_stand_abort()
-    _set_sit_stand_in_progress()
-
-    try:
-        if source == "initial":
-            # 首次开机起身：use_sit_init 由 launch 文件 arg 权威设置，不在此预写
-            rospy.loginfo("[SitStand] Launching robot with use_sit_init=true...")
-
-            launch_humanoid_robot(event.kwargs.get("real_robot"), use_sit_init=True)
-
-            rospy.loginfo("[SitStand] Waiting for hardware prep (real_launch_status)...")
-            if not _wait_for_service_response("/humanoid_controller/real_launch_status", 120.0):
-                raise SitStandAbortedError("Aborted during hardware prep wait")
-
-            rospy.loginfo("[SitStand] Hardware prep done, calling real_initial_start...")
-            call_real_initialize_srv()
-
-            rospy.loginfo("[SitStand] Waiting for stand up complete (/bot_stand_up_complete)...")
-            if not _wait_for_topic_msg("/bot_stand_up_complete", Int8, 120.0,
-                                       condition_fn=lambda m: m.data == 1):
-                raise SitStandAbortedError("Aborted during stand up wait")
-
-            rospy.loginfo("[SitStand] Stand up complete!")
-            print_state_transition(trigger, source, "stance")
-
-        elif source == "sit":
-            # 坐姿起身：调 /humanoid/stand_up → 等 /bot_stand_up_complete
-            try:
-                rospy.wait_for_service("/humanoid/stand_up", timeout=3.0)
-                client = rospy.ServiceProxy("/humanoid/stand_up", Trigger)
-                resp = client.call(TriggerRequest())
-                if not resp.success:
-                    rospy.logerr("[SitStand] stand_up service failed: %s", resp.message)
-                    raise SitStandAbortedError("stand_up service returned failure")
-                rospy.loginfo("[SitStand] stand_up service called, waiting for completion...")
-            except (rospy.ServiceException, rospy.ROSException) as e:
-                rospy.logerr("[SitStand] Failed to call /humanoid/stand_up: %s", e)
-                raise SitStandAbortedError("stand_up service call failed") from e
-
-            if not _wait_for_topic_msg("/bot_stand_up_complete", Int8, 60.0,
-                                       condition_fn=lambda m: m.data == 1):
-                raise SitStandAbortedError("Aborted during stand up from sit wait")
-
-            rospy.loginfo("[SitStand] Stand up complete!")
-            print_state_transition(trigger, source, "stance")
-
-    finally:
-        _clear_sit_stand_in_progress()
-        # 无论成功/超时/abort，清理 use_sit_init 避免残留
-        if source == "initial":
-            try:
-                rospy.delete_param("/use_sit_init")
-            except KeyError:
-                pass
-        _clear_sit_stand_abort()

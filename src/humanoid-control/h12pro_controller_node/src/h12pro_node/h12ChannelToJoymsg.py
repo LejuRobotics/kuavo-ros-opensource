@@ -5,13 +5,13 @@ import rospy
 from sensor_msgs.msg import Joy
 from h12pro_controller_node.msg import h12proRemoteControllerChannel
 try:
-    from robot_version import is_wheel_arm_version
+    from robot_version import RobotVersion
 except ImportError:
     import rospkg
     rospack = rospkg.RosPack()
     import sys
     sys.path.insert(0, os.path.join(rospack.get_path('kuavo_common'), 'python'))
-    from robot_version import is_wheel_arm_version
+    from robot_version import RobotVersion
 
 H12_AXIS_RANGE_MAX = 1722
 H12_AXIS_RANGE_MIN = 282
@@ -88,10 +88,10 @@ class ChannelMapping:
 
 class H12ToJoyControllerNode:
     def __init__(self, *args, **kwargs) -> None:
-        # 轮臂: major=6，以及 410062/410063（编码后 major 不再是 6）
+        # 判断是否为轮臂机器人(6代: major=6)
         robot_version = os.environ.get('ROBOT_VERSION', '0')
         try:
-            self.is_wheel = is_wheel_arm_version(robot_version)
+            self.is_wheel = RobotVersion.create(int(robot_version)).start_with(major=6)
         except (ValueError, TypeError):
             self.is_wheel = False
 
@@ -123,9 +123,6 @@ class H12ToJoyControllerNode:
         # C+D长按急停检测状态
         self.cd_emergency_triggered = False
         self.cd_press_start_time = None
-        # G+H同时极值2秒复位：仅脉冲触发一次，避免按住期间持续置位 M2
-        self.gh_press_start_time = None
-        self.gh_reset_triggered = False
 
         self.callback_frequency = 100  # Hz
         self.last_time = time.time()
@@ -231,14 +228,10 @@ class H12ToJoyControllerNode:
         if safe_enabled and g_at_extreme and h_at_extreme:
             if not hasattr(self, 'gh_press_start_time') or self.gh_press_start_time is None:
                 self.gh_press_start_time = time.time()
-            elif (not self.gh_reset_triggered and
-                  time.time() - self.gh_press_start_time >= 2.0):
+            elif time.time() - self.gh_press_start_time >= 2.0:
                 self.joy_msg.buttons[BUTTON_M2] = 1
-                self.gh_reset_triggered = True
-                rospy.logwarn("[G12] G+H torso reset TRIGGERED (one-shot)!")
         else:
             self.gh_press_start_time = None
-            self.gh_reset_triggered = False
 
 if __name__ == '__main__':
     rospy.init_node('joy_node')

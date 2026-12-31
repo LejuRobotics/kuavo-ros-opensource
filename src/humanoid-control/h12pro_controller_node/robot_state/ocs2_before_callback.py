@@ -1,4 +1,3 @@
-from utils.vr_hand_handover import VrHandHandover
 import subprocess
 import rospy
 import os
@@ -7,32 +6,17 @@ from humanoid_plan_arm_trajectory.srv import planArmTrajectoryBezierCurve, planA
 from humanoid_plan_arm_trajectory.msg import jointBezierTrajectory, bezierCurveCubicPoint
 from kuavo_msgs.srv import changeArmCtrlMode
 from utils.utils import get_start_end_frame_time, frames_to_custom_action_data_ocs2
-from utils.h12_log_serial import get_h12_log_channel_error
-from utils.h12_vr_launch_config import (
-    H12VrLaunchConfigError,
-    apply_ik_backend_controller_launch,
-    resolve_vr_remote_launch_command,
-)
-from utils.vr_connect_gate import (
-    DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD,
-    QUEST3_CONNECTED_PARAM,
-    VR_QUEST_CONNECT_TIMEOUT_SEC,
-    capture_tmux_pane_tail,
-    describe_quest_connect_timeout,
-    reset_quest3_connected_for_new_session,
-    resolve_launch_vr_cmd,
-    wait_for_quest3_connected,
-)
+from utils.h12_vr_launch_config import build_vr_launch_args, H12VrLaunchConfigError
 
 # 导入RobotVersion，兼容不同环境
 try:
-    from robot_version import is_wheel_arm_version
+    from robot_version import RobotVersion
 except ImportError:
     import rospkg
     rospack = rospkg.RosPack()
     import sys
     sys.path.insert(0, os.path.join(rospack.get_path('kuavo_common'), 'python'))
-    from robot_version import is_wheel_arm_version
+    from robot_version import RobotVersion
 
 import time
 import signal
@@ -49,7 +33,7 @@ except ImportError:
     print("pyserial 库未安装，正在尝试安装...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "pyserial"])
     import serial
-from kuavo_msgs.srv import playmusic, playmusicRequest, playmusicResponse
+from h12pro_controller_node.srv import playmusic, playmusicRequest, playmusicResponse
 from h12pro_controller_node.srv import ExecuteArmAction, ExecuteArmActionRequest, ExecuteArmActionResponse
 from h12pro_controller_node.msg import RobotActionState
 import os
@@ -217,11 +201,6 @@ def send_wifi_info_to_serial(serial_device="/dev/H12_log_channel", baudrate=5760
     :param baudrate: 波特率
     :return: bool, 发送是否成功
     """
-    h12_log_error = get_h12_log_channel_error(serial_device)
-    if h12_log_error:
-        print("拒绝打开 H12 日志串口：{}".format(h12_log_error))
-        return False
-
     try:
         wifi_info = get_wifi_info()
         # 构造指定格式的数据
@@ -255,11 +234,6 @@ def _wifi_report_loop(serial_device, baudrate, interval=1.0):
     :param interval: 上报间隔（秒）
     """
     global _wifi_report_stop_event
-    h12_log_error = get_h12_log_channel_error(serial_device)
-    if h12_log_error:
-        print("拒绝启动 H12 WiFi 上报：{}".format(h12_log_error))
-        return
-
     ser = None
     try:
         ser = serial.Serial(serial_device, baudrate, timeout=1)
@@ -329,8 +303,7 @@ LAUNCH_HUMANOID_ROBOT_SIM_CMD = "roslaunch humanoid_controllers load_kuavo_mujoc
 # LAUNCH_HUMANOID_ROBOT_SIM_CMD = "roslaunch humanoid_controllers load_kuavo_mujoco_sim.launch joystick_type:=h12"
 LAUNCH_HUMANOID_ROBOT_REAL_CMD = "roslaunch humanoid_controllers load_kuavo_real.launch joystick_type:=h12 start_way:=auto"
 LAUNCH_HUMANOID_ROBOT_REAL_WHEEL_CMD = "roslaunch humanoid_controllers load_kuavo_real_wheel.launch joystick_type:=h12 start_way:=auto"
-_LAUNCH_VR_ENV = os.getenv("LAUNCH_VR_REMOTE_CONTROL_CMD")
-LAUNCH_VR_REMOTE_CONTROL_CMD, LAUNCH_VR_USED_DEFAULT = resolve_launch_vr_cmd(_LAUNCH_VR_ENV)
+LAUNCH_VR_REMOTE_CONTROL_CMD = os.getenv("LAUNCH_VR_REMOTE_CONTROL_CMD")
 ROS_MASTER_URI = os.getenv("ROS_MASTER_URI")
 ROS_IP = os.getenv("ROS_IP")
 ROS_HOSTNAME = os.getenv("ROS_HOSTNAME")
@@ -613,11 +586,11 @@ def is_not_wheel_robot(event):
     轮臂机器人版本号以6开头（60-69），禁止切换walk/trot步态
     返回True允许状态切换，返回False阻止切换
     """
-    # 轮臂: major=6，以及 410062/410063（编码后 major 不再是 6）
+    # 判断是否为轮臂机器人(6代: major=6)
     robot_version = os.environ.get('ROBOT_VERSION', '0')
     is_wheel = False
     try:
-        is_wheel = is_wheel_arm_version(robot_version)
+        is_wheel = RobotVersion.create(int(robot_version)).start_with(major=6)
     except (ValueError, TypeError):
         rospy.logerr(f"ROBOT_VERSION环境变量格式错误: {robot_version}，默认不为轮臂")
 
@@ -661,17 +634,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
             launch_cmd = LAUNCH_HUMANOID_ROBOT_REAL_CMD
     else:
         launch_cmd = LAUNCH_HUMANOID_ROBOT_SIM_CMD
-
-    try:
-        launch_cmd = apply_ik_backend_controller_launch(
-            launch_cmd,
-            real_robot=real_robot,
-            ws_path=kuavo_ros_control_ws_path,
-        )
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] {e}")
-        raise
-
+    
     if calibrate:
         # LUNBI_V62 只执行 cali:=true，不执行 cali_arm
         if robot_module == "LUNBI_V62":
@@ -693,8 +656,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
     if rospy.has_param("h12_log_channel"):
         log_channel_status = rospy.get_param("h12_log_channel")
         if log_channel_status is True:
-            h12_log_error = get_h12_log_channel_error()
-            if not h12_log_error:
+            if os.path.exists("/dev/H12_log_channel"):
                 # 启动 WiFi 信息持续上报（1秒间隔）
                 start_wifi_info_report("/dev/H12_log_channel", baudrate=57600, interval=1.0)
 
@@ -702,7 +664,7 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
                 log_channel_cmd_end = "2>&1 | sed -u -e 's/\\x1b\\[[0-9;]*[mK]//g' -e 's/$/\\r/' | stdbuf -oL tee /dev/H12_log_channel"
                 launch_cmd = f"{log_channel_cmd_start} {launch_cmd} {log_channel_cmd_end}"
             else:
-                rospy.logerr("H12 日志串口校验失败：%s", h12_log_error)
+                rospy.logerr("未检测到 /dev/H12_log_channel 设备文件，请确认已加载遥控器串口 udev 规则并连接设备。")
 
     print(f"launch_cmd: {launch_cmd}")
     print("If you want to check the session, please run 'tmux attach -t humanoid_robot'")
@@ -737,40 +699,21 @@ def launch_humanoid_robot(real_robot=True,calibrate=False):
         
 
 
-_vr_hand_handover = VrHandHandover()
-
-
-def _cleanup_vr_hand_process():
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                   stderr=subprocess.DEVNULL)
-
-
-@_vr_hand_handover.guard_start(_cleanup_vr_hand_process)
 def start_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")
-    # 读取 h12_vr_launch.yaml 的 ik_backend：
-    #   drake    — 环境变量里的 launch_quest3_ik，并附上增量/控腰参数
-    #   velocity — quest_velocity_ik.launch（不传 use_cpp_incremental_ik）
-    # 配置非法时输出异常日志并终止启动，不回退默认。
-    # #4673：仅当 /quest3/connected 为 True 才提交切到 vr_remote_control（否则会 mute H12）。
-    used_default_launch = LAUNCH_VR_USED_DEFAULT
-    try:
-        launch_cmd = resolve_vr_remote_launch_command(
-            LAUNCH_VR_REMOTE_CONTROL_CMD,
-            kuavo_ros_control_ws_path,
-        )
-    except H12VrLaunchConfigError as e:
-        print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
-        raise
-    if used_default_launch and "quest_velocity_ik.launch" not in launch_cmd:
-        print(
-            f"[vr_connect_gate] LAUNCH_VR_REMOTE_CONTROL_CMD 未设置，"
-            f"使用默认: {DEFAULT_LAUNCH_VR_REMOTE_CONTROL_CMD}"
-        )
-    robot_version = os.getenv("ROBOT_VERSION", "")
+    # 读取 h12_vr_launch.yaml，将 IP/遥操形式/控腰/急停开关拼成 launch 参数追加到拉起命令。
+    # 仅作用于标准 launch_quest3_ik.launch；videostream 等变体未声明这些 arg，跳过以避免
+    # roslaunch unused args。配置非法时输出异常日志并终止启动，不回退默认。
+    launch_cmd = LAUNCH_VR_REMOTE_CONTROL_CMD
+    if LAUNCH_VR_REMOTE_CONTROL_CMD and "launch_quest3_ik.launch" in LAUNCH_VR_REMOTE_CONTROL_CMD:
+        try:
+            vr_launch_args = build_vr_launch_args()
+        except H12VrLaunchConfigError as e:
+            print(f"[h12_vr_launch] yaml 配置校验失败，已终止 VR 启动: {e}")
+            raise
+        launch_cmd = f"{LAUNCH_VR_REMOTE_CONTROL_CMD} {vr_launch_args}"
     print(f"launch_cmd: {launch_cmd}")
-    launch_cmd = _vr_hand_handover.prepare(launch_cmd)
     tmux_cmd = [
         "tmux", "new-session",
         "-s", VR_REMOTE_CONTROL_SESSION_NAME,
@@ -780,18 +723,10 @@ def start_vr_remote_control_callback(event):
           export ROS_MASTER_URI={ROS_MASTER_URI} && \
           export ROS_IP={ROS_IP} && \
           export ROS_HOSTNAME={ROS_HOSTNAME} &&\
-          export ROBOT_VERSION={robot_version} && \
           {launch_cmd}; exec bash'"
     ]
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                  stderr=subprocess.DEVNULL)
-    # #4673/#review：旧实例残留的 /quest3/connected=True 不得绕过本次启动门禁
-    try:
-        reset_quest3_connected_for_new_session(set_param_fn=rospy.set_param)
-        print(f"[vr_connect_gate] 已复位 {QUEST3_CONNECTED_PARAM}=False，等待本次 monitor 置 True")
-    except Exception as e:
-        print(f"[vr_connect_gate] 复位 {QUEST3_CONNECTED_PARAM} 失败: {e}")
-        raise
+    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
+                  stderr=subprocess.DEVNULL) 
     process = subprocess.Popen(
         tmux_cmd,
         stdout=subprocess.PIPE,
@@ -799,64 +734,16 @@ def start_vr_remote_control_callback(event):
     )
 
     time.sleep(3)
-    result = subprocess.run(["tmux", "has-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
+    result = subprocess.run(["tmux", "has-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME], 
                               capture_output=True)
-    if result.returncode != 0:
+    if result.returncode == 0:
+        print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
+        print_state_transition(trigger, source, "vr_remote_control")
+    else:
         print("Failed to start vr_remote_control")
         raise Exception("Failed to create tmux session")
-
-    print(f"Started vr_remote_control in tmux session: {VR_REMOTE_CONTROL_SESSION_NAME}")
-    print(
-        f"[vr_connect_gate] 等待 {QUEST3_CONNECTED_PARAM}=True "
-        f"（超时 {VR_QUEST_CONNECT_TIMEOUT_SEC:.0f}s）后再进入 VR 模式…"
-    )
-    # 复位已在启动前完成：勿再要求轮询内重复看到 False，否则首次轮询前
-    # 已握手写 True 时会被误判超时（fandes !4262 / note_1725913）。
-    connected = wait_for_quest3_connected(
-        timeout_sec=VR_QUEST_CONNECT_TIMEOUT_SEC,
-        has_param_fn=rospy.has_param,
-        get_param_fn=rospy.get_param,
-        sleep_fn=time.sleep,
-        is_shutdown_fn=rospy.is_shutdown,
-        require_false_before_true=False,
-    )
-    if connected:
-        _vr_hand_handover.activate()
-        print(f"[vr_connect_gate] {QUEST3_CONNECTED_PARAM}=True，进入 vr_remote_control")
-        print_state_transition(trigger, source, "vr_remote_control")
-        return
-
-    # 超时：拆掉 tmux，抛错中止 transitions，保持 stance，摇杆不被 mute
-    pane = capture_tmux_pane_tail(VR_REMOTE_CONTROL_SESSION_NAME, subprocess.run)
-    has_param = None
-    connected_value = None
-    try:
-        has_param = rospy.has_param(QUEST3_CONNECTED_PARAM)
-        if has_param:
-            connected_value = bool(rospy.get_param(QUEST3_CONNECTED_PARAM, False))
-    except Exception as e:
-        print(f"[vr_connect_gate] 读取 {QUEST3_CONNECTED_PARAM} 失败: {e}")
-    msg = describe_quest_connect_timeout(
-        timeout_sec=VR_QUEST_CONNECT_TIMEOUT_SEC,
-        used_default_launch=used_default_launch,
-        launch_cmd=launch_cmd,
-        has_param=has_param,
-        connected_value=connected_value,
-        tmux_pane_tail=pane,
-    )
-    print(msg)
-    try:
-        rospy.logerr(msg)
-    except Exception:
-        pass
-    subprocess.run(["tmux", "kill-session", "-t", VR_REMOTE_CONTROL_SESSION_NAME],
-                  stderr=subprocess.DEVNULL)
-    raise Exception(
-        f"Quest 未在 {VR_QUEST_CONNECT_TIMEOUT_SEC:.0f}s 内连通，已取消进入 VR 并保持 stance"
-    )
     
 
-@_vr_hand_handover.guard_stop(_cleanup_vr_hand_process)
 def stop_vr_remote_control_callback(event):
     source = event.kwargs.get("source")
     trigger = event.kwargs.get("trigger")

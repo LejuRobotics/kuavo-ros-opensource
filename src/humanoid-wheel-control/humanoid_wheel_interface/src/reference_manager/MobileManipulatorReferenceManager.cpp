@@ -1,11 +1,8 @@
 #include <pinocchio/fwd.hpp> // forward declarations must be included first.
-#include <kuavo_msgs/whole_body_ik_record.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 
 #include "humanoid_wheel_interface/reference_manager/MobileManipulatorReferenceManager.h"
-#include "humanoid_wheel_interface/motion_planner/TorsoRotationTarget.h"
-#include "humanoid_wheel_interface/motion_planner/TorsoReachability.h"
 #include <geometry_msgs/Twist.h>
 #include <geometry_msgs/TwistStamped.h>
 #include <angles/angles.h>
@@ -232,35 +229,27 @@ namespace mobile_manipulator {
   }
 
   /**
-  * @brief 从旋转矩阵提取 pitch 和 yaw (躯干控制仅使用 pitch/yaw，roll 由调用方置 0)
-  *
-  * 这里的 pitch/yaw 不是 ZYX 欧拉角分量，而是对应 5W 下肢构型的关节量：
-  * 腿链俯仰关节（knee/leg/waist_pitch，均绕底盘 Y 轴）在下、腰 yaw 关节（绕 Z 轴）在上，
-  * 姿态由两角直接确定：R = Ry(pitch)·Rz(yaw)，其中 pitch = knee + leg + waist_pitch 关节角之和。
-  * 对上式求逆：R(0,2)=sin(pitch)、R(2,2)=cos(pitch)；R(1,0)=sin(yaw)、R(1,1)=cos(yaw)。
-  *
+  * @brief 从旋转矩阵提取 pitch 和 yaw (假设 roll=0)
   * @param R 3x3旋转矩阵
   * @return std::pair<double, double> (pitch, yaw) 弧度
-  * @throw 若 R 非合法旋转矩阵（det/正交性异常）
+  * @throw 如果矩阵不符合 roll=0 的约束
   */
   std::pair<double, double> rotationMatrixToPitchYaw(const Eigen::Matrix3d& R) {
       // 静态变量用于存储上一次的 yaw 值
       static double last_yaw = 0.0;
       static bool has_last = false;
 
-      // 仅在校验旋转矩阵非法时 throw；勿用 R(1,2) 或 roll 角判断（后者在 pitch≈±90° 万向节锁时会误报）
-      const double det_err = std::abs(R.determinant() - 1.0);
-      const double ortho_err = (R * R.transpose() - Eigen::Matrix3d::Identity()).norm();
-      const double matrix_eps = 1e-2;
-      if (det_err > matrix_eps || ortho_err > matrix_eps) {
-          std::ostringstream oss;
-          oss << "非法旋转矩阵, det_err=" << det_err << ", ortho_err=" << ortho_err << ", R=\n" << R;
-          std::cerr << "[rotationMatrixToPitchYaw] " << oss.str() << std::endl;
-          throw std::runtime_error(oss.str());
+      // 验证 roll 接近0 (通过检查 R(2,1) 是否接近0)
+      const double eps = 1e-6;
+      if (std::abs(R(1,2)) > eps) {
+          throw std::runtime_error("旋转矩阵不满足 roll=0 约束");
       }
 
-      const double pitch = std::atan2(R(0,2), R(2,2));
-      const double yaw_raw = std::atan2(R(1,0), R(1,1));
+      // pitch: 从 R(0,2) 和 R(2,2) 提取
+      double pitch = std::atan2(R(0,2), R(2,2));
+
+      // yaw: 从 R(1,0) 和 R(1,1) 提取
+      double yaw_raw = std::atan2(R(1,0), R(1,1));
 
       double yaw = 0;
       if (!has_last) {
@@ -279,14 +268,8 @@ namespace mobile_manipulator {
           // 累积更新，保持连续
           yaw = last_yaw + delta;
       }
-      // waist_yaw 关节只有 ±π。贴着分界时，对侧的 yaw_raw 会让连续角跨出 ±π
-      // （+3.092 被展开成 -3.192）。折回 (-π, π] 后与传感器一致，反向键才能离开限位。
-      if (yaw > M_PI) {
-          yaw -= 2.0 * M_PI;
-      } else if (yaw < -M_PI) {
-          yaw += 2.0 * M_PI;
-      }
-      last_yaw = yaw;
+        // 更新上一次的值
+        last_yaw = yaw;
 
       return {pitch, yaw};
   }
@@ -301,7 +284,6 @@ namespace mobile_manipulator {
   , eeTargetTrajectories_{TargetTrajectories({0}, {vector_t::Zero(6)}, {vector_t::Zero(6)}), 
                           TargetTrajectories({0}, {vector_t::Zero(6)}, {vector_t::Zero(6)})}
   , currentActualState_(vector_t::Zero(info_.stateDim))
-  , shoulderRefAnchorState_(vector_t::Zero(info_.stateDim))  // 方案D: 锚定参考与 stateDim 对齐
   , asyncSpinner_(4)  // 使用4线程的AsyncSpinner
   {
 
@@ -418,20 +400,6 @@ namespace mobile_manipulator {
       return plannerPtr;
     };
     legJointPlannerRuckigPtr_ = createLegJointPlanner();
-    torsoRotationPlannerRuckigPtr_ = createLegJointPlanner();
-    // 旋转组沿用较严格的躯干/关节速度、加速度和 jerk 限制，不提高动态阈值。
-    vector_t rotationVel = vector_t::Constant(4, std::abs(legJoint_move_spd_[0]));
-    vector_t rotationAcc = vector_t::Constant(4, std::abs(legJoint_move_acc_[0]));
-    vector_t rotationJerk = vector_t::Constant(4, std::abs(legJoint_move_jerk_[0]));
-    for (int joint = 2; joint < 4; ++joint) {
-      const int axis = joint == 2 ? 3 : 2;
-      rotationVel[joint] = std::min(rotationVel[joint], std::abs(torsoPose_move_spd_[axis]));
-      rotationAcc[joint] = std::min(rotationAcc[joint], std::abs(torsoPose_move_acc_[axis]));
-      rotationJerk[joint] = std::min(rotationJerk[joint], std::abs(torsoPose_move_jerk_[axis]));
-    }
-    torsoRotationPlannerRuckigPtr_->setVelocityLimits(rotationVel, -rotationVel);
-    torsoRotationPlannerRuckigPtr_->setAccelerationLimits(rotationAcc, -rotationAcc);
-    torsoRotationPlannerRuckigPtr_->setJerkLimits(rotationJerk);
     timedPlannerScheduler_.addTimedPlannerPosePtr(createLegJointPlanner());
     legJoint_prevTargetPose_.setZero(4);
     legJoint_prevTargetVel_.setZero(4);
@@ -572,20 +540,6 @@ namespace mobile_manipulator {
     loadData::loadEigenMatrix(taskFile_, prefix + "armJoint_move.max_acc", armJoint_move_acc_);
     loadData::loadEigenMatrix(taskFile_, prefix + "armJoint_move.max_jerk", armJoint_move_jerk_);
 
-    // 肩部收紧: 初始 α (relaxation_coeff) 与 α 变化限速
-    // (relaxation_alpha_step_up/_down: 每周期最大变化量, 统一爬升/回落速度)
-    {
-      boost::property_tree::ptree ptSh;
-      boost::property_tree::read_info(taskFile_, ptSh);
-      loadData::loadPtreeValue(ptSh, shoulderTightAlphaStepUp_, "shoulder_adapt_tighten.relaxation_alpha_step_up", true);
-      loadData::loadPtreeValue(ptSh, shoulderTightAlphaStepDown_, "shoulder_adapt_tighten.relaxation_alpha_step_down", true);
-    }
-    std::vector<double> initAlpha;
-    loadData::loadStdVector<double>(taskFile_, "shoulder_adapt_tighten.relaxation_coeff", initAlpha, true);
-    if (initAlpha.size() == 2) {
-      shoulderTightAlpha_ = Eigen::Map<const vector_t>(initAlpha.data(), initAlpha.size());
-    }
-
     // 打印加载的参数
     std::cout << "[MobileManipulatorReferenceManager] Loaded Parameters from Task File:" << std::endl;
     std::cout << "  wheel_move_spd_: " << wheel_move_spd_.transpose() << std::endl;
@@ -607,56 +561,6 @@ namespace mobile_manipulator {
     std::cout << "  armJoint_move_spd_: " << armJoint_move_spd_ << std::endl;
     std::cout << "  armJoint_move_acc_: " << armJoint_move_acc_ << std::endl;
     std::cout << "  armJoint_move_jerk_: " << armJoint_move_jerk_ << std::endl;
-
-    // 肩部收紧 α 调度参数 (对应 mpc_cost.md 自动松弛)
-    {
-      boost::property_tree::ptree ptSh;
-      boost::property_tree::read_info(taskFile_, ptSh);
-      const std::string shPrefix = "shoulder_adapt_tighten.";
-
-      loadData::loadPtreeValue(ptSh, shoulderHThOn_, shPrefix + "H_th_on", true);
-      loadData::loadPtreeValue(ptSh, shoulderHThOff_, shPrefix + "H_th_off", true);
-      loadData::loadPtreeValue(ptSh, shoulderTThOn_, shPrefix + "T_th_on", true);
-      loadData::loadPtreeValue(ptSh, shoulderTThOff_, shPrefix + "T_th_off", true);
-      loadData::loadPtreeValue(ptSh, shoulderK1_, shPrefix + "k1", true);
-      loadData::loadPtreeValue(ptSh, shoulderK2_, shPrefix + "k2", true);
-      loadData::loadPtreeValue(ptSh, shoulderDMax_, shPrefix + "D_max", true);
-      // 方案B: H_task 速度尺度 (参考末端速度归一化), 缺省 0.2 m/s
-      loadData::loadPtreeValue(ptSh, shoulderVMax_, shPrefix + "v_max", true);
-      // 方案B: α 临界阻尼二阶低通自然频率, 缺省 6.0 rad/s
-      loadData::loadPtreeValue(ptSh, shoulderAlphaW_, shPrefix + "relaxation_alpha_w", true);
-      // 方案D: 锚定冻结/跟踪阈值, 缺省 0.5
-      loadData::loadPtreeValue(ptSh, shoulderRefAnchorTh_, shPrefix + "anchor_th", true);
-
-      // 肘腕关节名 -> 状态下标 (用于 H_joint), 按臂分组
-      std::vector<std::string> relaxJointNames;
-      loadData::loadStdVector<std::string>(taskFile_, shPrefix + "relax_jointNames", relaxJointNames, true);
-
-      const auto& model = pinocchioInterface_.getModel();
-      const auto& jointNames = model.names;
-      // 注意: 必须用 mpcArmsDof(=14), 不能用 info_.armDim(=18, 含躯干/腿), 否则状态索引整体偏移 4
-      int mpcArmsDof = 0;
-      loadData::loadPtreeValue(ptSh, mpcArmsDof, "model_settings.mpcArmsDof", true);
-      const int armStartIndex = info_.stateDim - mpcArmsDof;
-      int armIndexInPin = 0;
-      for (; armIndexInPin < jointNames.size(); armIndexInPin++) {
-        if (jointNames[armIndexInPin] == "zarm_l1_joint") break;
-      }
-      shoulderRelaxStateIndices_.assign(2, std::vector<size_t>());
-      for (const auto& name : relaxJointNames) {
-        for (int j = armIndexInPin; j < jointNames.size(); j++) {
-          if (jointNames[j] == name) {
-            const size_t stateIdx = static_cast<size_t>(armStartIndex + j - armIndexInPin);
-            shoulderRelaxStateIndices_[name.rfind("zarm_l", 0) == 0 ? 0 : 1].push_back(stateIdx);
-            break;
-          }
-        }
-      }
-    }
-
-    std::cout << "  shoulderTightAlphaStepUp_: " << shoulderTightAlphaStepUp_ << std::endl;
-    std::cout << "  shoulderTightAlphaStepDown_: " << shoulderTightAlphaStepDown_ << std::endl;
-    std::cout << "  shoulderTightAlpha_: " << shoulderTightAlpha_.transpose() << std::endl;
 
     /**************************ruckig 时间周期获取************************************/
     double desiredFreq = 0.0;
@@ -715,19 +619,6 @@ namespace mobile_manipulator {
 
   void MobileManipulatorReferenceManager::setupSubscriptions(std::string nodeHandleName)
   {
-    // 部署版 WBC 的 VR 控制使用 BaseArm。先设置启动模式，再对外提供模式服务。
-    if (nodeHandle_.param<int>("/wheel_control_type", 0) != 0 &&
-        nodeHandle_.param<bool>("/use_external_mpc", false) &&
-        nodeHandle_.param<bool>("/use_vr_control", false)) {
-      currentMpcControlMode_ = MpcControlMode::BaseArm;
-    }
-
-    torsoResetWindowActivePub_ = nodeHandle_.advertise<std_msgs::Bool>(
-        "/mobile_manipulator_torso_reset_window_active", 1, true);
-    std_msgs::Bool resetWindowMsg;
-    resetWindowMsg.data = false;
-    torsoResetWindowActivePub_.publish(resetWindowMsg);
-
     asyncSpinner_.start();  // 启动异步spinner处理回调
 
     // 从参数服务器中更新初始期望
@@ -809,16 +700,11 @@ namespace mobile_manipulator {
         ROS_INFO_STREAM("[resetToState] pending reset-to-state received (dim " << reset_state_.size() << ")");
       });
 
-    // 订阅底盘接管状态: 接管期间停止底盘位置跟踪, 释放后重锚参考
-    chassisTakeoverStateSub_ = nodeHandle_.subscribe<kuavo_msgs::ChassisTakeoverState>(
-      "/odom/chassis_takeover_state", 1,
-      &MobileManipulatorReferenceManager::chassisTakeoverStateCallback, this);
-
 
     auto targetVelocityCallback = [this](const geometry_msgs::Twist::ConstPtr &msg)
     {
-      // disable / 接管期间丢弃所有底盘运动指令
-      if (!isEnableControl() || baseCmdVelStatus_ == false || isChassisTakeover()) return;
+      // disable 期间丢弃所有运动指令
+      if (!isEnableControl()) return;
 
       // 直接判断 msg 中的速度是否非零
       if(fabs(msg->linear.x) > 1e-6 || 
@@ -828,8 +714,6 @@ namespace mobile_manipulator {
         cmdvel_mtx_.lock();
         isCmdVelUpdated_ = true;
         isCmdVelTimeUpdate_ = true;
-        chassisPoseHoldFollowActual_ = false;
-        chassisPoseHoldSettleCnt_ = 0;
         cmdVel_[0] = msg->linear.x;
         cmdVel_[1] = msg->linear.y;
         cmdVel_[2] = msg->angular.z;
@@ -841,8 +725,8 @@ namespace mobile_manipulator {
     
     auto targetVelocityWorldCallback = [this](const geometry_msgs::Twist::ConstPtr &msg)
     {
-      // disable / 接管期间丢弃所有底盘运动指令
-      if (!isEnableControl() || baseCmdVelStatus_ == false || isChassisTakeover()) return;
+      // disable 期间丢弃所有运动指令
+      if (!isEnableControl()) return;
 
       // 直接判断 msg 中的速度是否非零
       if(fabs(msg->linear.x) > 1e-6 || 
@@ -852,8 +736,6 @@ namespace mobile_manipulator {
         cmdvelWorld_mtx_.lock();
         isCmdVelWorldUpdated_ = true;
         isCmdVelTimeUpdate_ = true;
-        chassisPoseHoldFollowActual_ = false;
-        chassisPoseHoldSettleCnt_ = 0;
         cmdVelWorld_[0] = msg->linear.x;
         cmdVelWorld_[1] = msg->linear.y;
         cmdVelWorld_[2] = msg->angular.z;
@@ -867,18 +749,14 @@ namespace mobile_manipulator {
     {
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
-      // #3973: 躯干复位窗口内丢弃，避免 VR 双击后紧跟的指令把复位途中的躯干拽走
-      if (torsoResetWindowActive_.load(std::memory_order_acquire)) return;
 
       cmdTorsoPose_mtx_.lock();
       isCmdTorsoPoseUpdated_ = true;
       cmdTorsoPoseDesiredTime_ = 0.0;
-      // VR/SDK 位姿请求不依赖躯干高度，保留 yaw 角度限幅。
-      const double yaw = clampTorsoYawTarget(msg->angular.z);
       cmdTorsoPose_[0] = msg->linear.x;
       cmdTorsoPose_[1] = msg->linear.y;
       cmdTorsoPose_[2] = msg->linear.z;
-      cmdTorsoPose_[3] = yaw;
+      cmdTorsoPose_[3] = msg->angular.z;
       cmdTorsoPose_[4] = msg->angular.y;
       cmdTorsoPose_[5] = msg->angular.x;
       // std::cout << "Received cmdTorsoPose: "<< cmdTorsoPose_.transpose() << std::endl;
@@ -900,9 +778,7 @@ namespace mobile_manipulator {
     auto targetTorsoVelCallback = [this, mapTorsoTwist4D](const geometry_msgs::Twist::ConstPtr &msg)
     {
       if (!isEnableControl()) return;
-      if (torsoResetWindowActive_.load(std::memory_order_acquire)) return;  // #3973: 复位窗口内丢弃
       std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-      torsoRotationRequested_ = false;
       mapTorsoTwist4D(*msg, cmdTorsoVel_);
       isCmdTorsoVelUpdated_ = true;
       isCmdTorsoVelTimeUpdate_ = true;
@@ -910,28 +786,10 @@ namespace mobile_manipulator {
     targetTorsoVelSubscriber_ =
         nodeHandle_.subscribe<geometry_msgs::Twist>("/cmd_torso_vel", 1, targetTorsoVelCallback);
 
-    // G11/北通旋转组：与笛卡尔速度分流，零速度也携带分组语义。
-    targetTorsoRotationVelSubscriber_ = nodeHandle_.subscribe<geometry_msgs::Twist>(
-        "/cmd_torso_rotation_vel", 1,
-        [this, mapTorsoTwist4D](const geometry_msgs::Twist::ConstPtr& msg) {
-          if (!isEnableControl() || torsoResetWindowActive_.load(std::memory_order_acquire)) return;
-          if (!std::isfinite(msg->angular.y) || !std::isfinite(msg->angular.z)) return;
-          std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-          torsoRotationRequested_ = true;
-          mapTorsoTwist4D(*msg, cmdTorsoVel_);
-          cmdTorsoVel_.head<2>().setZero();
-          isCmdTorsoVelUpdated_ = true;
-          isCmdTorsoVelTimeUpdate_ = true;
-        });
-    torsoRotationLockPub_ = nodeHandle_.advertise<sensor_msgs::JointState>(
-        "/torso_rotation_joint_lock", 1, true);
-    torsoRotationLockPub_.publish(sensor_msgs::JointState());
-
     // /cmd_torso_delta: oneshot relative displacement. Soft-pause discards.
     auto targetTorsoDeltaCallback = [this, mapTorsoTwist4D](const geometry_msgs::Twist::ConstPtr &msg)
     {
       if (!isEnableControl()) return;
-      if (torsoResetWindowActive_.load(std::memory_order_acquire)) return;  // #3973: 复位窗口内丢弃
       std::lock_guard<std::mutex> lock(cmdTorsoDelta_mtx_);
       mapTorsoTwist4D(*msg, cmdTorsoDelta_);
       isCmdTorsoDeltaUpdated_ = true;
@@ -941,12 +799,11 @@ namespace mobile_manipulator {
     
     targetTorsoPoseReachTimePub_ = nodeHandle_.advertise<std_msgs::Float32>("/lb_torso_pose_reach_time", 10, false);
     torsoOpenLoopStatePub_ = nodeHandle_.advertise<geometry_msgs::Twist>("/torso_open_loop_state", 10, false);
-    shoulderTightAlphaPub_ = nodeHandle_.advertise<std_msgs::Float32MultiArray>("/lb_shoulder_tight_alpha", 10, false);
     
     auto targetPoseCallback = [this](const geometry_msgs::Twist::ConstPtr &msg)
     {
-      // disable / 接管期间丢弃所有底盘运动指令
-      if (!isEnableControl() || baseCmdVelStatus_ == false || isChassisTakeover()) return;
+      // disable 期间丢弃所有运动指令
+      if (!isEnableControl()) return;
 
       cmdPose_mtx_.lock();
       isCmdPoseUpdated_ = true;
@@ -962,8 +819,8 @@ namespace mobile_manipulator {
 
     auto targetPoseWorldCallback = [this](const geometry_msgs::Twist::ConstPtr &msg)
     {
-      // disable / 接管期间丢弃所有底盘运动指令
-      if (!isEnableControl() || baseCmdVelStatus_ == false || isChassisTakeover()) return;
+      // disable 期间丢弃所有运动指令
+      if (!isEnableControl()) return;
 
       cmdPoseWorld_mtx_.lock();
       isCmdPoseWorldUpdated_ = true;
@@ -984,25 +841,6 @@ namespace mobile_manipulator {
     {
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
-
-      // 检测是否提供肘部数据: 左右臂 elbow_pos_xyz 全为 0 时视为未提供
-      bool elbowDataAllZero = true;
-      for (size_t i = 0; i < 3; ++i)
-      {
-        if (std::abs(msg->hand_poses.left_pose.elbow_pos_xyz[i]) > 1e-6 ||
-            std::abs(msg->hand_poses.right_pose.elbow_pos_xyz[i]) > 1e-6)
-        {
-          elbowDataAllZero = false;
-          break;
-        }
-      }
-      if (elbowDataAllZero)
-      {
-        mm_no_elbow_data_.store(true);
-      } else
-      {
-        mm_no_elbow_data_.store(false);
-      }
 
       for(int armIdx = 0; armIdx < info_.eeFrames.size(); armIdx++)
       {
@@ -1099,14 +937,13 @@ namespace mobile_manipulator {
     };
     armEndEffectorSubscriber_ =
         nodeHandle_.subscribe<kuavo_msgs::twoArmHandPoseCmd>("/mm/two_arm_hand_pose_cmd", 1, armEndEffectorCallback);
-
+    
     armEndEffectorReachTimePub_[0] = nodeHandle_.advertise<std_msgs::Float32>("/lb_arm_ee_reach_time/left", 10, false);
     armEndEffectorReachTimePub_[1] = nodeHandle_.advertise<std_msgs::Float32>("/lb_arm_ee_reach_time/right", 10, false);
     
     // 添加订阅/kuavo_arm_traj话题
     auto armJointTrajCallback = [this](const sensor_msgs::JointState::ConstPtr &msg)
     {
-      if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
 
@@ -1140,7 +977,6 @@ namespace mobile_manipulator {
     // 添加订阅/lb_leg_traj话题
     auto lbLegJointTrajCallback = [this](const sensor_msgs::JointState::ConstPtr &msg)
     {
-      if (msg && msg->header.frame_id == kuavo_msgs::kWholeBodyIkRecordFrame) return;
       // disable 期间丢弃所有运动指令
       if (!isEnableControl()) return;
 
@@ -1204,17 +1040,6 @@ namespace mobile_manipulator {
       }
     };
     sensors_data_sub_ = nodeHandle_.subscribe<kuavo_msgs::sensorsData>("/sensors_data_raw", 10, sensorsDataCallback);
-
-    // BaseCmdVelStatus 话题，获取当前机器人是否可控底盘
-    auto baseCmdVelStatusCallback = [this](const leju_mobile_base_msgs::BaseCmdVelStatus::ConstPtr &msg)
-    {
-      if(msg->cmd_vel_effective != baseCmdVelStatus_)
-      {
-        ROS_INFO_STREAM("[baseCmdVelStatusCallback] baseCmdVelStatus:  [ " << (msg->cmd_vel_effective ? "true" : "false") << " ]");
-        baseCmdVelStatus_ = msg->cmd_vel_effective;
-      }
-    };
-    base_cmd_vel_status_sub_ = nodeHandle_.subscribe<leju_mobile_base_msgs::BaseCmdVelStatus>("/move_base/base_cmd_vel_status", 10, baseCmdVelStatusCallback);
   }
 
   // // 获取第一次的目标轨迹，并分配到不同的约束轨迹，后续添加额外约束, 也需要在此初始化
@@ -1252,9 +1077,9 @@ namespace mobile_manipulator {
   // 删除 TargetTrajectories 中 initTime 之前的所有帧，保留 initTime 前一个关键帧及之后的所有帧
   void MobileManipulatorReferenceManager::trimTargetTrajectoriesBeforeTime(scalar_t startTime)
   {
-    // 辅助函数：修剪单个轨迹, 按 trimTime 对应的时间轴进行裁剪
-    auto trimTrajectory = [](TargetTrajectories& trajectory, scalar_t trimTime) {
-      if (trajectory.timeTrajectory.empty() || trajectory.timeTrajectory.front() >= trimTime) 
+    // 辅助函数：修剪单个轨迹
+    auto trimTrajectory = [startTime](TargetTrajectories& trajectory) {
+      if (trajectory.timeTrajectory.empty() || trajectory.timeTrajectory.front() >= startTime) 
       {
         return;
       }
@@ -1264,12 +1089,12 @@ namespace mobile_manipulator {
         return;
       }
 
-      // 查找第一个大于或等于 trimTime 的元素
+      // 查找第一个大于或等于 startTime 的元素
       auto index = std::lower_bound(trajectory.timeTrajectory.begin(), 
                                 trajectory.timeTrajectory.end(), 
-                                trimTime);
+                                startTime);
       
-      // 计算要删除的元素数量, 保留 trimTime 的之前一个及之后所有
+      // 计算要删除的元素数量, 保留 startTime 的之前一个及之后所有
       size_t eraseCount = std::distance(trajectory.timeTrajectory.begin(), index) - 1;
 
       // 如果存在需要删除的轨迹, 执行删除
@@ -1287,23 +1112,19 @@ namespace mobile_manipulator {
       }
     };
 
-    // 对所有轨迹应用修剪 (绝对时间轴)
-    trimTrajectory(stateInputTargetTrajectories_, startTime);
-    trimTrajectory(torsoTargetTrajectories_, startTime);
+    // 对所有轨迹应用修剪
+    trimTrajectory(stateInputTargetTrajectories_);
+    trimTrajectory(torsoTargetTrajectories_);
     for(size_t i=0; i<info_.eeFrames.size(); i++)
     {
-      trimTrajectory(eeTargetTrajectories_[i], startTime);
+      trimTrajectory(eeTargetTrajectories_[i]);
     }
     if(isOfflineTrajUpdate_ && startTime > isofflineTrajUpdateStartTime_ + 1.0)  // 避免删除起始的未执行的数据, 1秒内需要将轨迹更新完成
     {
-      // 离线轨迹缓存(torsoOfflineTraj_/armEeOfflineTraj_)的时间轴为相对时间(从0开始),
-      // 必须用相对时间裁剪; 否则用绝对startTime会误删几乎全部点只剩末点,
-      // 导致后续 getDesiredState 一直返回末点 -> 机械臂直接跳到末点
-      scalar_t offlineRelativeTime = startTime - isofflineTrajUpdateStartTime_;
-      trimTrajectory(torsoOfflineTraj_, offlineRelativeTime);
+      trimTrajectory(torsoOfflineTraj_);
       for(size_t i=0; i<info_.eeFrames.size(); i++)
       {
-        trimTrajectory(armEeOfflineTraj_[i], offlineRelativeTime);
+        trimTrajectory(armEeOfflineTraj_[i]);
       }
     }
   }
@@ -1438,7 +1259,6 @@ namespace mobile_manipulator {
 
     // 更新形参作为全局变量
     initTime_ = initTime;
-    currentMpcTime_.store(initTime, std::memory_order_release);
     finalTime_ = finalTime;
     initState_ = initState;
 
@@ -1461,7 +1281,6 @@ namespace mobile_manipulator {
     static double stateDiffTime;
     stateDiffTime += ruckigDt_;   // 采用稳定的时间步长进行差分
     stateDiff.differentiate(initState_, stateDiffTime, dState, ddState);
-    actualBaseVel_ = dState.head(baseDim_);
     /**************************************************************************************/
 
     // 获取开始时间点
@@ -1488,26 +1307,7 @@ namespace mobile_manipulator {
     
     // 判断离线轨迹下发状态和给予对应期望赋值
     updateTimedOfflineTraj(initTime, finalTime);
-
-    // 底盘接管状态边沿处理:
-    //   进入接管: 停止底盘位置跟踪, 清空并锚定底盘指令到实测位姿;
-    //   退出接管: 以实测位姿重新锚定参考, 之后恢复底盘位置跟踪。
-    // 放在 timed 指令更新之后, 保证释放当拍不会被接管期间残留的底盘指令覆盖。
-    const uint64_t takeoverEdgeCounter = chassisTakeoverEdgeCounter_.load(std::memory_order_acquire);
-    const bool chassisTakeover = isChassisTakeover();
-    if (takeoverEdgeCounter != handledChassisTakeoverEdgeCounter_)
-    {
-      handledChassisTakeoverEdgeCounter_ = takeoverEdgeCounter;
-      if (chassisTakeover)
-      {
-        enterChassisTakeover(initTime, initState);
-      }
-      else
-      {
-        exitChassisTakeover(initTime, initState);
-      }
-    }
-
+    
     // 获取当前控制模式
     // controlMode_mtx_.lock();
     // int currentMode = currentMpcControlMode_;
@@ -1529,15 +1329,10 @@ namespace mobile_manipulator {
 
     {
       // 确认是否需要重置
-      bool reset_requested = isResetTorso_.load(std::memory_order_acquire);
-      if (reset_requested)
+      if(isResetTorso_)
       {
-        std::lock_guard<std::mutex> lock(resetTorsoStateMtx_);
-        reset_requested = isResetTorso_.exchange(false, std::memory_order_acq_rel);
-      }
-      if(reset_requested)
-      {
-        resetAllMpcTrajAndTarget(initTime, initState_, true);
+        resetAllMpcTrajAndTarget(initTime, initState_);
+        isResetTorso_ = false;
       }
       // 软暂停恢复的干净重启 —— storage + 全部 Ruckig 锚定到控制器传来的冻结姿态，
       // 之后再走 updateBaseArmControl 从重置后的 storage 生成目标（= 冻结姿态），与 MPC 起点一致。
@@ -1549,14 +1344,6 @@ namespace mobile_manipulator {
       }
       // case MpcControlMode::BaseArm:
       updateBaseArmControl(initTime, finalTime, initState_, isChange);   // 模式3: 必须控制底盘, 手臂支持局部系和世界系笛卡尔和关节两种轨迹
-
-      // 接管期间底盘参考跟随实测位姿, 不产生底盘位置跟踪期望
-      if (chassisTakeover)
-      {
-        // 防止 resetAllMpcTraj 等流程在接管期间重新使能底盘跟踪
-        setEnableBaseTrack(false);
-        holdBaseReferenceAtActual(initState_);
-      }
 
       // case MpcControlMode::ArmEeOnly:
       //   updateArmEeOnlyControl(initTime, finalTime, initState, isChange); break;             // 模式4: 底盘随末端移动, 不可控制, 手臂支持世界系笛卡尔轨迹
@@ -1844,7 +1631,6 @@ namespace mobile_manipulator {
     if(isResetTorsoRePlanning_)
     {
       resetTorsoTime_ = durationTime;
-      resetTorsoWindowEnd_.store(resetTorsoTime_ + resetTorsoInitTime_, std::memory_order_release);
       isResetTorsoRePlanning_ = false;
     }
 
@@ -1975,7 +1761,7 @@ namespace mobile_manipulator {
                                                     currentTargetPose, 
                                                     currentTargetVel, 
                                                     currentTargetAcc);
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_, 
                                                      currentTargetPose_legJoint, 
                                                      currentTargetVel_legJoint, 
                                                      currentTargetAcc_legJoint);
@@ -2016,7 +1802,7 @@ namespace mobile_manipulator {
                                                   prevTargetAcc_);
     if(getEnableLegJointTrack() == true)
     {
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt, 
                                                    legJoint_prevTargetPose_, 
                                                    legJoint_prevTargetVel_, 
                                                    legJoint_prevTargetAcc_);
@@ -2076,7 +1862,7 @@ namespace mobile_manipulator {
 
   void MobileManipulatorReferenceManager::calcRuckigTrajWithCmdVel(double initTime, const vector_t &targetBaseVel)
   {
-    assert(targetBaseVel.size() == baseDim_ && "cmdVel dimension must be baseDim_!");
+    assert(targetBasePose.size() == baseDim_ && "cmdPose dimension must be baseDim_!");
 
     cmdVel_plannerInitialTime_ = initTime;
     cmdVelPlannerRuckigPtr_->setCurrentPose(cmdVel_prevTargetPose_);
@@ -2121,7 +1907,7 @@ namespace mobile_manipulator {
                                                    currentTargetPose, 
                                                    currentTargetVel, 
                                                    currentTargetAcc);
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_, 
                                                      currentTargetPose_legJoint, 
                                                      currentTargetVel_legJoint, 
                                                      currentTargetAcc_legJoint);
@@ -2187,7 +1973,7 @@ namespace mobile_manipulator {
                                                   cmdVel_prevTargetAcc_);
     if(getEnableLegJointTrack() == true)
     {
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt, 
                                                    legJoint_prevTargetPose_, 
                                                    legJoint_prevTargetVel_, 
                                                    legJoint_prevTargetAcc_);
@@ -2239,7 +2025,7 @@ namespace mobile_manipulator {
                                                    currentTargetPose, 
                                                    currentTargetVel, 
                                                    currentTargetAcc);
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(currentTime - legJoint_plannerInitialTime_, 
                                                      currentTargetPose_legJoint, 
                                                      currentTargetVel_legJoint, 
                                                      currentTargetAcc_legJoint);
@@ -2287,7 +2073,7 @@ namespace mobile_manipulator {
                                                   cmdVel_prevTargetAcc_);
     if(getEnableLegJointTrack() == true)
     {
-      (torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_)->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt,
+      legJointPlannerRuckigPtr_->getTrajectoryAtTime(initTime - legJoint_plannerInitialTime_ + dt, 
                                                    legJoint_prevTargetPose_, 
                                                    legJoint_prevTargetVel_, 
                                                    legJoint_prevTargetAcc_);
@@ -2350,18 +2136,12 @@ namespace mobile_manipulator {
     assert(targetLegJoint.size() == 4 && "armJoint dimension must be 4!");
 
     legJoint_plannerInitialTime_ = initTime;
-    auto planner = torsoRotationActive_ ? torsoRotationPlannerRuckigPtr_ : legJointPlannerRuckigPtr_;
-    planner->setCurrentPose(legJoint_prevTargetPose_);
-    planner->setCurrentVelocity(legJoint_prevTargetVel_);
-    planner->setCurrentAcceleration(legJoint_prevTargetAcc_);
+    legJointPlannerRuckigPtr_->setCurrentPose(legJoint_prevTargetPose_);
+    legJointPlannerRuckigPtr_->setCurrentVelocity(legJoint_prevTargetVel_);
+    legJointPlannerRuckigPtr_->setCurrentAcceleration(legJoint_prevTargetAcc_);
 
-    planner->setTargetPose(targetLegJoint);
-    double durationTime = planner->calcTrajectory(desiredTime);
-    if (isResetTorsoRePlanning_) {
-      resetTorsoTime_ = durationTime;
-      resetTorsoWindowEnd_.store(resetTorsoInitTime_ + durationTime, std::memory_order_release);
-      isResetTorsoRePlanning_ = false;
-    }
+    legJointPlannerRuckigPtr_->setTargetPose(targetLegJoint);
+    double durationTime = legJointPlannerRuckigPtr_->calcTrajectory(desiredTime);
 
     std_msgs::Float32 time_msg;
     time_msg.data = durationTime;
@@ -2987,16 +2767,7 @@ namespace mobile_manipulator {
     // 调用对应的轨迹规划器计算所需时间
     double desiredTime = 0.0;
     LbTimedPosCmdType cmdType = static_cast<LbTimedPosCmdType>(req.planner_index);
-
-    // 与 /mm 一致：双臂末端笛卡尔指令（无肘部数据字段）触发 mm_no_elbow_data_，开启肩部收紧
-    if (cmdType == LEFT_ARM_WORLD_CMD || cmdType == RIGHT_ARM_WORLD_CMD ||
-        cmdType == LEFT_ARM_LOCAL_CMD || cmdType == RIGHT_ARM_LOCAL_CMD)
-    {
-      mm_no_elbow_data_.store(true);
-    } else {
-      mm_no_elbow_data_.store(false);
-    }
-
+    
     if(cmdType != LEFT_ARM_WORLD_CMD && cmdType != RIGHT_ARM_WORLD_CMD &&
        cmdType != LEFT_ARM_LOCAL_CMD && cmdType != RIGHT_ARM_LOCAL_CMD)
     {
@@ -3141,15 +2912,6 @@ namespace mobile_manipulator {
         double desiredTime = 0.0;
         LbTimedPosCmdType cmdType = static_cast<LbTimedPosCmdType>(timedCmd.planner_index);
 
-        // 与 /mm 一致：双臂末端笛卡尔指令（无肘部数据字段）触发 mm_no_elbow_data_，开启肩部收紧
-        if (cmdType == LEFT_ARM_WORLD_CMD || cmdType == RIGHT_ARM_WORLD_CMD ||
-            cmdType == LEFT_ARM_LOCAL_CMD || cmdType == RIGHT_ARM_LOCAL_CMD)
-        {
-          mm_no_elbow_data_.store(true);
-        } else {
-          mm_no_elbow_data_.store(false);
-        }
-
         if(cmdType != LEFT_ARM_WORLD_CMD && cmdType != RIGHT_ARM_WORLD_CMD &&
            cmdType != LEFT_ARM_LOCAL_CMD && cmdType != RIGHT_ARM_LOCAL_CMD)
         {
@@ -3279,11 +3041,6 @@ namespace mobile_manipulator {
             return true;
           }
           int index = offlineTraj.plannerIndex;
-          if (j == 0)
-          {
-            armEeOfflineTraj_[index].timeTrajectory.clear();
-            armEeOfflineTraj_[index].stateTrajectory.clear();
-          }
           isArmEeOfflineTrajUpdate_[index] = true;
           eeOfflineTrajFrame_[index] = offlineTraj.frame;
           armEeOfflineTraj_[index].timeTrajectory.push_back(timedCmd.desireTime);
@@ -3296,11 +3053,6 @@ namespace mobile_manipulator {
             res.message = "Invalid trajectory: cmdVec size is not 4 for torso";
             ROS_ERROR_STREAM("[setLbMultiTimedOfflineTrajService] " + res.message);
             return true;
-          }
-          if (j == 0)
-          {
-            torsoOfflineTraj_.timeTrajectory.clear();
-            torsoOfflineTraj_.stateTrajectory.clear();
           }
           isTorsoOfflineTrajUpdate_ = true;
           torsoOfflineTraj_.timeTrajectory.push_back(timedCmd.desireTime);
@@ -3361,37 +3113,7 @@ namespace mobile_manipulator {
 
     if(req.data)
     {
-      auto publishCurrentWindowState = [&]() {
-        std_msgs::Bool resetWindowMsg;
-        resetWindowMsg.data = torsoResetWindowActive_.load(std::memory_order_acquire);
-        torsoResetWindowActivePub_.publish(resetWindowMsg);
-      };
-
-      auto resetIsInProgress = [&]() {
-        const double currentMpcTime = currentMpcTime_.load(std::memory_order_acquire);
-        const double resetWindowEnd = resetTorsoWindowEnd_.load(std::memory_order_acquire);
-        if (!isResetTorso_.load(std::memory_order_acquire) &&
-            !torsoResetWindowActive_.load(std::memory_order_acquire) &&
-            !(currentMpcTime < resetWindowEnd)) {
-          return false;
-        }
-
-        const double remain = std::max(0.0, resetWindowEnd - currentMpcTime);
-        res.success = true;
-        res.message = std::to_string(remain);
-        ROS_WARN_STREAM_THROTTLE(1.0,
-            "[setLbResetTorsoService] torso reset already in progress, ignore duplicate request. remain="
-            << remain << "s");
-        return true;
-      };
-
-      // 复位进行中时忽略重复请求，避免轨迹被反复 resetAllMpcTrajAndTarget 打断产生震荡
-      if (resetIsInProgress()) {
-        std::lock_guard<std::mutex> lock(resetTorsoStateMtx_);
-        publishCurrentWindowState();
-        return true;
-      }
-
+      offlineTrajDisable_ = true;
       /***********************根据期望速度, 设置切换时间************************/
       vector_t torsoPose = vector_t::Zero(6);
       getCurrentTorsoPoseInBasePitchYaw(torsoPose, initState_);
@@ -3403,25 +3125,9 @@ namespace mobile_manipulator {
       Eigen::ArrayXd validTimes = err.array() / torsoResetMaxVel_.array();
       double actualTime = validTimes.maxCoeff() + 0.3; // 加上0.3s的缓冲时间, 以确保在实际执行中有足够的时间完成躯干重置
       /*********************************************************************/
-
-      std::lock_guard<std::mutex> lock(resetTorsoStateMtx_);
-      // 计算期间可能有另一个 service 接受请求，进入临界区后必须重新判断。
-      if (resetIsInProgress()) {
-        publishCurrentWindowState();
-        return true;
-      }
-
-      offlineTrajDisable_ = true;
       res.success = true;
       res.message = std::to_string(actualTime);  // 直接转换
-      // #3973: 从这一刻起到复位窗口结束，丢弃躯干开环指令。VR 双击复位后会紧跟着发
-      // /cmd_lb_torso_pose，若被接收则会在复位途中/窗口结束时把躯干拽走。
-      // 先登记请求，避免控制线程在窗口状态置位后、请求置位前按旧终点提前发布 false。
-      isResetTorso_.store(true, std::memory_order_release);
-      torsoResetWindowActive_.store(true, std::memory_order_release);
-      std_msgs::Bool resetWindowMsg;
-      resetWindowMsg.data = true;
-      torsoResetWindowActivePub_.publish(resetWindowMsg);
+      isResetTorso_ = true;
       return true;
     }
 
@@ -3888,31 +3594,14 @@ namespace mobile_manipulator {
     static bool isFirstRun = true;
     if(isFirstRun)
     {
-      resetAllMpcTrajAndTarget(initTime_, initState_, false);
+      resetAllMpcTrajAndTarget(initTime_, initState_);
 
       isFirstRun = false;
       // return;
     }
     static bool isTriggerSetTorsoFirst = false;
-    if (torsoTranslationResetPending_ && initTime >= resetTorsoTime_ + resetTorsoInitTime_) {
-      // 旋转阶段完成后再解锁 knee/leg；两阶段共用复位窗口，期间不接收手柄指令。
-      torsoTranslationResetPending_ = false;
-      releaseTorsoRotationControl();
-      resetTorsoControlPoseWithRuckig(initTime, initState, true);
-    }
     if(initTime >= resetTorsoTime_ + resetTorsoInitTime_)
     {
-      // #3973: 窗口结束后恢复接收躯干开环指令。isResetTorso_ 为真说明 service 已请求但
-      // 本轮还没执行到，此时窗口终点还是上一次的旧值，不能提前放行。
-      if (torsoResetWindowActive_.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(resetTorsoStateMtx_);
-        if (!isResetTorso_.load(std::memory_order_acquire) &&
-            torsoResetWindowActive_.exchange(false, std::memory_order_acq_rel)) {
-          std_msgs::Bool resetWindowMsg;
-          resetWindowMsg.data = false;
-          torsoResetWindowActivePub_.publish(resetWindowMsg);
-        }
-      }
       if(isTriggerSetTorsoFirst == true)
       {
         leftArmJointTrigger_ = true;  // 触发一次重置躯干位置，该标志和手臂ee共用
@@ -3921,16 +3610,6 @@ namespace mobile_manipulator {
       setArmControl(0, initTime, finalTime, initState);
       setArmControl(1, initTime, finalTime, initState);
       setTorsoControl(initTime, finalTime, initState);
-
-      // 每周期更新肩部收紧 α (在 setArmControl 之后, 确保 enable 标志与 EE 目标已更新)
-      computeShoulderTightAlpha(0, initTime, initState);
-      computeShoulderTightAlpha(1, initTime, initState);
-
-      // 发布左右臂 α 供 rqt 监控: data[0]=左臂, data[1]=右臂
-      std_msgs::Float32MultiArray alphaMsg;
-      alphaMsg.data.push_back(static_cast<float>(getShoulderTightAlpha(0)));
-      alphaMsg.data.push_back(static_cast<float>(getShoulderTightAlpha(1)));
-      shoulderTightAlphaPub_.publish(alphaMsg);
     }
     else
     {
@@ -4040,113 +3719,6 @@ namespace mobile_manipulator {
     return newTargetYaw;
   }
 
-  bool MobileManipulatorReferenceManager::isBaseNearStationary() const
-  {
-    // ponytail: 固定阈值 0.03，仿真/实物摩擦差大时可改为 task.info 参数
-    constexpr scalar_t kLinSpeedEps = 0.03;
-    constexpr scalar_t kYawRateEps = 0.03;
-    return actualBaseVel_.head(2).norm() < kLinSpeedEps && std::abs(actualBaseVel_[2]) < kYawRateEps;
-  }
-
-  void MobileManipulatorReferenceManager::chassisTakeoverStateCallback(
-      const kuavo_msgs::ChassisTakeoverState::ConstPtr& msg)
-  {
-    const bool takeover = (msg->state == kuavo_msgs::ChassisTakeoverState::STATE_TAKEOVER);
-    const bool firstMsg = !chassisTakeoverStateReceived_.exchange(true, std::memory_order_acq_rel);
-    // 仅按 state 字段判边沿: 心跳消息重复同一 state 不触发; 不依赖发布方刷新 state_change_time,
-    // 避免非严格实现每帧更新时间戳导致 AUTO 期间被反复重锚。
-    const bool prevActive = chassisTakeoverActive_.exchange(takeover, std::memory_order_acq_rel);
-    const bool newEdge = firstMsg ? takeover : (prevActive != takeover);
-
-    // 先更新状态, 再递进边沿计数(release), MPC 线程按 acquire 读取, 保证看到的状态与计数一致
-    if (!newEdge) return;
-
-    chassisTakeoverEdgeCounter_.fetch_add(1, std::memory_order_acq_rel);
-
-    if (takeover)
-    {
-      ROS_WARN_STREAM("[chassis_takeover] 收到底盘接管状态: TAKEOVER, source=" << static_cast<int>(msg->source)
-                      << ", state_change_time=" << msg->state_change_time.toSec()
-                      << " -> 停止底盘位置跟踪");
-    }
-    else if (!firstMsg)
-    {
-      ROS_INFO_STREAM("[chassis_takeover] 收到底盘接管状态: AUTO, state_change_time=" << msg->state_change_time.toSec()
-                      << " -> 重锚底盘参考后恢复位置跟踪");
-    }
-  }
-
-  void MobileManipulatorReferenceManager::clearBaseCommandStorage(const vector_t& initState)
-  {
-    const vector_t baseActual = initState.head(baseDim_);
-    {
-      std::lock_guard<std::mutex> lock(cmdvel_mtx_);
-      cmdVel_.setZero();
-      currentCmdVel_.setZero();
-      isCmdVelUpdated_ = false;
-      isCmdVelTimeUpdate_ = false;
-    }
-    {
-      std::lock_guard<std::mutex> lock(cmdvelWorld_mtx_);
-      cmdVelWorld_.setZero();
-      currentCmdVelWorld_.setZero();
-      isCmdVelWorldUpdated_ = false;
-    }
-    {
-      std::lock_guard<std::mutex> lock(cmdPose_mtx_);
-      cmdPose_ = baseActual;
-      currentCmdPose_ = baseActual;
-      isCmdPoseUpdated_ = false;
-      cmdPoseDesiredTime_ = 0.0;
-    }
-    {
-      std::lock_guard<std::mutex> lock(cmdPoseWorld_mtx_);
-      cmdPoseWorld_ = baseActual;
-      currentCmdPose_ = baseActual;
-      isCmdPoseWorldUpdated_ = false;
-    }
-  }
-
-  void MobileManipulatorReferenceManager::enterChassisTakeover(scalar_t initTime, const vector_t& initState)
-  {
-    // 接管期间外部拥有底盘控制权: 关闭底盘位置跟踪任务, 清空并锚定所有底盘指令到实测位姿
-    baseTrackEnabledBeforeTakeover_ = enableBaseTrackFlag_;
-    setEnableBaseTrack(false);
-
-    clearBaseCommandStorage(initState);
-    resetCmdPoseRuckigFromActualState(initTime, initState, true);
-    resetCmdVelRuckigFromActualState(initTime, initState, true);
-    lastCmdVelTime_ = initTime;
-
-    ROS_WARN_STREAM("[chassis_takeover] 底盘进入接管: 停止底盘位置跟踪, 参考锚定至实测位姿 ["
-                    << initState.head(baseDim_).transpose() << "]");
-  }
-
-  void MobileManipulatorReferenceManager::exitChassisTakeover(scalar_t initTime, const vector_t& initState)
-  {
-    // 接管结束: 以实测位姿为新参考坐标重新锚定, 之后重新开始底盘位置跟踪
-    clearBaseCommandStorage(initState);
-    resetCmdPoseRuckigFromActualState(initTime, initState, true);
-    resetCmdVelRuckigFromActualState(initTime, initState, true);
-    lastCmdVelTime_ = initTime;
-
-    setEnableBaseTrack(baseTrackEnabledBeforeTakeover_);
-
-    ROS_INFO_STREAM("[chassis_takeover] 底盘退出接管: 参考已重锚至实测位姿 ["
-                    << initState.head(baseDim_).transpose() << "], 恢复底盘位置跟踪");
-  }
-
-  void MobileManipulatorReferenceManager::holdBaseReferenceAtActual(const vector_t& initState)
-  {
-    // 接管期间底盘参考跟随实测位姿, 期望速度/加速度置零, 避免接管结束后参考与实车偏离
-    const vector_t baseActual = initState.head(baseDim_);
-    for (size_t i = 0; i < stateInputTargetTrajectories_.timeTrajectory.size(); ++i)
-    {
-      stateInputTargetTrajectories_.stateTrajectory[i].head(baseDim_) = baseActual;
-      stateInputTargetTrajectories_.inputTrajectory[i].head(baseDim_).setZero();
-    }
-  }
-
   void MobileManipulatorReferenceManager::setChassisControl(scalar_t initTime, scalar_t finalTime, const vector_t& initState)
   {
     // 生成底盘指令轨迹（包含速度指令和位置指令处理）
@@ -4250,7 +3822,6 @@ namespace mobile_manipulator {
 
       // 判断速度为0，跳出速度控制
       static int zero_vel_cnt;
-      bool exitCmdVelMode = false;
       if(zero_vel_cnt < int(0.5 / ruckigDt_))
       {
         if(cmdVel_prevTargetVel_.isZero(1e-6)) zero_vel_cnt++;
@@ -4260,22 +3831,9 @@ namespace mobile_manipulator {
       {
         zero_vel_cnt = 0;
         isCmdVelUpdated_ = false;
-        exitCmdVelMode = true;
       }
 
-      if(exitCmdVelMode)
-      {
-        chassisPoseHoldFollowActual_ = true;
-        chassisPoseHoldSettleCnt_ = 0;
-        resetCmdPoseRuckigFromActualState(initTime, initState, true);
-        cmdVel_prevTargetPose_ = initState.head(baseDim_);
-        cmdVel_prevTargetVel_.setZero(baseDim_);
-        cmdVel_prevTargetAcc_.setZero(baseDim_);
-      }
-      else
-      {
-        resetCmdPoseRuckig(initTime, initState, true);
-      }
+      resetCmdPoseRuckig(initTime, initState, true);
     }
     else if(isCmdVelWorldUpdated_)
     {
@@ -4296,7 +3854,6 @@ namespace mobile_manipulator {
 
       // 判断速度为0，跳出速度控制
       static int zero_vel_cnt;
-      bool exitCmdVelWorldMode = false;
       if(zero_vel_cnt < int(0.5 / ruckigDt_))
       {
         if(cmdVel_prevTargetVel_.isZero(1e-6)) zero_vel_cnt++;
@@ -4306,190 +3863,14 @@ namespace mobile_manipulator {
       {
         zero_vel_cnt = 0;
         isCmdVelWorldUpdated_ = false;
-        exitCmdVelWorldMode = true;
       }
 
-      if(exitCmdVelWorldMode)
-      {
-        chassisPoseHoldFollowActual_ = true;
-        chassisPoseHoldSettleCnt_ = 0;
-        resetCmdPoseRuckigFromActualState(initTime, initState, true);
-        cmdVel_prevTargetPose_ = initState.head(baseDim_);
-        cmdVel_prevTargetVel_.setZero(baseDim_);
-        cmdVel_prevTargetAcc_.setZero(baseDim_);
-      }
-      else
-      {
-        resetCmdPoseRuckig(initTime, initState, true);
-      }
-    }
-    else if(baseCmdVelStatus_)   // 底盘可运动情况下，可运动，默认跟踪位置
-    {
-      if(chassisPoseHoldFollowActual_)
-      {
-        resetCmdPoseRuckigFromActualState(initTime, initState, true);
-        if(isBaseNearStationary())
-        {
-          if(++chassisPoseHoldSettleCnt_ >= static_cast<int>(0.2 / ruckigDt_))
-          {
-            chassisPoseHoldFollowActual_ = false;
-          }
-        }
-        else
-        {
-          chassisPoseHoldSettleCnt_ = 0;
-        }
-      }
-      generatePoseTargetWithRuckig(initTime, finalTime, ruckigDt_);
-    }
-    else if(!baseCmdVelStatus_)   // 底盘不可运动情况下，不可运动，采用速度控制跟踪零速度
-    {
-      vector_t zeroVel = vector_t::Zero(baseDim_);
-      calcRuckigTrajWithCmdVel(initTime, zeroVel);
-      generateVelTargetWithRuckig(initTime, finalTime, ruckigDt_, initState);
       resetCmdPoseRuckig(initTime, initState, true);
     }
-  }
-
-  // 每周期计算肩部收紧 α: H_joint(肘腕限位余量) × H_task(参考末端速度) → σ 合成 → 限速+二阶低通
-  scalar_t MobileManipulatorReferenceManager::computeShoulderTightAlpha(int armIdx, scalar_t initTime, const vector_t& initState)
-  {
-    // 未启用肩部收紧时不更新 α
-    if (!getEnableShoulderTightForArm(armIdx)) {
-      return getShoulderTightAlpha(armIdx);
-    }
-
-    // H_joint: 该臂肘腕关节的最小归一化限位余量, ∈[0,1], 1=居中, 0=到达限位
-    const auto& model = pinocchioInterface_.getModel();
-    scalar_t hJoint = 1.0;
-    for (const size_t idx : shoulderRelaxStateIndices_[armIdx]) {
-      const scalar_t q = initState(idx);
-      const scalar_t qmin = model.lowerPositionLimit(idx);
-      const scalar_t qmax = model.upperPositionLimit(idx);
-      const scalar_t range = qmax - qmin;
-      if (range <= 0.0) continue;
-      const scalar_t margin = std::min(q - qmin, qmax - q) / range;
-      hJoint = std::min(hJoint, std::max(0.0, std::min(1.0, margin)));
-    }
-
-    // H_task: 参考末端速度在基座系下的幅值, ∈[0,1]; 仅用参考轨迹(不取实测位姿), 切断 α 与求解/测量的反馈环
-    scalar_t hTask = 0.0;
-    if (shoulderVMax_ > 0.0) {
-      Eigen::VectorXd eePoseRef, eeVelRef, eeAccRef;
-      cmdDualArmEePlannerRuckigPtr_[armIdx]->getTrajectoryAtTime(
-          initTime - cmdDualArm_plannerInitialTime_[armIdx], eePoseRef, eeVelRef, eeAccRef);
-      Eigen::Vector3d velBase = eeVelRef.head(3);  // 规划器坐标系: WorldFrame=世界系, LocalFrame=基座系
-
-      // WorldFrame 目标在世界系: 扣除参考基座速度并转到基座系, 避免底盘运动被误判为肩部任务
-      if (desireMode_[armIdx] == LbArmControlMode::WorldFrame) {
-        const vector_t desInput = stateInputTargetTrajectories_.getDesiredInput(initTime);
-        const vector_t desState = stateInputTargetTrajectories_.getDesiredState(initTime);
-        const Eigen::Vector3d vBaseWorld(desInput(0), desInput(1), 0.0);
-        const Eigen::Vector3d pBaseWorld(desState(0), desState(1), 0.0);
-        const Eigen::Vector3d omega(0.0, 0.0, desInput(2));
-        // 物化为固定 3 维向量, 否则 head(3) 为动态尺寸, .cross() 编译期断言失败
-        const Eigen::Vector3d r = eePoseRef.head<3>() - pBaseWorld;
-        const Eigen::Vector3d vEeWorld = velBase - vBaseWorld - omega.cross(r);
-        const scalar_t yaw = initState(2);
-        const Eigen::Matrix2d R_wb = Eigen::Rotation2D<scalar_t>(yaw).toRotationMatrix();
-        velBase.head(2) = R_wb.transpose() * vEeWorld.head(2);
-        velBase(2) = vEeWorld(2);
-      }
-
-      hTask = std::max(0.0, std::min(1.0, velBase.norm() / shoulderVMax_));
-    }
-
-    // 添加滞回环，防止在阈值附近来回抖动
-    const scalar_t alphaPrev = getShoulderTightAlpha(armIdx);
-    const scalar_t hTh = (alphaPrev > 0.5) ? shoulderHThOff_ : shoulderHThOn_;
-    const scalar_t tTh = (alphaPrev > 0.5) ? shoulderTThOff_ : shoulderTThOn_;
-
-    // 方案D: 更新肩部收紧参考锚定 (释放时跟踪当前姿态, 收紧时冻结), 基于上一周期 α 判定
-    updateShoulderRefAnchor(armIdx, initState, alphaPrev);
-
-    // α_raw = σ(k1·(H_joint−hTh)) · σ(k2·(H_task−tTh)), 满足"健康且小幅"时 → α→1 锁肩
-    const scalar_t sigma1 = 1.0 / (1.0 + std::exp(-shoulderK1_ * (hJoint - hTh)));
-    const scalar_t sigma2 = 1.0 / (1.0 + std::exp(shoulderK2_ * (hTask - tTh)));
-    const scalar_t alphaRaw = sigma1 * sigma2;
-
-    // 方案B: α 更新 = 限速(保留统一爬升/回落速度) + 临界阻尼二阶低通(去掉斜坡拐点, C1 连续)
+    else    // 默认跟踪位置
     {
-      const scalar_t dt = std::max(ruckigDt_, 1e-3);
-      // 1) 限速: 每周期最多变化 step, 得到输入目标 (线性斜坡)
-      scalar_t alphaTarget = alphaPrev;
-      const scalar_t delta = alphaRaw - alphaTarget;
-      if (delta >= 0.0) alphaTarget += std::min(delta, shoulderTightAlphaStepUp_);
-      else              alphaTarget += std::max(delta, -shoulderTightAlphaStepDown_);
-      alphaTarget = std::max(0.0, std::min(1.0, alphaTarget));
-
-      // 2) 临界阻尼二阶低通: ẏ=ẏ, ÿ = w²(target−y) − 2w·ẏ (semi-implicit Euler)
-      scalar_t& y = shoulderAlphaFilterY_[armIdx];
-      scalar_t& yd = shoulderAlphaFilterYd_[armIdx];
-      if (!shoulderAlphaFilterInit_[armIdx]) {
-        y = alphaPrev;  // 以初始 α 起步, 避免从 0 爬升
-        yd = 0.0;
-        shoulderAlphaFilterInit_[armIdx] = true;
-      }
-      const scalar_t w = std::max(shoulderAlphaW_, 1e-3);
-      y  += yd * dt;
-      yd += (w * w * (alphaTarget - y) - 2.0 * w * yd) * dt;
-      y = std::max(0.0, std::min(1.0, y));
-      setShoulderTightAlpha(armIdx, y);
+      generatePoseTargetWithRuckig(initTime, finalTime, ruckigDt_);
     }
-
-    // 调试: 打印 α 调度中间量 (限流, 便于定位 α 偏低原因), 用完可删
-    // static int shoulderDebugCnt = 0;
-    // if ((++shoulderDebugCnt) % 50 == 1) {
-    //   std::cerr << "[shoulderTight] arm=" << armIdx
-    //             << " mode=" << static_cast<int>(desireMode_[armIdx])
-    //             << " enable=" << getEnableShoulderTightForArm(armIdx)
-    //             << " H_joint=" << hJoint
-    //             << " H_task=" << hTask
-    //             << " hTh=" << hTh
-    //             << " tTh=" << tTh
-    //             << " sigma1=" << sigma1
-    //             << " sigma2=" << sigma2
-    //             << " alphaRaw=" << alphaRaw
-    //             << " alpha=" << getShoulderTightAlpha(armIdx);
-    //   for (const size_t idx : shoulderRelaxStateIndices_[armIdx]) {
-    //     const scalar_t qq = initState(idx);
-    //     const scalar_t qmin = model.lowerPositionLimit(idx);
-    //     const scalar_t qmax = model.upperPositionLimit(idx);
-    //     const scalar_t rr = qmax - qmin;
-    //     const scalar_t mm = (rr > 0.0) ? std::min(qq - qmin, qmax - qq) / rr : -1.0;
-    //     std::cerr << " | idx=" << idx << " q=" << qq << " min=" << qmin << " max=" << qmax << " m=" << mm;
-    //   }
-    //   std::cerr << std::endl;
-    // }
-
-    return getShoulderTightAlpha(armIdx);
-  }
-
-  // 方案D: 更新肩部收紧参考锚定 —— 首次以当前姿态初始化; 释放(α<阈值)时跟踪当前肩部姿态, 收紧(α≥阈值)时冻结。
-  // 这样收紧接合瞬间的参考 ≈ 当前姿态, 偏差从 ~0 开始, 消除对陈旧参考(初始/上次 reset 姿态)的"回拽"运动。
-  void MobileManipulatorReferenceManager::updateShoulderRefAnchor(int armIdx, const vector_t& initState, scalar_t alphaPrev)
-  {
-    if (shoulderStateIndicesForArm_[armIdx].empty()) {
-      return;
-    }
-    if (shoulderRefAnchorState_.size() != static_cast<size_t>(initState.size())) {
-      shoulderRefAnchorState_ = initState;  // 与 stateDim 对齐, 防御性重设
-    }
-    // 首次运行: 直接用当前肩部姿态初始化, 避免 α 高时锚定仍为零导致猛拉
-    if (!shoulderRefAnchorInit_[armIdx]) {
-      for (const size_t idx : shoulderStateIndicesForArm_[armIdx]) {
-        shoulderRefAnchorState_(idx) = initState(idx);
-      }
-      shoulderRefAnchorInit_[armIdx] = true;
-      return;
-    }
-    // 释放状态: 跟踪当前肩部姿态 (成本权重 ≈0, 不影响解; 保证接合时锚定 ≈ 当前)
-    if (alphaPrev < shoulderRefAnchorTh_) {
-      for (const size_t idx : shoulderStateIndicesForArm_[armIdx]) {
-        shoulderRefAnchorState_(idx) = initState(idx);
-      }
-    }
-    // 收紧状态: 冻结锚定, 提供对当前姿态的恢复力
   }
 
   void MobileManipulatorReferenceManager::setArmControl(int armIdx, scalar_t initTime, scalar_t finalTime, const vector_t& initState)
@@ -4572,11 +3953,8 @@ namespace mobile_manipulator {
           setEnableArmJointTrackForArm(armIdx, false); // 关闭手臂跟踪
           setEnableEeTargetLocalTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔局部跟踪
           setEnableEeTargetTrajectoriesForArm(armIdx, true); // 开启末端笛卡尔
-          if (mm_no_elbow_data_.load()) {
-            setEnableShoulderTighteningForArm(armIdx, true); // 开启肩部收紧
-          }
-          generateDualArmEeTargetWithRuckig(armIdx, initTime, finalTime,
-                                              ruckigDt_);
+
+          generateDualArmEeTargetWithRuckig(armIdx, initTime, finalTime, ruckigDt_);
         }
       }
       else if(desireMode_[armIdx] == LbArmControlMode::LocalFrame)  // 局部系的笛卡尔末端控制
@@ -4586,9 +3964,7 @@ namespace mobile_manipulator {
           setEnableArmJointTrackForArm(armIdx, false); // 关闭手臂跟踪
           setEnableEeTargetTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔跟踪
           setEnableEeTargetLocalTrajectoriesForArm(armIdx, true); // 开启末端笛卡尔局部跟踪
-          if (mm_no_elbow_data_.load()) {
-            setEnableShoulderTighteningForArm(armIdx, true); // 开启肩部收紧
-          }
+      
           generateDualArmEeTargetWithRuckig(armIdx, initTime, finalTime, ruckigDt_);
         }
       }
@@ -4599,7 +3975,6 @@ namespace mobile_manipulator {
           setEnableEeTargetTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔跟踪
           setEnableEeTargetLocalTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔局部跟踪
           setEnableArmJointTrackForArm(armIdx, true); // 开启手臂跟踪
-          setEnableShoulderTighteningForArm(armIdx, false); // 关节控制下关闭肩部收紧 (防止标志泄漏, 与锚定参考冲突)
 
           armJoint_mtx_[armIdx].lock();
           armJointTarget[armIdx] = arm_joint_traj_[armIdx];
@@ -4622,7 +3997,6 @@ namespace mobile_manipulator {
         setEnableEeTargetTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔跟踪
         setEnableEeTargetLocalTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔局部跟踪
         setEnableArmJointTrackForArm(armIdx, true); // 开启手臂跟踪
-        setEnableShoulderTighteningForArm(armIdx, false); // KEEP 模式下关闭肩部收紧
 
         armJointTarget[armIdx] = initState.tail(info_.armDim - 4).segment(armIdx * singleArmJointDim_, singleArmJointDim_);
 
@@ -4641,8 +4015,7 @@ namespace mobile_manipulator {
         setEnableEeTargetTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔跟踪
         setEnableEeTargetLocalTrajectoriesForArm(armIdx, false); // 关闭末端笛卡尔局部跟踪
         setEnableArmJointTrackForArm(armIdx, true); // 开启手臂跟踪
-        setEnableShoulderTighteningForArm(armIdx, false); // AUTO_SWING 模式下关闭肩部收紧
-
+        
         isArmEeOfflineTrajUpdate_[armIdx] = false;
         armJointTarget[armIdx] = arm_init_joint_traj_.segment(armIdx * singleArmJointDim_, singleArmJointDim_);
         arm_joint_traj_[armIdx] = arm_init_joint_traj_.segment(armIdx * singleArmJointDim_, singleArmJointDim_);
@@ -4661,69 +4034,8 @@ namespace mobile_manipulator {
     }
   }
 
-  void MobileManipulatorReferenceManager::resetTorsoControlPoseWithRuckig(scalar_t initTime, const vector_t& initState,
-                                                                         bool isServiceReset)
+  void MobileManipulatorReferenceManager::resetTorsoControlPoseWithRuckig(scalar_t initTime, const vector_t& initState)
   {
-    // 曾执行平移时使用下方统一躯干轨迹，让 x/z/pitch 同时复位。
-    // 纯旋转仍只恢复腰部，保持 knee/leg 快照。
-    if (isServiceReset && torsoRotationActive_ && !torsoTranslationNeedsReset_) {
-      torsoTranslationResetPending_ = false;
-      // 旋转组 RT 只归位腰部，沿用进入该组时的 knee/leg 锁定快照。
-      // 保留规划位置/速度/加速度作为起点，避免运动中复位产生指令阶跃。
-      const auto& model = pinocchioInterface_.getModel();
-      torsoRotationJointTarget_ = makeTorsoRotationResetTarget(
-          torsoRotationJointTarget_, initialJointTarget_.head<4>(),
-          model.lowerPositionLimit.segment<4>(baseDim_),
-          model.upperPositionLimit.segment<4>(baseDim_));
-      constexpr double kResetRampTime = 0.3;
-      resetTorsoTime_ = kResetRampTime;
-      for (int joint = 2; joint < 4; ++joint) {
-        const int poseAxis = joint == 2 ? 4 : 3;  // 6D pitch/yaw
-        const double duration =
-            (std::abs(torsoRotationJointTarget_[joint] - legJoint_prevTargetPose_[joint]) +
-             std::abs(legJoint_prevTargetVel_[joint]) * kResetRampTime) /
-            torsoResetMaxVel_[poseAxis] + kResetRampTime;
-        resetTorsoTime_ = std::max(resetTorsoTime_, duration);
-      }
-      resetTorsoInitTime_ = initTime;
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-        cmdTorsoVel_.setZero();
-        isCmdTorsoVelUpdated_ = false;
-        isCmdTorsoVelTimeUpdate_ = false;
-        lastCmdTorsoVelTime_ = 0.0;
-        hasTorsoVelIntegrateTime_ = false;
-      }
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoDelta_mtx_);
-        cmdTorsoDelta_.setZero();
-        isCmdTorsoDeltaUpdated_ = false;
-      }
-      pendingTorsoRotationDelta_.setZero();
-      hasPendingTorsoRotationDelta_ = false;
-      isCmdLegJointUpdated_ = false;
-      isResetTorsoRePlanning_ = true;
-      setEnableLegJointTrack(true);
-      setEnableTorsoPoseTargetTrajectories(false);
-      torsoModeFlag_ = false;
-      calcRuckigTrajWithLegJoint(initTime, torsoRotationJointTarget_, resetTorsoTime_);
-      resetTorsoWindowEnd_.store(resetTorsoInitTime_ + resetTorsoTime_, std::memory_order_release);
-      vector_t state = initState;
-      state.segment<4>(baseDim_) = torsoRotationJointTarget_;
-      vector_t torsoPose = vector_t::Zero(6);
-      getCurrentTorsoPoseInBasePitchYaw(torsoPose, state);
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-        cmdTorsoPose_ = torsoPose;
-        isCmdTorsoPoseUpdated_ = false;
-      }
-      ROS_INFO_STREAM("[TorsoRotation] reset waist only, target="
-                      << torsoRotationJointTarget_.transpose() << ", duration=" << resetTorsoTime_);
-      return;
-    }
-    torsoTranslationResetPending_ = false;
-    torsoTranslationNeedsReset_ = false;
-    releaseTorsoRotationControl();
     setEnableLegJointTrack(false); // 关闭下肢关节跟踪
     isCmdLegJointUpdated_ = false;  // 关闭关节控制标志位
     setEnableTorsoPoseTargetTrajectories(true); // 开启躯干
@@ -4731,11 +4043,6 @@ namespace mobile_manipulator {
     vector_t resetPose = vector_t::Zero(4);
     resetPose[0] = initialTorsoPos_[0];
     resetPose[1] = initialTorsoPos_[2];
-
-    // kuavodevlab#3991: 复位轨迹起点必须是机器人当前实际所在位姿（FK + 差分速度），
-    // 这样复位第一帧的跟踪误差为零，MPC 不会先把躯干往别处推。#3973 曾改用 service 时刻的
-    // cmdTorsoPose_ 开环快照来回避 VR 竞态，但 timed 指令下该快照是整条轨迹的终点目标，
-    // 与实际位姿差 0.04~0.14m，复位一开始就把躯干往上顶。竞态改由 torsoResetWindowActive_ 处理。
     resetTorsoPoseRuckig(initTime, initState, false);
 
     /*************************根据期望速度, 设置切换时间*******************************/
@@ -4747,59 +4054,21 @@ namespace mobile_manipulator {
     err[3] = std::fabs(torsoPose[3] - 0.0);
     err[4] = std::fabs(torsoPose[4] - 0.0);
 
-    // kuavodevlab#3991: err/vmax 是"静止起步"的最短时间。按 b 上抬中途按 h 时躯干仍在运动，
-    // 这个估计偏小，Ruckig 只能拿 torsoPose_move.max_acc(9 m/s²) 硬刹 —— torsoResetMaxVel_
-    // 只约束速度，约束不到加速度。这里额外给出收掉起始速度所需的时间，并补上 service 已经
-    // 回给调用方的 0.3s 缓冲（原先只有 service 加，规划里没加，两边不一致）。
-    // ponytail: |v0|*kResetRampTime/vmax 是保守启发式，非 jerk 限下的时间最优解；
-    //           要更准需按 max_jerk 反解 S 曲线。
-    constexpr double kResetRampTime = 0.3;  // s, 复位加速度尺度取 vmax/kResetRampTime
-    Eigen::VectorXd startVel = Eigen::VectorXd::Zero(6);
-    if (torsoPose_prevTargetVel_.size() == 4) {  // [x, z, yaw, pitch] -> err 的 0/2/3/4 位
-      startVel[0] = std::fabs(torsoPose_prevTargetVel_[0]);
-      startVel[2] = std::fabs(torsoPose_prevTargetVel_[1]);
-      startVel[3] = std::fabs(torsoPose_prevTargetVel_[2]);
-      startVel[4] = std::fabs(torsoPose_prevTargetVel_[3]);
-    }
-    Eigen::ArrayXd validTimes = (err.array() + startVel.array() * kResetRampTime) / torsoResetMaxVel_.array();
-    resetTorsoTime_ = validTimes.maxCoeff() + kResetRampTime;
+    Eigen::ArrayXd validTimes = err.array() / torsoResetMaxVel_.array();
+    resetTorsoTime_ = validTimes.maxCoeff();
     resetTorsoInitTime_ = initTime;
-    resetTorsoWindowEnd_.store(resetTorsoTime_ + resetTorsoInitTime_, std::memory_order_release);
-    ROS_INFO_STREAM("[MobileManipulatorReferenceManager] reset torso require time: " << resetTorsoTime_
-                    << " s, err: " << err.transpose() << ", startVel: " << torsoPose_prevTargetVel_.transpose());
+    ROS_INFO_STREAM("[MobileManipulatorReferenceManager] reset torso require time: " << resetTorsoTime_ << " s, err: " << err.transpose());
     /*****************************************************************************/
-
-    if (isServiceReset) {
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-        cmdTorsoVel_.setZero();
-        isCmdTorsoVelUpdated_ = false;
-        isCmdTorsoVelTimeUpdate_ = false;
-        lastCmdTorsoVelTime_ = 0.0;
-        hasTorsoVelIntegrateTime_ = false;
-      }
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoDelta_mtx_);
-        cmdTorsoDelta_.setZero();
-        isCmdTorsoDeltaUpdated_ = false;
-      }
-      pendingTorsoRotationDelta_.setZero();
-      hasPendingTorsoRotationDelta_ = false;
-    }
 
     isResetTorsoRePlanning_ = true;
     calcRuckigTrajWithTorsoPose(initTime, resetPose, resetTorsoTime_);
 
-    {
-      std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-      cmdTorsoPose_.setZero();
-      cmdTorsoPose_[0] = initialTorsoPos_[0];
-      cmdTorsoPose_[1] = initialTorsoPos_[1];
-      cmdTorsoPose_[2] = initialTorsoPos_[2];
-      cmdTorsoPose_[3] = 0;
-      cmdTorsoPose_[4] = 0;
-      isCmdTorsoPoseUpdated_ = false;
-    }
+    cmdTorsoPose_.setZero();
+    cmdTorsoPose_[0] = initialTorsoPos_[0];
+    cmdTorsoPose_[1] = initialTorsoPos_[1];
+    cmdTorsoPose_[2] = initialTorsoPos_[2];
+    cmdTorsoPose_[3] = 0;
+    cmdTorsoPose_[4] = 0;
 
     generateTorsoPoseTargetWithRuckig(initTime, initTime + resetTorsoTime_ + 0.5, ruckigDt_);
   }
@@ -4838,7 +4107,7 @@ namespace mobile_manipulator {
 
     if(leftArmJointTrigger_ == true || rightArmJointTrigger_ == true)
     {
-      if(!torsoRotationActive_ && getEnableArmJointTrackForArm(0) == true &&     // 旋转组复位结束后仍保持关节跟踪
+      if(getEnableArmJointTrackForArm(0) == true &&     // 双臂都为关节模式，则触发躯干切换到focusTorso，且保持原位不动
          getEnableArmJointTrackForArm(1) == true)
       {
         setIsFocusEeStatus(false);
@@ -4868,18 +4137,15 @@ namespace mobile_manipulator {
 
     // vel/delta first: integrate onto cmdTorsoPose_ (final open-loop target).
     // Absolute /cmd_lb_torso_pose in the same tick still wins (SDK/reset priority).
-    if (isTorsoOfflineTrajUpdate_ != true && !isCmdTorsoPoseUpdated_ && !isCmdLegJointUpdated_) {
-      applyTorsoVelDeltaCommands(initTime, initState);
+    if (isTorsoOfflineTrajUpdate_ != true) {
+      applyTorsoVelDeltaCommands(initTime);
     }
 
     if(isCmdTorsoPoseUpdated_ && isTorsoOfflineTrajUpdate_ != true)
     {
-      releaseTorsoRotationControl();
       // resetTorsoPoseRuckig(initTime, initState, false);
 
       // std::cout << "[MobileManipulatorReferenceManager] 进入躯干笛卡尔控制 " << std::endl;
-
-      clampCmdTorsoPoseToWorkspace();
 
       cmdTorsoPose_mtx_.lock();
       torsoTargetPose = cmdTorsoPose_;
@@ -4891,30 +4157,9 @@ namespace mobile_manipulator {
                        torsoTargetPose[3], 
                        torsoTargetPose[4];
 
-      if (std::abs(torsoTargetPose[0] - initialTorsoPos_[0]) > 1e-4 ||
-          std::abs(torsoTargetPose[2] - initialTorsoPos_[2]) > 1e-4) {
-        torsoTranslationNeedsReset_ = true;
-      }
-
       calcRuckigTrajWithTorsoPose(initTime, torsoPose4Dof, cmdTorsoPoseDesiredTime_);
 
       isCmdTorsoPoseUpdated_ = false;
-      torsoModeFlag_ = true;
-    }
-
-    // 旋转组的胸部 x/z 由锁定 knee/leg 后的 FK 派生，不是笛卡尔平移目标。
-    // 对它做平移包络钳制会切回躯干跟踪，与最终 knee/leg 锁定冲突。
-    // 从旋转 FK 接续的目标不能在松杆时自动回收；普通平移仍沿用包络处理。
-    if (!torsoRotationActive_ && !torsoTranslationFromRotation_ && !torsoReachabilityManaged_ &&
-        isTorsoOfflineTrajUpdate_ != true && isOfflineTrajUpdate_ != true &&
-        clampCmdTorsoPoseToWorkspace())
-    {
-      vector_t torsoPose4Dof = vector_t::Zero(4);
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-        torsoPose4Dof << cmdTorsoPose_[0], cmdTorsoPose_[2], cmdTorsoPose_[3], cmdTorsoPose_[4];
-      }
-      calcRuckigTrajWithTorsoPose(initTime, torsoPose4Dof, 0.0);
       torsoModeFlag_ = true;
     }
 
@@ -4926,7 +4171,6 @@ namespace mobile_manipulator {
 
     if(isCmdLegJointUpdated_ && isTorsoOfflineTrajUpdate_ != true)
     {
-      releaseTorsoRotationControl();
       setEnableLegJointTrack(true); // 开启下肢关节跟踪
       setEnableTorsoPoseTargetTrajectories(false); // 关闭躯干
 
@@ -4960,8 +4204,7 @@ namespace mobile_manipulator {
     }
   }
 
-  void MobileManipulatorReferenceManager::resetAllMpcTraj(scalar_t initTime, const vector_t& initState,
-                                                         bool isServiceReset)
+  void MobileManipulatorReferenceManager::resetAllMpcTraj(scalar_t initTime, const vector_t& initState)
   {
     // 默认以 baseArm 关节控制切换
       setEnableEeTargetTrajectories(false); // 关闭末端笛卡尔跟踪
@@ -4969,11 +4212,10 @@ namespace mobile_manipulator {
       setEnableArmJointTrack(true); // 关闭手臂跟踪
       setEnableBaseTrack(true);   // 关闭底盘跟踪
 
-      resetTorsoControlPoseWithRuckig(initTime, initState, isServiceReset); // 重置躯干位置
+      resetTorsoControlPoseWithRuckig(initTime, initState); // 重置躯干位置
 
       resetCmdPoseRuckig(initTime, initState, true);    // 重置底盘轨迹
-      // 旋转组复位已经建立腰部轨迹，不能用通用下肢 reset 覆盖它的时间锚点。
-      if (!torsoRotationActive_) resetLegJointRuckig(initTime, initState, true);
+      resetLegJointRuckig(initTime, initState, true);   // 重置下肢关节轨迹
       for(int i = 0; i < 2; ++i)
       {
         resetArmJointRuckig(i, initTime, initState, true);   // 重置上肢关节轨迹
@@ -4982,8 +4224,7 @@ namespace mobile_manipulator {
       }
   }
 
-  void MobileManipulatorReferenceManager::resetAllMpcTrajAndTarget(scalar_t initTime, const vector_t& initState,
-                                                                  bool isServiceReset)
+  void MobileManipulatorReferenceManager::resetAllMpcTrajAndTarget(scalar_t initTime, const vector_t& initState)
   {
     // 3791: home（reset torso）路径同样强制下一条 EE 指令重锚定——归位窗口内手臂被
     // mode 1 关节轨迹挪走，而 EE ruckig 状态（cmdDualArm_prevTargetPose_）滞留在上次
@@ -5006,7 +4247,7 @@ namespace mobile_manipulator {
       arm_joint_traj_[i] = initState.tail(info_.armDim - 4).segment(i * singleArmJointDim_, singleArmJointDim_);
     }
       
-    resetAllMpcTraj(initTime, initState, isServiceReset);
+    resetAllMpcTraj(initTime, initState);
   }
 
   void MobileManipulatorReferenceManager::updateTimedSchedulerCurrentState(scalar_t initTime, const vector_t& initState)
@@ -5038,7 +4279,8 @@ namespace mobile_manipulator {
     timedPlannerScheduler_.setTimedPlannerStates(tmpPos, LbTimedPosCmdType::LEG_JOINT_CMD);
     
     // getCurrentEeWorldPoseContinuous(eePose, initState);
-    vector_t eeStateLocal = vector_t::Zero(info_.eeFrames.size() * 7);  // 双臂世界系, 自由度(末端数*6)
+    vector_t eeStateLocal = vector_t::Zero(info_.eeFrames.size() * 7);  // 双臂基座系位姿 [xyz, quaternion]
+    const Eigen::Rotation2Dd baseRotation(initState[2]);
     getCurrentEeBasePose(eeStateLocal, initState);
     std::vector<Eigen::Vector3d> zyxEe(info_.eeFrames.size());
     static std::vector<Eigen::Vector3d> last_zyxEe(info_.eeFrames.size(), Eigen::Vector3d::Zero());
@@ -5050,9 +4292,9 @@ namespace mobile_manipulator {
     for(int i=0; i<info_.eeFrames.size(); i++)
     {
       tmpPos.setZero(6);
-      // tmpPos.head(6) = eePose.segment(i*6, 6);
-      tmpPos.head(3) = eeStateLocal.segment(i*7, 3);
-      tmpPos.head(2) += initState.head(2);
+      // 世界系规划器每拍更新的起点须与恢复时的世界系 FK 一致。
+      tmpPos.head<2>() = initState.head<2>() + baseRotation * eeStateLocal.segment<2>(i*7);
+      tmpPos[2] = eeStateLocal[i*7 + 2];
       tmpPos.tail(3) = zyxEe[i];
       tmpPos[3] += initState[2];
       // currentPos.push_back(tmpPos);
@@ -5506,8 +4748,6 @@ namespace mobile_manipulator {
       cmdTorsoDelta_.setZero();
       isCmdTorsoDeltaUpdated_ = false;
     }
-    pendingTorsoRotationDelta_.setZero();
-    hasPendingTorsoRotationDelta_ = false;
 
     // 双臂末端：保持为给定世界系位姿
     {
@@ -5604,7 +4844,6 @@ namespace mobile_manipulator {
 
   void MobileManipulatorReferenceManager::resetAllMpcToState(scalar_t initTime, const vector_t& state)
   {
-    releaseTorsoRotationControl();
     // 3791: 软暂停恢复时整体重置 RM —— command storage + 全部 Ruckig 锚定到指定状态（冻结姿态）。
     // 躯干/ee 位姿用 FK 现场计算（锚当前，而非复位到初始位）。
     // 之后 updateBaseArmControl 从重置后的 storage 生成目标 = 冻结姿态，与 MPC 起点一致。
@@ -5673,29 +4912,7 @@ namespace mobile_manipulator {
     ROS_INFO_STREAM("[resetAllMpcToState] RM reset to frozen state at t=" << initTime);
   }
 
-  void MobileManipulatorReferenceManager::releaseTorsoRotationControl()
-  {
-    torsoReachabilityManaged_ = false;
-    torsoTranslationFromRotation_ = false;
-    torsoTranslationResetPending_ = false;
-    pendingTorsoRotationDelta_.setZero();
-    hasPendingTorsoRotationDelta_ = false;
-    {
-      std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-      torsoRotationRequested_ = false;
-      if (torsoRotationActive_) {
-        cmdTorsoVel_.setZero();
-        isCmdTorsoVelUpdated_ = false;
-      }
-    }
-    if (torsoRotationActive_) {
-      torsoRotationActive_ = false;
-      torsoRotationLockPub_.publish(sensor_msgs::JointState());
-      hasTorsoVelIntegrateTime_ = false;
-    }
-  }
-
-  void MobileManipulatorReferenceManager::applyTorsoVelDeltaCommands(scalar_t initTime, const vector_t& initState)
+  void MobileManipulatorReferenceManager::applyTorsoVelDeltaCommands(scalar_t initTime)
   {
     // Velocity hold aligned with setChassisControl(/cmd_vel):
     //   - isCmdTorsoVelUpdated_ sticky (not cleared while non-zero)
@@ -5705,13 +4922,11 @@ namespace mobile_manipulator {
     // Oneshot delta: consume once.
     bool integrateVel = false;
     bool hasDelta = false;
-    bool rotationRequested = false;
     vector_t vel4 = vector_t::Zero(4);
     vector_t delta4 = vector_t::Zero(4);
 
     {
       std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-      rotationRequested = torsoRotationRequested_;
       if (isCmdTorsoVelTimeUpdate_) {
         lastCmdTorsoVelTime_ = initTime;
         isCmdTorsoVelTimeUpdate_ = false;
@@ -5742,92 +4957,10 @@ namespace mobile_manipulator {
       }
     }
 
-    // 旋转组内 yaw/pitch-only oneshot：累计到关节目标，不退组。
-    // 尚未进入旋转时：yaw/pitch-only 先暂存，避免 delta 先于 rotation_vel 被笛卡尔消费后切组丢 yaw。
-    // 含笛卡尔 x/z 的 delta 仍按 SDK 语义接管并退出旋转组。
-    bool hasRotationDelta = false;
-    vector_t rotationDelta4 = vector_t::Zero(4);
-    bool stashedThisFrame = false;
-    if (hasDelta) {
-      const bool deltaHasCartesian =
-          (std::abs(delta4[0]) > 1e-9) || (std::abs(delta4[1]) > 1e-9);
-      const auto disposition = classifyTorsoOneshotDelta(
-          rotationRequested, torsoRotationActive_, deltaHasCartesian);
-      if (disposition == TorsoDeltaDisposition::kAsRotationJoint) {
-        hasRotationDelta = true;
-        rotationDelta4 = delta4;
-        if (hasPendingTorsoRotationDelta_) {
-          rotationDelta4[2] += pendingTorsoRotationDelta_[2];
-          rotationDelta4[3] += pendingTorsoRotationDelta_[3];
-          pendingTorsoRotationDelta_.setZero();
-          hasPendingTorsoRotationDelta_ = false;
-        }
-        rotationRequested = true;  // 保持/回到旋转路径，避免本帧被切回平移
-      } else if (disposition == TorsoDeltaDisposition::kDeferPending) {
-        // 所有权转入 pending，并清零 delta4，避免同帧笛卡尔路径重复累计。
-        transferOneshotToPendingTorsoRotationDelta(
-            delta4, hasDelta, pendingTorsoRotationDelta_, hasPendingTorsoRotationDelta_,
-            stashedThisFrame);
-      } else {
-        // SDK 笛卡尔 delta 接管后不再恢复旧旋转速度。
-        if (rotationRequested) {
-          integrateVel = false;
-          vel4.setZero();
-          std::lock_guard<std::mutex> lock(cmdTorsoVel_mtx_);
-          torsoRotationRequested_ = false;
-          cmdTorsoVel_.setZero();
-          isCmdTorsoVelUpdated_ = false;
-        }
-        rotationRequested = false;
-        // 笛卡尔接管时把尚未 handoff 的 yaw/pitch pending 一并折入本帧 delta。
-        if (hasPendingTorsoRotationDelta_) {
-          delta4[2] += pendingTorsoRotationDelta_[2];
-          delta4[3] += pendingTorsoRotationDelta_[3];
-          pendingTorsoRotationDelta_.setZero();
-          hasPendingTorsoRotationDelta_ = false;
-        }
-      }
-    }
-    // 零速度只刹停，不能因切组或超时解除锁定、启用笛卡尔包络回收。
-    if (torsoRotationActive_ && !rotationRequested && !integrateVel && !hasDelta) {
-      rotationRequested = true;
-    }
-    if (torsoRotationActive_ && !rotationRequested) {
-      // 转回平移组，以当前规划关节 FK 重建胸部目标，避免旧 x/z 把下肢拉回。
-      vector_t state = initState;
-      state.segment(baseDim_, 4) = legJoint_prevTargetPose_;
-      vector_t torsoPose = vector_t::Zero(6);
-      getCurrentTorsoPoseInBasePitchYaw(torsoPose, state);
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-        cmdTorsoPose_ = torsoPose;
-        torsoPose_prevTargetPose_ << torsoPose[0], torsoPose[2], torsoPose[3], torsoPose[4];
-        torsoPose_prevTargetVel_.setZero();
-        torsoPose_prevTargetAcc_.setZero();
-      }
-      // 保留本帧已取出的笛卡尔速度，不清除下一帧的输入。
-      torsoRotationActive_ = false;
-      torsoTranslationFromRotation_ = true;
-      torsoRotationLockPub_.publish(sensor_msgs::JointState());
+    if (!integrateVel && !hasDelta) {
+      // Next non-zero burst starts a fresh Δt base (avoid huge first step after idle).
       hasTorsoVelIntegrateTime_ = false;
-      // 首个有效平移输入初始化规划器，不能读取旧关节轨迹。
-      calcRuckigTrajWithTorsoPose(initTime, torsoPose_prevTargetPose_, 0.0);
-      torsoModeFlag_ = true;
-    }
-
-    if (!integrateVel && !hasDelta && !rotationRequested) {
-      if (shouldFlushDeferredTorsoRotationDelta(hasPendingTorsoRotationDelta_, stashedThisFrame,
-                                                rotationRequested)) {
-        // 上一帧暂存的 yaw/pitch，本帧仍未进入旋转 → 按笛卡尔 oneshot 冲刷。
-        hasDelta = true;
-        delta4 = pendingTorsoRotationDelta_;
-        pendingTorsoRotationDelta_.setZero();
-        hasPendingTorsoRotationDelta_ = false;
-      } else {
-        // Next non-zero burst starts a fresh Δt base (avoid huge first step after idle).
-        hasTorsoVelIntegrateTime_ = false;
-        return;
-      }
+      return;
     }
 
     // Scheme A: integrate with real ReferenceManager period on MPC time axis (sim + real).
@@ -5850,65 +4983,6 @@ namespace mobile_manipulator {
     lastTorsoVelIntegrateTime_ = initTime;
     hasTorsoVelIntegrateTime_ = true;
 
-    if (rotationRequested) {
-      if (!torsoRotationActive_) {
-        if (!initState.segment<4>(baseDim_).allFinite()) {
-          ROS_WARN_THROTTLE(1.0, "[TorsoRotation] waiting for finite lower-body state");
-          return;
-        }
-        torsoRotationJointTarget_ = initState.segment<4>(baseDim_);
-        legJoint_prevTargetPose_ = torsoRotationJointTarget_;
-        legJoint_prevTargetVel_.setZero();
-        legJoint_prevTargetAcc_.setZero();
-        // 首次进入旋转组：折入此前因话题时序暂存的 yaw/pitch oneshot，避免重建目标丢按键。
-        if (hasPendingTorsoRotationDelta_) {
-          hasRotationDelta = true;
-          rotationDelta4[2] += pendingTorsoRotationDelta_[2];
-          rotationDelta4[3] += pendingTorsoRotationDelta_[3];
-          pendingTorsoRotationDelta_.setZero();
-          hasPendingTorsoRotationDelta_ = false;
-        }
-        torsoRotationActive_ = true;
-        torsoTranslationFromRotation_ = false;
-        sensor_msgs::JointState lock;
-        lock.name = {"knee_joint", "leg_joint"};
-        lock.position = {torsoRotationJointTarget_[0], torsoRotationJointTarget_[1]};
-        torsoRotationLockPub_.publish(lock);
-        ROS_INFO("[TorsoRotation] captured knee=%.4f leg=%.4f rad; only waist pitch/yaw follow",
-                 lock.position[0], lock.position[1]);
-      }
-      const auto& model = pinocchioInterface_.getModel();
-      const double vpitch = std::max(-std::abs(torsoPose_move_spd_[3]),
-                                    std::min(vel4[3], std::abs(torsoPose_move_spd_[3])));
-      const double vyaw = std::max(-std::abs(torsoPose_move_spd_[2]),
-                                  std::min(vel4[2], std::abs(torsoPose_move_spd_[2])));
-      const Eigen::Vector4d jointLower = model.lowerPositionLimit.segment<4>(baseDim_);
-      const Eigen::Vector4d jointUpper = model.upperPositionLimit.segment<4>(baseDim_);
-      torsoRotationJointTarget_ = integrateTorsoRotationTarget(
-          torsoRotationJointTarget_, vpitch, vyaw, dt, jointLower, jointUpper);
-      if (hasRotationDelta) {
-        // delta4: [dx, dz, dyaw, dpitch] → 关节增量落在腰 pitch/yaw
-        torsoRotationJointTarget_ = applyTorsoRotationJointDelta(
-            torsoRotationJointTarget_, rotationDelta4[3], rotationDelta4[2],
-            jointLower, jointUpper);
-      }
-      calcRuckigTrajWithLegJoint(initTime, torsoRotationJointTarget_, 0.0);
-      setEnableLegJointTrack(true);
-      setEnableTorsoPoseTargetTrajectories(false);
-      torsoModeFlag_ = false;
-
-      // 胸部位姿仅由关节 FK 派生，供限位反馈/后续切平移使用，不强求 x/z 不变。
-      vector_t state = initState;
-      state.segment<4>(baseDim_) = torsoRotationJointTarget_;
-      vector_t torsoPose = vector_t::Zero(6);
-      getCurrentTorsoPoseInBasePitchYaw(torsoPose, state);
-      {
-        std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-        cmdTorsoPose_ = torsoPose;
-      }
-      return;
-    }
-
     // Read current open-loop final target (same store absolute teleop writes into)
     vector_t cmd6 = vector_t::Zero(6);
     {
@@ -5917,7 +4991,6 @@ namespace mobile_manipulator {
     }
     vector_t cmd4 = vector_t::Zero(4);
     cmd4 << cmd6[0], cmd6[2], cmd6[3], cmd6[4];  // x, z, yaw, pitch
-    const Eigen::Vector2d previousPosition = cmd4.head<2>();
 
     // velocity → Δp = sat(v) * dt  on final target (not on Ruckig step state)
     if (integrateVel) {
@@ -5933,16 +5006,6 @@ namespace mobile_manipulator {
         cmd4[i] += v * dt;
       }
     }
-    // 笛卡尔路径上的 pending yaw/pitch（例如先按 yaw 再推升降）一并冲刷。
-    // 同帧刚 stash 的不冲刷：允许 sticky 升降继续积分，新 pending 留给后续旋转交接。
-    if (shouldFlushDeferredTorsoRotationDelta(hasPendingTorsoRotationDelta_, stashedThisFrame,
-                                              rotationRequested)) {
-      delta4[2] += pendingTorsoRotationDelta_[2];
-      delta4[3] += pendingTorsoRotationDelta_[3];
-      pendingTorsoRotationDelta_.setZero();
-      hasPendingTorsoRotationDelta_ = false;
-      hasDelta = true;
-    }
     // oneshot relative displacement on the same final target
     if (hasDelta) {
       const int n = std::min(4, static_cast<int>(delta4.size()));
@@ -5950,10 +5013,6 @@ namespace mobile_manipulator {
         cmd4[i] += delta4[i];
       }
     }
-
-    // VR A/B 增量请求不依赖躯干高度；G12/BT2 高度保护仍由 Joy 输入端执行。
-    cmd4[2] = clampTorsoYawTarget(cmd4[2]);
-    const Eigen::Vector4d requestedPose = cmd4;
 
     // Write back sole open-loop final target; Ruckig tracks from prevTarget → cmd4
     {
@@ -5967,143 +5026,8 @@ namespace mobile_manipulator {
       // Do not set isCmdTorsoPoseUpdated_: absolute path in same tick can still override.
     }
 
-    // 降 z 后若 x 仍停在高位包络外，收回 x（删掉“降到底再前倾”）
-    clampCmdTorsoPoseToWorkspace(torsoTranslationFromRotation_ ? &cmd6 : nullptr);
-    {
-      std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-      cmd4 << cmdTorsoPose_[0], cmdTorsoPose_[2], cmdTorsoPose_[3], cmdTorsoPose_[4];
-    }
-    // 包络不能把未操作轴改成运动；可达性检查负责拒绝与保持轴冲突的升降请求。
-    const Eigen::Vector4d previousPose(cmd6[0], cmd6[2], cmd6[3], cmd6[4]);
-    for (int axis = 0; axis < 4; ++axis) {
-      if (std::abs(requestedPose[axis] - previousPose[axis]) < 1e-12) cmd4[axis] = previousPose[axis];
-    }
-    // 从本机 URDF 的零位 FK 提取平面链，不硬编码机型尺寸。
-    const auto& model = pinocchioInterface_.getModel();
-    pinocchio::Data geometryData(model);
-    vector_t neutral = initState.head(model.nq);
-    neutral.segment<4>(baseDim_).setZero();
-    pinocchio::forwardKinematics(model, geometryData, neutral);
-    pinocchio::updateFramePlacements(model, geometryData);
-    const auto& worldBase = geometryData.oMf[model.getFrameId(info_.baseFrame)];
-    auto jointXZ = [&](const char* name) -> Eigen::Vector2d {
-      const auto position = worldBase.actInv(geometryData.oMi[model.getJointId(name)]).translation();
-      return {position.x(), position.z()};
-    };
-    const Eigen::Vector2d knee = jointXZ("knee_joint");
-    const Eigen::Vector2d leg = jointXZ("leg_joint");
-    const Eigen::Vector2d waist = jointXZ("waist_pitch_joint");
-    const auto torso = worldBase.actInv(geometryData.oMf[model.getFrameId(info_.torsoFrame)]).translation();
-    const TorsoPlanarGeometry geometry{knee, leg - knee, waist - leg,
-                                      Eigen::Vector2d(torso.x(), torso.z()) - waist};
-    Eigen::Vector4d reachableFallback = previousPose;
-    if (!isTorsoPoseReachable(previousPose, geometry,
-                              model.lowerPositionLimit.segment<4>(baseDim_),
-                              model.upperPositionLimit.segment<4>(baseDim_))) {
-      // 回正/切组留下的旧目标可能在包络外；从当前关节 FK 恢复，而不是永久拒绝输入。
-      vector_t state = initState;
-      for (int joint = 0; joint < 4; ++joint) {
-        const int index = baseDim_ + joint;
-        state[index] = std::max(model.lowerPositionLimit[index],
-                               std::min(model.upperPositionLimit[index], state[index]));
-      }
-      vector_t pose = vector_t::Zero(6);
-      getCurrentTorsoPoseInBasePitchYaw(pose, state);
-      reachableFallback << pose[0], pose[2], pose[3], pose[4];
-      ROS_WARN_THROTTLE(2.0, "[TorsoReachability] unreachable previous target; resume from current joint FK");
-    }
-    const bool pureDescent = integrateVel && !hasDelta && vel4[1] < 0.0 &&
-                            std::abs(vel4[0]) < 1e-9 && std::abs(vel4[2]) < 1e-9 && std::abs(vel4[3]) < 1e-9;
-    if (pureDescent) {
-      // 仅持续下降输入允许 x 联动；松杆不启动回收，yaw/pitch 保持不变。
-      cmd4[1] = std::min(previousPose[1], cmd4[1]);  // 已低于高度下限时保持，不把下降变成上升
-      const double minX = std::min(reachableFallback[0], initialTorsoPos_[0] + torsoWsMinX_);
-      const double maxX = std::max(reachableFallback[0], initialTorsoPos_[0] + torsoWsMaxX_);
-      cmd4 = limitTorsoCoupledDescent(previousPose, cmd4, geometry,
-                                      model.lowerPositionLimit.segment<4>(baseDim_),
-                                      model.upperPositionLimit.segment<4>(baseDim_),
-                                      std::abs(torsoPose_move_spd_[0]) * dt, minX, maxX, &reachableFallback);
-    } else {
-      cmd4 = limitTorsoReachableStep(previousPose, cmd4, geometry,
-                                    model.lowerPositionLimit.segment<4>(baseDim_),
-                                    model.upperPositionLimit.segment<4>(baseDim_), &reachableFallback);
-    }
-    torsoReachabilityManaged_ = true;
-    {
-      std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-      cmdTorsoPose_[0] = cmd4[0];
-      cmdTorsoPose_[2] = cmd4[1];
-      cmdTorsoPose_[3] = cmd4[2];
-      cmdTorsoPose_[4] = cmd4[3];
-    }
-    if ((cmd4.head<2>() - previousPosition).norm() > 1e-6) {
-      torsoTranslationNeedsReset_ = true;
-    }
-
     calcRuckigTrajWithTorsoPose(initTime, cmd4, 0.0);
     torsoModeFlag_ = true;
-  }
-
-  double MobileManipulatorReferenceManager::getTorsoWorkspaceMaxX(double z_increment) const
-  {
-    // 与 MobileManipulatorJoyCommandNode::getTorsoMaxX 保持一致
-    if (z_increment <= 0.0) {
-      return 0.05;
-    } else if (z_increment <= 0.3) {
-      return 0.05 + (z_increment / 0.3) * 0.1;  // 0.05 → 0.15
-    } else if (z_increment <= 0.5) {
-      return 0.15 + ((z_increment - 0.3) / 0.2) * 0.1;  // 0.15 → 0.25
-    }
-    return torsoWsMaxX_;
-  }
-
-  bool MobileManipulatorReferenceManager::clampCmdTorsoPoseToWorkspace(const vector_t* previousPose)
-  {
-    std::lock_guard<std::mutex> lock(cmdTorsoPose_mtx_);
-    if (cmdTorsoPose_.size() < 5) {
-      return false;
-    }
-
-    const double z_inc = cmdTorsoPose_[2] - initialTorsoPos_[2];
-    const double x_max = initialTorsoPos_[0] + getTorsoWorkspaceMaxX(z_inc);
-    const double x_min = initialTorsoPos_[0] + torsoWsMinX_;
-    const double z_min = initialTorsoPos_[2] + torsoWsMinZ_;
-    const double z_max = initialTorsoPos_[2] + torsoWsMaxZ_;
-
-    bool changed = false;
-    auto clampAxis = [&](int axis, double lo, double hi) {
-      double& v = cmdTorsoPose_[axis];
-      // 继承旋转 FK 的超限姿态不直接投影到包络；只允许保持或按输入向内收敛。
-      if (previousPose) {
-        const double limited = clampTorsoTranslationFromRotation(v, (*previousPose)[axis], lo, hi);
-        changed = changed || limited != v;
-        v = limited;
-        return;
-      }
-      if (v < lo) {
-        v = lo;
-        changed = true;
-      } else if (v > hi) {
-        v = hi;
-        changed = true;
-      }
-    };
-
-    clampAxis(0, x_min, x_max);
-    clampAxis(2, z_min, z_max);
-    // 这里仅限制偏航范围。低高度的新请求由输入路径过滤，已有目标保持。
-    clampAxis(3, torsoWsMinYaw_, torsoWsMaxYaw_);
-    clampAxis(4, torsoWsMinPitch_, torsoWsMaxPitch_);
-    cmdTorsoPose_[1] = initialTorsoPos_[1];
-    cmdTorsoPose_[5] = 0.0;
-    if (previousPose && cmdTorsoPose_[0] >= x_min &&
-        cmdTorsoPose_[0] <= initialTorsoPos_[0] + getTorsoWorkspaceMaxX(cmdTorsoPose_[2] - initialTorsoPos_[2]) &&
-        cmdTorsoPose_[2] >= z_min && cmdTorsoPose_[2] <= z_max &&
-        cmdTorsoPose_[3] >= torsoWsMinYaw_ && cmdTorsoPose_[3] <= torsoWsMaxYaw_ &&
-        cmdTorsoPose_[4] >= torsoWsMinPitch_ && cmdTorsoPose_[4] <= torsoWsMaxPitch_) {
-      torsoTranslationFromRotation_ = false;  // 回到包络后恢复普通平移规则
-    }
-    return changed;
   }
 
 }  // namespace mobile_manipulator

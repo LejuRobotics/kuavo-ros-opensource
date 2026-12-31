@@ -14,15 +14,12 @@
 #include "humanoid_interface/common/TopicLogger.h"
 #include <iostream>
 #include <cmath>
-#include <cctype>
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
 #include <chrono>
-#include <thread>
 #include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
@@ -60,24 +57,12 @@ namespace humanoidController_wheel_wbc
       hasKalmanLimitConfig = false;
     }
 
-    config.kalmanProcessAccCap = 80.0;
-    config.kalmanProcessQCap = 400.0;
-    int boundedTracking = 1;
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.bounded_command_tracking", boundedTracking);
-    config.boundedCommandTracking = (boundedTracking != 0);
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.command_acceleration_limit", config.commandAccelerationLimit);
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.command_tracking_frequency", config.commandTrackingFrequency);
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.command_tracking_damping", config.commandTrackingDamping);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_r_q", config.kalmanMeasurementQNoise);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_r_dq", config.kalmanMeasurementDqNoise);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_p0_pos", config.kalmanInitialPosVar);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_p0_vel", config.kalmanInitialVelVar);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.fast_update_r_scale", config.fastUpdateRScale);
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.target_v_alpha", config.targetVAlpha);
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_process_acc_cap",
-                          config.kalmanProcessAccCap);
-    loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.kalman_process_q_cap",
-                          config.kalmanProcessQCap);
 
     int immediate = config.immediateUpdateOnNewTarget ? 1 : 0;
     loadOptionalTaskParam(taskFile, "armTrajInterpKinematicLimit.immediate_update_on_new_target", immediate);
@@ -195,10 +180,6 @@ namespace humanoidController_wheel_wbc
                base_cmd_vel_limit_enable_ ? "true" : "false",
                base_cmd_vel_min_[0], base_cmd_vel_min_[1], base_cmd_vel_min_[2],
                base_cmd_vel_max_[0], base_cmd_vel_max_[1], base_cmd_vel_max_[2]);
-      // 限频发布：urobot 按 50Hz 消费底盘命令，500Hz 灌入会使其内部队列堆积（见 底盘命令执行延迟分析记录.md）
-      loadOptionalTaskParam(taskFile, "baseCmdVelLimit.publish_rate", base_cmd_vel_publish_rate_);
-      base_cmd_vel_publish_rate_ = std::max(1.0, base_cmd_vel_publish_rate_);
-      ROS_INFO("[humanoidControllerWheelWbc] base_cmd_vel publish rate=%.1f Hz", base_cmd_vel_publish_rate_);
     }
     optimizedState_mrt_.setZero(manipulatorModelInfo_.stateDim);
     optimizedInput_mrt_.setZero(manipulatorModelInfo_.inputDim);
@@ -217,10 +198,10 @@ namespace humanoidController_wheel_wbc
     robot_config_ = drake_interface_->getRobotConfig();
     kuavo_settings_ = drake_interface_->getKuavoSettings();
 
-    bool useFoldedArmPose = false;
+    bool hasQibeng = false;
     for (const auto& eef_type : kuavo_settings_.hardware_settings.end_effector_type) {
-      if (eef_type == EndEffectorType::qibeng || eef_type == EndEffectorType::heiman) {
-        useFoldedArmPose = true;
+      if (eef_type == EndEffectorType::qibeng) {
+        hasQibeng = true;
         break;
       }
     }
@@ -258,13 +239,6 @@ namespace humanoidController_wheel_wbc
     {
       controllerNh_.getParam("/arm_move_spd", arm_move_spd_);
     }
-    controllerNh_.param("/arm_reset_speed_rad_s", arm_reset_speed_rad_s_, 0.7);
-    if (!std::isfinite(arm_reset_speed_rad_s_) || arm_reset_speed_rad_s_ <= 0.0)
-    {
-      ROS_ERROR("arm_reset_speed_rad_s must be finite and positive");
-      return false;
-    }
-    ROS_INFO_STREAM("[ArmControl] reset speed: " << arm_reset_speed_rad_s_ << " rad/s");
     if(controllerNh_.hasParam("/use_external_mpc"))
     {
       controllerNh_.getParam("/use_external_mpc", enable_mpc_);
@@ -273,36 +247,6 @@ namespace humanoidController_wheel_wbc
       controllerNh_.setParam("/enable_manipulation_mpc", true);
       std::cout << "enable_manipulation_mpc: true" << std::endl;
     }
-    if (controllerNh_.hasParam("/play_back"))
-    {
-      controllerNh_.getParam("/play_back", is_play_back_mode_);
-      std::cout << "play_back: " << is_play_back_mode_ << std::endl;
-    }
-    controllerNh_.param("/odom_guard/enable", odom_guard_enable_, true);
-    controllerNh_.param("/odom_guard/timeout_sec", odom_guard_timeout_sec_, 0.30);
-    controllerNh_.param("/odom_guard/stamp_backward_sec", odom_guard_stamp_backward_sec_, 0.05);
-    controllerNh_.param("/odom_guard/stamp_forward_sec", odom_guard_stamp_forward_sec_, 0.50);
-    controllerNh_.param("/odom_guard/max_linear_speed", odom_guard_max_linear_speed_, 1.5);
-    controllerNh_.param("/odom_guard/max_yaw_rate", odom_guard_max_yaw_rate_, 1.5);
-    controllerNh_.param("/odom_guard/speed_margin", odom_guard_speed_margin_, 3.0);
-    controllerNh_.param("/odom_guard/min_pos_jump_m", odom_guard_min_pos_jump_m_, 0.05);
-    controllerNh_.param("/odom_guard/min_yaw_jump_rad", odom_guard_min_yaw_jump_rad_, 0.15);
-    controllerNh_.param("/odom_guard/max_sample_linear_speed", odom_guard_max_sample_linear_speed_, 3.0);
-    controllerNh_.param("/odom_guard/max_sample_yaw_rate", odom_guard_max_sample_yaw_rate_, 4.0);
-    controllerNh_.param("/odom_guard/trusted_dt_sec", odom_guard_trusted_dt_sec_, 0.20);
-    odom_guard_timeout_sec_ = std::max(0.05, odom_guard_timeout_sec_);
-    odom_guard_stamp_forward_sec_ = std::max(odom_guard_timeout_sec_, odom_guard_stamp_forward_sec_);
-    odom_guard_max_linear_speed_ = std::max(0.1, odom_guard_max_linear_speed_);
-    odom_guard_max_yaw_rate_ = std::max(0.1, odom_guard_max_yaw_rate_);
-    odom_guard_speed_margin_ = std::max(1.0, odom_guard_speed_margin_);
-    odom_guard_min_pos_jump_m_ = std::max(0.01, odom_guard_min_pos_jump_m_);
-    odom_guard_min_yaw_jump_rad_ = std::max(0.02, odom_guard_min_yaw_jump_rad_);
-    odom_guard_trusted_dt_sec_ = std::max(0.02, odom_guard_trusted_dt_sec_);
-    ROS_INFO("[odom_guard] enable=%s timeout=%.2fs stamp_back=%.2fs stamp_fwd=%.2fs pos_jump>=%.3fm",
-             odom_guard_enable_ ? "true" : "false",
-             odom_guard_timeout_sec_, odom_guard_stamp_backward_sec_, odom_guard_stamp_forward_sec_,
-             odom_guard_min_pos_jump_m_);
-    warnIfHostNtpService();
     
     double controlFrequency = 500.0; // 500Hz
     controllerNh_.getParam("/wbc_frequency", controlFrequency);
@@ -352,15 +296,7 @@ namespace humanoidController_wheel_wbc
       wbc_arm_raw_q_ = vector_t::Zero(armNum_);
       wbc_arm_raw_v_ = vector_t::Zero(armNum_);
       ROS_INFO_STREAM("[humanoidControllerWheelWbc] arm trajectory interpolator enable="
-                      << (enable_arm_traj_interpolator_ ? "true" : "false")
-                      << " kalman_v_limit=" << config.kalmanVLimit
-                      << " r_dq=" << config.kalmanMeasurementDqNoise
-                      << " process_acc_cap=" << config.kalmanProcessAccCap
-                      << " process_q_cap=" << config.kalmanProcessQCap
-                      << " bounded_tracking=" << config.boundedCommandTracking
-                      << " command_acc_limit=" << config.commandAccelerationLimit
-                      << " command_tracking_wn=" << config.commandTrackingFrequency
-                      << " command_tracking_damping=" << config.commandTrackingDamping);
+                      << (enable_arm_traj_interpolator_ ? "true" : "false"));
     }
 
     if(obsLimitEnable)
@@ -384,71 +320,6 @@ namespace humanoidController_wheel_wbc
       mrtInputLimitFilterPtr_->setSecondOrderDerivativeLimit(optimizedTrajMaxJerk_);
     }
 
-    // Final arm q/v consistency guard. This is intentionally independent of
-    // armTrajInterpKinematicLimit and quick mode so every upstream path uses
-    // the same joint-boundary behavior.
-    {
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.enable",
-                            arm_joint_limit_velocity_damper_enabled_);
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.soft_zone",
-                            arm_joint_limit_soft_zone_);
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.stop_acceleration",
-                            arm_joint_limit_stop_acceleration_);
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.max_velocity",
-                            arm_joint_limit_max_velocity_);
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.settle_velocity",
-                            arm_joint_limit_settle_velocity_);
-      loadOptionalTaskParam(taskFile, "armJointLimitVelocityDamper.hard_epsilon",
-                            arm_joint_limit_hard_epsilon_);
-
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/enable",
-                          arm_joint_limit_velocity_damper_enabled_,
-                          arm_joint_limit_velocity_damper_enabled_);
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/soft_zone",
-                          arm_joint_limit_soft_zone_, arm_joint_limit_soft_zone_);
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/stop_acceleration",
-                          arm_joint_limit_stop_acceleration_, arm_joint_limit_stop_acceleration_);
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/max_velocity",
-                          arm_joint_limit_max_velocity_, arm_joint_limit_max_velocity_);
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/settle_velocity",
-                          arm_joint_limit_settle_velocity_, arm_joint_limit_settle_velocity_);
-      controllerNh_.param("/joint_cmd/arm_limit_velocity_damper/hard_epsilon",
-                          arm_joint_limit_hard_epsilon_, arm_joint_limit_hard_epsilon_);
-
-      const auto& model = pinocchioInterface_ptr_->getModel();
-      arm_joint_limits_valid_ = armNum_ > 0 &&
-          model.lowerPositionLimit.size() >= armNum_ &&
-          model.upperPositionLimit.size() >= armNum_;
-      if (arm_joint_limits_valid_) {
-        arm_joint_lower_limits_ = model.lowerPositionLimit.tail(armNum_);
-        arm_joint_upper_limits_ = model.upperPositionLimit.tail(armNum_);
-        arm_joint_limits_valid_ = arm_joint_lower_limits_.allFinite() &&
-            arm_joint_upper_limits_.allFinite() &&
-            (arm_joint_lower_limits_.array() < arm_joint_upper_limits_.array()).all();
-      }
-      const bool numericConfigValid = std::isfinite(arm_joint_limit_soft_zone_) &&
-          arm_joint_limit_soft_zone_ > 0.0 &&
-          std::isfinite(arm_joint_limit_stop_acceleration_) &&
-          arm_joint_limit_stop_acceleration_ > 0.0 &&
-          std::isfinite(arm_joint_limit_max_velocity_) &&
-          arm_joint_limit_max_velocity_ > 0.0 &&
-          std::isfinite(arm_joint_limit_settle_velocity_) &&
-          arm_joint_limit_settle_velocity_ >= 0.0 &&
-          std::isfinite(arm_joint_limit_hard_epsilon_) &&
-          arm_joint_limit_hard_epsilon_ >= 0.0;
-      if (!arm_joint_limits_valid_ || !numericConfigValid) {
-        ROS_ERROR("[humanoidControllerWheelWbc] invalid final arm joint-limit damper configuration; disabled");
-        arm_joint_limit_velocity_damper_enabled_ = false;
-      }
-      ROS_INFO_STREAM("[humanoidControllerWheelWbc] final arm joint-limit velocity damper enable="
-                      << (arm_joint_limit_velocity_damper_enabled_ ? "true" : "false")
-                      << ", soft_zone=" << arm_joint_limit_soft_zone_
-                      << ", stop_acceleration=" << arm_joint_limit_stop_acceleration_
-                      << ", max_velocity=" << arm_joint_limit_max_velocity_
-                      << ", settle_velocity=" << arm_joint_limit_settle_velocity_
-                      << ", hard_epsilon=" << arm_joint_limit_hard_epsilon_);
-    }
-
     // 关节输出限制
     jointCmdLimiterPtr_ = std::make_shared<mobile_manipulator::jointCmdLimiter>(manipulatorModelInfo_.armDim, 
                                                             *pinocchioInterface_ptr_,
@@ -461,15 +332,16 @@ namespace humanoidController_wheel_wbc
     ros::param::set("/headRealDof",  2);
     ros::param::set("/waistRealDof",  0);
     vector_t mujoco_q = vector_t::Zero(7 + 4 + 7*2 + 2);
-    // wheel arm family includes internal patch versions 210062 / 310062 / 410062 / 410063.
-    if (rb_version.major() == 6 || rb_version.version_number() == 210062 || rb_version.version_number() == 310062 ||
-        rb_version.version_number() == 410062 || rb_version.version_number() == 410063)
+    if(robotVersion_ == 60)
+    {
+      mujoco_q[2] = 0.0;
+    }
+    else if(robotVersion_ == 61 || robotVersion_ == 62 || robotVersion_ == 63 || robotVersion_ == 200062 || robotVersion_ == 300062)
     {
       mujoco_q[2] = 0.0;
     }
     mujoco_q[3] = 1.0;
-    // 末端为 qibeng 或 heiman 时使用同一套初始姿态，不限 62/63 或 400062/410062。
-    if (useFoldedArmPose)
+    if ((robotVersion_ == 62 || robotVersion_ == 63) && hasQibeng)
     {
       mujoco_q[11] = 0.5236;
       mujoco_q[14] = -1.57;
@@ -484,51 +356,6 @@ namespace humanoidController_wheel_wbc
       mujoco_q[21] = -0.5236;
     }
 
-    // use_custom_arm_prepare:=true 时用 arm_prepare_pose.yaml 覆盖双臂，并按配置做往返摆动。
-    // false 或缺参时保持上面的写死臂姿，以及 l5/r5 在 1.5s 内 ±0.5236 的往返。
-    const int armStartIndex = 7 + lowJointNum_;
-    bool useCustomArmPrepare = false;
-    int swingJointIndex = 4;
-    double swingRad = 0.5236;
-    double preActionDesiredTime = 1.5;
-    controllerNh_.getParam("/use_custom_arm_prepare", useCustomArmPrepare);
-    if (useCustomArmPrepare)
-    {
-      std::vector<double> customArmPos;
-      const bool hasPose = controllerNh_.getParam("/arm_prepare/joint_pos", customArmPos);
-      if (!hasPose || static_cast<int>(customArmPos.size()) != armNum_)
-      {
-        ROS_ERROR("[humanoidControllerWheelWbc] use_custom_arm_prepare is true, but /arm_prepare/joint_pos is missing or size %zu != %d. Fallback to built-in pose.",
-                  customArmPos.size(), armNum_);
-        useCustomArmPrepare = false;
-      }
-      else
-      {
-        controllerNh_.param("/arm_prepare/swing_joint_index", swingJointIndex, 4);
-        controllerNh_.param("/arm_prepare/swing_rad", swingRad, 0.5236);
-        controllerNh_.param("/arm_prepare/duration", preActionDesiredTime, 1.5);
-        const int armDofPerSide = armNum_ / 2;
-        if (swingJointIndex < 0 || swingJointIndex >= armDofPerSide)
-        {
-          ROS_ERROR("[humanoidControllerWheelWbc] /arm_prepare/swing_joint_index=%d out of range [0, %d). Fallback to 4 (zarm_*5).",
-                    swingJointIndex, armDofPerSide);
-          swingJointIndex = 4;
-        }
-        if (!(preActionDesiredTime > 0.0) || !std::isfinite(preActionDesiredTime) || !std::isfinite(swingRad))
-        {
-          ROS_ERROR("[humanoidControllerWheelWbc] invalid /arm_prepare duration or swing_rad. Fallback to 1.5s and 0.5236 rad.");
-          preActionDesiredTime = 1.5;
-          swingRad = 0.5236;
-        }
-        for (int i = 0; i < armNum_; ++i)
-        {
-          mujoco_q[armStartIndex + i] = customArmPos[i];
-        }
-        ROS_INFO("[humanoidControllerWheelWbc] custom arm prepare enabled: swing_joint_index=%d, swing_rad=%.4f, duration=%.2f",
-                 swingJointIndex, swingRad, preActionDesiredTime);
-      }
-    }
-
     std::vector<double> robot_init_state_param;
     for (int i = 0; i < mujoco_q.size(); i++)
     {
@@ -536,6 +363,7 @@ namespace humanoidController_wheel_wbc
     }
 
     std::vector<double> stand_arm_joint_state_vector;
+    int armStartIndex = 7 + lowJointNum_;
     for (int i = 0; i < armNum_; i++)
     {
       stand_arm_joint_state_vector.push_back(mujoco_q(armStartIndex + i));
@@ -544,20 +372,9 @@ namespace humanoidController_wheel_wbc
     /******************************** 双臂初始动作 ****************************************/
     vector_t startAction = mujoco_q.tail(manipulatorModelInfo_.armDim + headNum_).head(manipulatorModelInfo_.armDim);
     vector_t targetAction = startAction;
-    if (useCustomArmPrepare)
-    {
-      // 左臂减去 swing_rad，右臂加上 swing_rad，0.5*duration 到达中点，duration 回到起点。
-      targetAction.tail(armNum_)[swingJointIndex] =
-          startAction.tail(armNum_)[swingJointIndex] - swingRad;
-      targetAction.tail(armNum_ / 2)[swingJointIndex] =
-          startAction.tail(armNum_ / 2)[swingJointIndex] + swingRad;
-    }
-    else
-    {
-      targetAction.tail(armNum_)[4] = startAction.tail(armNum_)[4] - 0.5236;
-      targetAction.tail(armNum_/2)[4] = startAction.tail(armNum_/2)[4] + 0.5236;
-      preActionDesiredTime = 1.5;
-    }
+    targetAction.tail(armNum_)[4] = startAction.tail(armNum_)[4] - 0.5236;
+    targetAction.tail(armNum_/2)[4] = startAction.tail(armNum_/2)[4] + 0.5236;
+    double preActionDesiredTime = 1.5;
     initialPreTargetActions(startAction, targetAction, preActionDesiredTime); // 设置机器人启动初始动作
     /************************************************************************************/
 
@@ -593,41 +410,7 @@ namespace humanoidController_wheel_wbc
     waistYawKinematicPublisher_ = controllerNh_.advertise<nav_msgs::Odometry>("/waist_yaw_link_kinematic", 10);
     lbLegTrajPub_ = controllerNh_.advertise<sensor_msgs::JointState>("/lb_leg_traj", 10);
     stopRobotPub_ = controllerNh_.advertise<std_msgs::Bool>("/stop_robot", 10);
-    odomFaultCodePub_ = controllerNh_.advertise<std_msgs::UInt32>("/humanoid_wheel/error_code", 1, true);
-    odomFaultMsgPub_ = controllerNh_.advertise<std_msgs::String>("/humanoid_wheel/error_msg", 1, true);
-    {
-      std_msgs::UInt32 code_msg;
-      code_msg.data = 0;
-      odomFaultCodePub_.publish(code_msg);
-      std_msgs::String text_msg;
-      text_msg.data = "ok";
-      odomFaultMsgPub_.publish(text_msg);
-      controllerNh_.setParam("/humanoid_wheel/error_code", 0);
-    }
-    armTrajFilteredPub_ = controllerNh_.advertise<sensor_msgs::JointState>("/vr_incremental/kuavo_arm_traj_filtered", 10);
     resetToStatePub_ = controllerNh_.advertise<std_msgs::Float64MultiArray>("/mobile_manipulator_reset_to_state", 1);
-    torsoRotationLockSub_ = controllerNh_.subscribe<sensor_msgs::JointState>(
-        "/torso_rotation_joint_lock", 1,
-        [this](const sensor_msgs::JointState::ConstPtr& msg) {
-          if (!msg->position.empty() &&
-              (msg->position.size() != 2 || !std::isfinite(msg->position[0]) ||
-               !std::isfinite(msg->position[1]))) {
-            ROS_WARN_THROTTLE(1.0, "[TorsoRotation] ignoring invalid knee/leg lock snapshot");
-            return;
-          }
-          std::lock_guard<std::mutex> lock(torsoRotationLockMutex_);
-          torsoRotationLockActive_ = msg->position.size() == 2;
-          if (torsoRotationLockActive_) {
-            torsoRotationLockQ_ << msg->position[0], msg->position[1];
-          }
-        });
-
-    // 双手末端 FK 话题：/sensors_data_raw/ee_fk/<末端帧名>
-    handFkPubs_.resize(manipulatorModelInfo_.eeFrames.size());
-    for (size_t i = 0; i < manipulatorModelInfo_.eeFrames.size(); ++i) {
-      handFkPubs_[i] = controllerNh_.advertise<geometry_msgs::PoseStamped>(
-          "/sensors_data_raw/ee_fk/" + manipulatorModelInfo_.eeFrames[i], 10);
-    }
 
     // 发布初始速度控制开关状态
     {
@@ -707,6 +490,24 @@ namespace humanoidController_wheel_wbc
     arm_force_estimator_ = std::make_unique<ArmContactForceEstimatorWheel>(
         pinocchioInterface_ptr_, manipulatorModelInfo_, lowJointNum_, ros_logger_);
     
+    // 初始化MPC模式切换服务客户端并设置为ArmOnly模式（仅在启用外部MPC且VR模式时）
+    if(enable_mpc_ && use_vr_control_)
+    {
+      mpc_control_client_ = controllerNh_.serviceClient<kuavo_msgs::changeTorsoCtrlMode>("/mobile_manipulator_mpc_control");
+      
+      // 初始化时设置为BaseArm模式模式，用于VR躯干控制
+      kuavo_msgs::changeTorsoCtrlMode srv;
+      srv.request.control_mode = 3;
+      if(mpc_control_client_.call(srv) && srv.response.result)
+      {
+        ROS_INFO("[humanoidController_wheel_wbc] MPC mode initialized to ArmOnly for VR torso control");
+      }
+      else
+      {
+        ROS_WARN("[humanoidController_wheel_wbc] Failed to initialize MPC mode to ArmOnly");
+      }
+    }
+    
     // 初始化重置cmdVel Ruckig规划器服务客户端
     reset_cmd_vel_ruckig_client_ = controllerNh_.serviceClient<std_srvs::SetBool>("/mobile_manipulator_reset_cmd_vel_ruckig");
     reset_cmd_vel_ruckig_srv_.request.data = true;  // 重新规划
@@ -742,39 +543,12 @@ namespace humanoidController_wheel_wbc
     if (enable_base_emergency_stop_)
     {
       baseCmdVelStatusSub_ = controllerNh_.subscribe<leju_mobile_base_msgs::BaseCmdVelStatus>(
-          "/move_base/base_cmd_vel_status", 10,
+          "/move_base/base_cmd_vel_status", 10, 
           &humanoidControllerWheelWbc::baseCmdVelStatusCallback, this);
       ROS_INFO("[humanoidControllerWheelWbc] Subscribed to /move_base/base_cmd_vel_status for base emergency stop protection");
     }
 
-    // 首次查询在启动阶段完成；运行时由 NodeHandle 的回调队列处理，
-    // 不在 500 Hz update() 中同步访问 ROS master。保留 100 ms 轮询和 bool/int 兼容。
-    pollKneeLegLockParam(ros::WallTimerEvent());
-    lockParamTimer_ = controllerNh_.createWallTimer(
-        ros::WallDuration(0.1), &humanoidControllerWheelWbc::pollKneeLegLockParam, this);
-
-    // 订阅底盘接管状态: 接管期间外部拥有底盘控制权, WBC 不再向底盘发送速度指令
-    chassisTakeoverStateSub_ = controllerNh_.subscribe<kuavo_msgs::ChassisTakeoverState>(
-        "/odom/chassis_takeover_state", 10,
-        &humanoidControllerWheelWbc::chassisTakeoverStateCallback, this);
-
     return true;
-  }
-
-  void humanoidControllerWheelWbc::pollKneeLegLockParam(const ros::WallTimerEvent&)
-  {
-    const auto start = std::chrono::steady_clock::now();
-    bool lockParam = false;
-    if (ros::param::get("/ik_ros_uni_cpp_node/quest3/lock_knee_leg", lockParam)) {
-      lockKneeLegEnabled_.store(lockParam);
-    } else {
-      int lockParamInt = 0;
-      if (ros::param::get("/ik_ros_uni_cpp_node/quest3/lock_knee_leg", lockParamInt)) {
-        lockKneeLegEnabled_.store(lockParamInt != 0);
-      }
-    }
-    lockParamPollMs_.store(std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count());
   }
 
   //TODO 此设计over-engineered，后续看情况优化
@@ -1168,26 +942,16 @@ namespace humanoidController_wheel_wbc
         ROS_ERROR_THROTTLE(1.0, "[update] Failed to get sensor realtime data");
     }
     
-    // 从控制数据管理器获取里程计数据。异常帧不能进入观测，否则基座代价会淹没手臂跟踪。
-    vector6_t odomData_new = vector6_t::Zero();
-    if (odom_guard_enable_)
-    {
-      if (guardOdomAndHold(time, bIsgetSensorData, sensors_data_new, odomData_new))
-      {
-        return;
-      }
-    }
-    else if (!control_data_manager_->getRealtimeOdomData(odomData_new))
+    // 从控制数据管理器获取里程计数据
+    vector6_t odomData_new;
+    auto bIsgetOdomData = control_data_manager_->getRealtimeOdomData(odomData_new);
+    if (!bIsgetOdomData) 
     {
         ROS_WARN_THROTTLE(1.0, "[update] Failed to get odometry realtime data");
     }
 
     computeObservationFromSensorData(sensors_data_new, odomData_new);
     markStageMs("sensor_obs");
-
-    // 对 update() 中读回的关节角做双手末端 FK，发布到 /sensors_data_raw/ee_fk/
-    publishHandEndEffectorFK(observation_wheel_.state);
-    markStageMs("hand_fk");
 
     /********************************  计算关键点笛卡尔跟踪分析(局部系) ********************************/
     vector_t targetStateTmp = optimizedState_mrt_limit_;
@@ -1241,24 +1005,7 @@ namespace humanoidController_wheel_wbc
       // Trigger MRT callbacks
       mrtRosInterface_->spinMRT();
       // Update the policy if a new one was received
-      bool mrtPolicyUpdated = mrtRosInterface_->updatePolicy();
-
-      // 回放模式下将 MRT 请求时间锚定到 bag 策略时间轴（录制/回放时钟偏移对齐）。
-      // bag 中的策略按"录制控制器 curTime"锚定，回放控制器用的是自身 curTime，
-      // 两条时钟偏移一旦超过 MPC 时域(0.3s)就报 "currentTime > received plan"。
-      // 每次换入新策略时记录 bag 时间锚(=策略初始观测时间)与本地时间锚(=当时
-      // curTime)，请求时间 = bag锚 + (curTime - 本地锚)，随 bag 策略推进并吸收偏移。
-      if (is_play_back_mode_ && mrtPolicyUpdated && mpc_policy_gate_open_ && mrtRosInterface_->isPolicyUpdated())
-      {
-        const auto &activeCmd = mrtRosInterface_->getCommand();
-        bag_time_anchor_ = activeCmd.mpcInitObservation_.time;
-        local_time_anchor_ = curTime;
-        policy_time_anchor_valid_ = true;
-      }
-      if (is_play_back_mode_ && policy_time_anchor_valid_)
-      {
-        kinemicLimitObs.time = bag_time_anchor_ + (curTime - local_time_anchor_);
-      }
+      mrtRosInterface_->updatePolicy();
 
       // 3791: disable 下降沿 pauseResumeMpcNode(true)、enable 上升沿 resetMpcNode 均异步调用 reset()，
       // 会清空 activePrimalSolutionPtr_。此时 rolloutPolicy/getPolicy/getCommand 会抛
@@ -1323,38 +1070,12 @@ namespace humanoidController_wheel_wbc
       mrtRosInterface_->pauseResumeMpcNode(false);
     markStageMs("mpc_mrt");
 
-    // 单条诊断向量记录 cmd_prepare 的五个分段，最后一项为后台参数查询耗时。
-    // 不改变原有 cmd_prepare 计时边界；时间采样不访问 ROS master。
-    auto cmdStageStart = std::chrono::steady_clock::now();
-    vector_t cmdPrepareDetail = vector_t::Zero(6);
-    auto markCmdStage = [&](int index) {
-      const auto now = std::chrono::steady_clock::now();
-      cmdPrepareDetail[index] =
-          std::chrono::duration<double, std::milli>(now - cmdStageStart).count();
-      cmdStageStart = now;
-    };
-
     /******************  用户修改部分  ***********************/
     vector_t target_qpos, target_qvel;
     target_qpos.setZero(info.armDim);
     target_qvel.setZero(info.armDim);
 
-    // 4216: 2->1 立即撤销 VR 的控制权，不等待异步 quickMode 服务归零。
-    // 交接锚定上一拍最终执行目标，避免实测跟踪误差造成首拍台阶。
-    const bool externalArmReset = isExternalArmReset();
-    const bool startArmResetHandoff = externalArmReset && !arm_reset_handoff_active_;
-    arm_reset_handoff_active_ = externalArmReset;
-    vector_t armResetStartQ;
-    if (startArmResetHandoff && armNum_ > 0) {
-      armResetStartQ = optimizedState_mrt_limit_.tail(armNum_);
-      for (int i = 0; i < armNum_; ++i) {
-        mrtStateLimitFilterPtr_->resetDof(baseDim_ + lowJointNum_ + i, armResetStartQ[i]);
-        mrtInputLimitFilterPtr_->resetDof(baseDim_ + lowJointNum_ + i, 0.0);
-      }
-    }
-
     updateUserJointCmd(time, target_qpos, target_qvel);
-    markCmdStage(0);
 
     int8_t lbMpcMode = control_data_manager_->getLbMpcControlMode(); // 获取当前轮臂MPC控制模式
     if (enable_arm_traj_interpolator_)
@@ -1368,23 +1089,6 @@ namespace humanoidController_wheel_wbc
     }
     else  // 轮臂MPC模式下的特殊处理
     {
-      // ABSOLUTE_QUICK_Q_LOWPASS_BETA_FDB60BBC_V1
-      // 只跟踪“上肢快速 + 直接位置通路”的有效期。离开该通路立即清除状态，
-      // 保证下次进入时从进入前控制目标重新初始化，避免沿用旧滤波状态。
-      // X+A 进入 mode 2 的前 200ms 仍保持当前关节。保持结束后直接跟随 IK 复位轨迹，
-      // 最终输出仍经过关节限位速度阻尼。
-      const bool modeSwitchArmInterpActive = isArmControlModeChanged_;
-      const bool quickArmControlActive = isQuickArmControlActive(lbMpcMode);
-      const bool absoluteQuickQLowPassActive =
-          !externalArmReset &&
-          !modeSwitchArmInterpActive &&
-          quickArmControlActive &&
-          !enable_arm_traj_interpolator_;
-      if (!absoluteQuickQLowPassActive)
-      {
-        absolute_quick_q_lowpass_initialized_ = false;
-      }
-
       // 手臂跟踪快模式: 直接从 kuavo_arm_traj 话题获取手臂关节指令
       if (quickMode_ != 0 && (lbMpcMode == 1 || lbMpcMode == 3))  // 设置仅在armOnly和baseArm模式下生效
       {
@@ -1399,206 +1103,23 @@ namespace humanoidController_wheel_wbc
           optimizedInput_mrt_.segment(baseDim_, lowJointNum_) = leg_target_qvel;
           ros_logger_->publishVector("/humanoid_wheel/leg_target_qpos_quick_mode", leg_target_qpos);
         }
-        if(!externalArmReset && quickArmControlActive)
+        if(quickMode_ == 2 || quickMode_ == 3)
         {
-          if (modeSwitchArmInterpActive)
-          {
-            // Reuse the mode-1 reset interpolateArmTarget output already written
-            // into target_qpos by processArmControlModeSwitch (0.001 rad/step).
-            optimizedState_mrt_.tail(armNum_) =
-                target_qpos.segment(lowJointNum_, armNum_);
-            optimizedInput_mrt_.tail(armNum_).setZero();
-            ros_logger_->publishVector(
-                "/humanoid_wheel/arm_target_qpos_quick_mode",
-                optimizedState_mrt_.tail(armNum_));
-          }
           // 兼容旧版：默认直通外部手臂目标；开启插补开关时由插补路径覆盖。
-          else if (!enable_arm_traj_interpolator_)
+          if (!enable_arm_traj_interpolator_)
           {
             vector_t arm_target_qpos = vector_t::Zero(armNum_);
             vector_t arm_target_qvel = vector_t::Zero(armNum_);
             arm_target_qpos = control_data_manager_->getArmExternalControlState().pos;
             arm_target_qvel = control_data_manager_->getArmExternalControlState().vel;
-
-            // ABSOLUTE_QUICK_Q_LOWPASS_BETA_FDB60BBC_V1
-            // ABSOLUTE_QUICK_JOINT3_SHAPER_BETA_FDB60BBC_V2
-            // 首帧从本周期尚未被快速目标覆盖的控制目标起步，避免切入瞬间跳到 VR 目标。
-            if (!absolute_quick_q_lowpass_initialized_ ||
-                absolute_quick_q_lowpass_q_.size() != armNum_ ||
-                absolute_quick_q_shaped_q_.size() != armNum_ ||
-                absolute_quick_q_shaped_v_.size() != armNum_)
-            {
-              const vector_t seed = optimizedState_mrt_.tail(armNum_);
-              absolute_quick_q_lowpass_q_ = seed;
-              absolute_quick_q_shaped_q_ = seed;
-              absolute_quick_q_shaped_v_ = vector_t::Zero(armNum_);
-
-              ros::param::param<double>(
-                  "/wheel_arm_latency/absolute_lowpass/cutoff_hz",
-                  absolute_quick_q_lowpass_cutoff_hz_,
-                  3.5);
-              ros::param::param<double>(
-                  "/wheel_arm_latency/absolute_lowpass/joint3_cutoff_hz",
-                  absolute_quick_joint3_cutoff_hz_,
-                  2.0);
-              ros::param::param<double>(
-                  "/wheel_arm_latency/absolute_lowpass/joint3_max_velocity",
-                  absolute_quick_joint3_max_velocity_,
-                  2.5);
-              ros::param::param<double>(
-                  "/wheel_arm_latency/absolute_lowpass/joint3_soft_limit_rad",
-                  absolute_quick_joint3_soft_limit_rad_,
-                  1.25);
-              ros::param::param<double>(
-                  "/wheel_arm_latency/absolute_lowpass/joint3_hard_limit_rad",
-                  absolute_quick_joint3_hard_limit_rad_,
-                  1.484);
-
-              if (!(absolute_quick_q_lowpass_cutoff_hz_ >= 0.5 &&
-                    absolute_quick_q_lowpass_cutoff_hz_ <= 20.0))
-              {
-                ROS_WARN("[absolute quick shaper] invalid general cutoff %.3f Hz; use 3.5 Hz",
-                         absolute_quick_q_lowpass_cutoff_hz_);
-                absolute_quick_q_lowpass_cutoff_hz_ = 3.5;
-              }
-              if (!(absolute_quick_joint3_cutoff_hz_ >= 0.5 &&
-                    absolute_quick_joint3_cutoff_hz_ <=
-                        absolute_quick_q_lowpass_cutoff_hz_))
-              {
-                ROS_WARN("[absolute quick shaper] invalid joint3 cutoff %.3f Hz; use 2.0 Hz",
-                         absolute_quick_joint3_cutoff_hz_);
-                absolute_quick_joint3_cutoff_hz_ = 2.0;
-              }
-              if (!(absolute_quick_joint3_max_velocity_ >= 0.2 &&
-                    absolute_quick_joint3_max_velocity_ <= 7.5))
-              {
-                ROS_WARN("[absolute quick shaper] invalid joint3 max velocity %.3f; use 2.5 rad/s",
-                         absolute_quick_joint3_max_velocity_);
-                absolute_quick_joint3_max_velocity_ = 2.5;
-              }
-              if (!(absolute_quick_joint3_soft_limit_rad_ >= 0.5 &&
-                    absolute_quick_joint3_hard_limit_rad_ <= 1.55 &&
-                    absolute_quick_joint3_hard_limit_rad_ -
-                            absolute_quick_joint3_soft_limit_rad_ >=
-                        0.05))
-              {
-                ROS_WARN("[absolute quick shaper] invalid joint3 limits soft=%.3f hard=%.3f; use 1.25/1.484 rad",
-                         absolute_quick_joint3_soft_limit_rad_,
-                         absolute_quick_joint3_hard_limit_rad_);
-                absolute_quick_joint3_soft_limit_rad_ = 1.25;
-                absolute_quick_joint3_hard_limit_rad_ = 1.484;
-              }
-
-              absolute_quick_q_lowpass_initialized_ = true;
-              ROS_INFO("[absolute quick shaper] entered: general_fc=%.3f joint3_fc=%.3f vmax=%.3f soft=%.3f hard=%.3f",
-                       absolute_quick_q_lowpass_cutoff_hz_,
-                       absolute_quick_joint3_cutoff_hz_,
-                       absolute_quick_joint3_max_velocity_,
-                       absolute_quick_joint3_soft_limit_rad_,
-                       absolute_quick_joint3_hard_limit_rad_);
-            }
-
-            const double safeDt = std::max(0.0005, std::min(0.010, dt_));
-            const vector_t previousShapedQ = absolute_quick_q_shaped_q_;
-
-            // 500 Hz exact-discrete first-order LPF. The two third joints use a
-            // lower cutoff; all other joints retain the general cutoff.
-            for (int i = 0; i < armNum_; ++i)
-            {
-              const bool isJoint3 = (i == 2 || i == 9);
-              const double cutoffHz =
-                  isJoint3 ? absolute_quick_joint3_cutoff_hz_
-                           : absolute_quick_q_lowpass_cutoff_hz_;
-              const double alpha =
-                  1.0 - std::exp(-2.0 * 3.14159265358979323846 *
-                                 cutoffHz * safeDt);
-              absolute_quick_q_lowpass_q_(i) +=
-                  alpha * (arm_target_qpos(i) -
-                           absolute_quick_q_lowpass_q_(i));
-
-              if (!isJoint3)
-              {
-                absolute_quick_q_shaped_q_(i) =
-                    absolute_quick_q_lowpass_q_(i);
-                absolute_quick_q_shaped_v_(i) =
-                    (absolute_quick_q_shaped_q_(i) - previousShapedQ(i)) /
-                    safeDt;
-                continue;
-              }
-
-              // The physical controller already has a hard joint limit. Clamp
-              // the shaper target slightly before handing it downstream, then
-              // reduce admissible velocity continuously inside the soft zone.
-              const double hard = absolute_quick_joint3_hard_limit_rad_;
-              const double soft = absolute_quick_joint3_soft_limit_rad_;
-              const double boundedTarget =
-                  std::max(-hard,
-                           std::min(hard, absolute_quick_q_lowpass_q_(i)));
-              const double error =
-                  boundedTarget - absolute_quick_q_shaped_q_(i);
-              const double direction =
-                  error > 0.0 ? 1.0 : (error < 0.0 ? -1.0 : 0.0);
-
-              double softScale = 1.0;
-              if (direction > 0.0 && absolute_quick_q_shaped_q_(i) > soft)
-              {
-                softScale =
-                    (hard - absolute_quick_q_shaped_q_(i)) / (hard - soft);
-              }
-              else if (direction < 0.0 &&
-                       absolute_quick_q_shaped_q_(i) < -soft)
-              {
-                softScale =
-                    (hard + absolute_quick_q_shaped_q_(i)) / (hard - soft);
-              }
-              softScale = std::max(0.0, std::min(1.0, softScale));
-
-              // A memoryless slew limit is deliberate here. It never carries
-              // an old acceleration/velocity state through a hand reversal,
-              // and the clamped delta cannot pass the current filtered target.
-              const double maxPositionStep =
-                  absolute_quick_joint3_max_velocity_ * softScale * safeDt;
-              const double positionStep =
-                  std::max(-maxPositionStep,
-                           std::min(maxPositionStep, error));
-              absolute_quick_q_shaped_q_(i) += positionStep;
-              absolute_quick_q_shaped_q_(i) =
-                  std::max(-hard,
-                           std::min(hard, absolute_quick_q_shaped_q_(i)));
-              absolute_quick_q_shaped_v_(i) = positionStep / safeDt;
-            }
-
-            optimizedState_mrt_.tail(armNum_) = absolute_quick_q_shaped_q_;
-            // q and dq are now generated by the same 500 Hz shaper state.
-            optimizedInput_mrt_.tail(armNum_) = absolute_quick_q_shaped_v_;
-            ros_logger_->publishVector(
-                "/humanoid_wheel/arm_target_qpos_quick_mode",
-                absolute_quick_q_shaped_q_);
-
-            if (armNum_ > 9)
-            {
-              vector_t joint3ShaperState(8);
-              joint3ShaperState <<
-                  arm_target_qpos(2), absolute_quick_q_lowpass_q_(2),
-                  absolute_quick_q_shaped_q_(2),
-                  absolute_quick_q_shaped_v_(2),
-                  arm_target_qpos(9), absolute_quick_q_lowpass_q_(9),
-                  absolute_quick_q_shaped_q_(9),
-                  absolute_quick_q_shaped_v_(9);
-              ros_logger_->publishVector(
-                  "/wheel_arm_latency/absolute_joint3_shaper_state",
-                  joint3ShaperState);
-            }
+            optimizedState_mrt_.tail(armNum_) = arm_target_qpos;
+            optimizedInput_mrt_.tail(armNum_) = arm_target_qvel;
+            ros_logger_->publishVector("/humanoid_wheel/arm_target_qpos_quick_mode", arm_target_qpos);
           }
         }
       }
     }
     /*******************************************************/
-    markCmdStage(1);
-    if (startArmResetHandoff && armNum_ > 0) {
-      optimizedState_mrt_.tail(armNum_) = armResetStartQ;
-      optimizedInput_mrt_.tail(armNum_).setZero();
-    }
     ros_logger_->publishVector("/humanoid_wheel/optimizedState_mrt", optimizedState_mrt_);
     ros_logger_->publishVector("/humanoid_wheel/optimizedInput_mrt", optimizedInput_mrt_);
 
@@ -1637,30 +1158,19 @@ namespace humanoidController_wheel_wbc
       qposLimit = optimizedState_mrt_limit_.tail(info.armDim);
       qvelLimit = optimizedInput_mrt_limit_.tail(info.armDim);
       jointCmdLimiterPtr_->update(qposLimit, qvelLimit);
+      optimizedState_mrt_limit_.tail(info.armDim) = qposLimit;
       static vector_t jointPosTarget_last = optimizedState_mrt_limit_.tail(info.armDim);
       const vector_t jointPosDelta =
-          (qposLimit - jointPosTarget_last) / dt_;
-
-      const bool quickArmModeActive = isQuickArmControlActive(lbMpcMode);
-      vector_t requestedArmV;
-      // 插补/快模式沿用上游速度。500Hz 对 joint_q 差分会把位置台阶放大成速度毛刺，
-      // 手臂抖动。q/v 一致性改由增量 IK 用发布位置差分填 /kuavo_arm_traj.velocity。
-      if (enable_arm_traj_interpolator_ || quickArmModeActive) {
-        requestedArmV = qvelLimit.tail(armNum_);
+          (optimizedState_mrt_limit_.tail(info.armDim) - jointPosTarget_last) / dt_;
+      if (enable_arm_traj_interpolator_) {
+        // 手臂轨迹插补仅应覆盖手臂段速度；下肢仍用位置差分，与 state 同向。
+        // 若对全 armDim 使用 MPC optimizedInput（躯干笛卡尔模式下常为 0 或与 state 不同步），
+        // WBC 下肢 PD 的 vel_error 会被 kd 放大，例如 data[3](knee_pitch) 出现大幅负值。
+        optimizedInput_mrt_limit_.segment(baseDim_, lowJointNum_) = jointPosDelta.head(lowJointNum_);
+        optimizedInput_mrt_limit_.tail(armNum_) = qvelLimit.tail(armNum_);
       } else {
-        requestedArmV = jointPosDelta.tail(armNum_);
+        optimizedInput_mrt_limit_.tail(info.armDim) = jointPosDelta;
       }
-
-      vector_t finalArmQ = qposLimit.tail(armNum_);
-      vector_t finalArmV;
-      applyFinalArmJointLimitVelocityDamper(
-          jointPosTarget_last.tail(armNum_), requestedArmV, finalArmQ, finalArmV);
-      qposLimit.tail(armNum_) = finalArmQ;
-
-      optimizedState_mrt_limit_.tail(info.armDim) = qposLimit;
-      // 下肢保持位置差分；手臂统一使用最终边界阻尼后的速度。
-      optimizedInput_mrt_limit_.segment(baseDim_, lowJointNum_) = jointPosDelta.head(lowJointNum_);
-      optimizedInput_mrt_limit_.tail(armNum_) = finalArmV;
       jointPosTarget_last = optimizedState_mrt_limit_.tail(info.armDim);
     }
 
@@ -1800,8 +1310,6 @@ namespace humanoidController_wheel_wbc
       }
     }
 
-    markCmdStage(2);
-
     // 更新期望力插值
     if (desired_force_manager_) {
       desired_force_manager_->update(time);
@@ -1841,45 +1349,6 @@ namespace humanoidController_wheel_wbc
       }
     }
 
-    markCmdStage(3);
-
-    // ===== 下肢 1/2 号电机（knee/leg）锁定：最终输出处硬覆盖 =====
-    // 与增量 IK 复用同一 rosparam，锁定语义 = 钉死到开启瞬间捕获的快照（弧度）。
-    // 无论 MPC / 快速模式 / 主控回发哪条路，1、2 号都被硬覆盖，waist 关节不受影响。
-    // 开关由后台轮询更新；捕获关节快照及硬覆盖仍只在控制线程执行。
-    const bool kneeLegLocked = lockKneeLegEnabled_.load();
-    if (kneeLegLocked) {
-      if (!lockKneeLegCaptured_) {
-        // 开启首拍：捕获当前实际关节角作为固定目标（knee=idx0, leg=idx1）
-        lockKneeQ_ = observation_wheel_.state[baseDim_ + 0];
-        lockLegQ_  = observation_wheel_.state[baseDim_ + 1];
-        lockKneeLegCaptured_ = true;
-        ROS_INFO("[humanoidController_wheel_wbc] knee/leg lock: captured knee=%.4f leg=%.4f",
-                 lockKneeQ_, lockLegQ_);
-      }
-      optimizedState_mrt_limit_[baseDim_ + 0] = lockKneeQ_;
-      optimizedState_mrt_limit_[baseDim_ + 1] = lockLegQ_;
-      optimizedInput_mrt_limit_[baseDim_ + 0] = 0.0;
-      optimizedInput_mrt_limit_[baseDim_ + 1] = 0.0;
-    } else {
-      lockKneeLegCaptured_ = false;  // 解锁后，下次锁定重新捕获快照
-    }
-
-    // 旋转组两级共用 q0/q1 快照。显式增量 IK 锁定优先，避免两种锁相互覆盖。
-    if (!kneeLegLocked && soft_pause_state_.load() == SoftPauseState::IDLE) {
-      std::lock_guard<std::mutex> lock(torsoRotationLockMutex_);
-      if (torsoRotationLockActive_) {
-        optimizedState_mrt_limit_.segment<2>(baseDim_) = torsoRotationLockQ_;
-        optimizedInput_mrt_limit_.segment<2>(baseDim_).setZero();
-        // 上面的 MPC 反馈写回早于最终锁定；同步快照，确保下一拍求解起点
-        // 与实际下发的 knee/leg 一致，而不是锁定前的优化值。
-        if (enable_mpc_) {
-          optimizedState_mrt_.segment<2>(baseDim_) = torsoRotationLockQ_;
-          optimizedInput_mrt_.segment<2>(baseDim_).setZero();
-        }
-      }
-    }
-
     // WBC 目标：optimizedState_wbc=期望位姿/关节角，optimizedInput_wbc=对应速度，维度见头文件注释
     vector_t optimizedState_wbc = optimizedState_mrt_limit_;
     vector_t optimizedInput_wbc = optimizedInput_mrt_limit_;
@@ -1891,10 +1360,6 @@ namespace humanoidController_wheel_wbc
     // }
     ros_logger_->publishVector("/humanoid_wheel/optimizedState_wbc_in", optimizedState_wbc);
     ros_logger_->publishVector("/humanoid_wheel/optimizedInput_wbc_in", optimizedInput_wbc);
-    markCmdStage(4);
-    cmdPrepareDetail[5] = lockParamPollMs_.load();
-    ros_logger_->publishVector("/monitor/time_cost/wheel/cmd_prepare_detail", cmdPrepareDetail,
-                              "user_cmd,arm_interp_quick,limits_pause,force,locks_output,param_poll_ms");
     markStageMs("cmd_prepare");
     vector_t x = wheel_wbc_->update(optimizedState_wbc, optimizedInput_wbc, observation_wheel_);
     markStageMs("wbc");
@@ -1965,35 +1430,7 @@ namespace humanoidController_wheel_wbc
       robotVisualizer_->updateHeadJointPositions(sensors_data_new.jointPos_.tail(headNum_));
     }
     replaceDefaultEcMotorPdoGait(jointCmdMsg);  // 统一修改pdo写入的kpkd
-
-    // 测量 WBC 处理延迟：从共享内存读取手臂轨迹数据到发布 /joint_cmd 的时间
-    {
-      const ros::Time armTrajRecvTime = control_data_manager_->getArmExternalControlStateTimestamp();
-      if (armTrajRecvTime.isValid()) {
-        const double wbcProcessingLatencyMs = (ros::Time::now() - armTrajRecvTime).toSec() * 1000.0;
-        ros_logger_->publishValue("/vr_incremental/wbc_processing_latency_ms", wbcProcessingLatencyMs);
-      }
-    }
-
-    // 发布滤波后手臂轨迹（JointState 格式, deg），用于互相关测量相位延迟
-    // 对比 /vr_incremental/kuavo_arm_traj_shm（滤波前）与此话题（滤波后）即可得到纯相位延迟
-    if (armTrajFilteredPub_) {
-        sensor_msgs::JointState filteredMsg;
-        filteredMsg.header.stamp = time;
-        filteredMsg.position.resize(armNum_);
-        filteredMsg.velocity.resize(armNum_);
-        filteredMsg.name.resize(armNum_);
-        for (int i = 0; i < armNum_; ++i) {
-            filteredMsg.name[i] = "arm_joint_" + std::to_string(i + 1);
-            filteredMsg.position[i] = optimizedState_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
-            filteredMsg.velocity[i] = optimizedInput_mrt_limit_.tail(armNum_)[i] * 180.0 / M_PI;
-        }
-        armTrajFilteredPub_.publish(filteredMsg);
-    }
-
     jointCmdPub_.publish(jointCmdMsg);
-    last_published_joint_cmd_ = jointCmdMsg;
-    has_published_joint_cmd_ = true;
 
     //更新共享内存中的关节命令
     control_data_manager_->publishJointCmdToShm(jointCmdMsg);
@@ -2026,7 +1463,7 @@ namespace humanoidController_wheel_wbc
       velCmdMsg.linear.y = limited_vel[1];
       velCmdMsg.angular.z = limited_vel[2];
     }
-    else if(baseCmdVelStatus_ == true)  // BaseCmdVelStatus 为 false 时，不设置速度
+    else
     {
       Eigen::Vector3d desiredVel = optimizedInput_mrt_limit_.head(3);
       Eigen::Vector3d desiredVelBody = cmdVelWorldToBody(desiredVel,
@@ -2036,49 +1473,13 @@ namespace humanoidController_wheel_wbc
       velCmdMsg.linear.y = desiredVelBody[1];
       velCmdMsg.angular.z = desiredVelBody[2];
     }
-    // 退出接管后允许下一次进入边沿再发一次零速度。接管期间保持已发送标记，避免持续发零覆盖外部控制。
-    const bool chassisTakeover = isChassisTakeover();
-    if (!chassisTakeover)
+    if(use_vel_control_)
     {
-      chassis_takeover_zero_sent_ = false;
-    }
-
-    // 接管边沿的一次性零速度发布必须独立于 use_vel_control_ / baseCmdVelStatus_：
-    // 关闭速度控制时 WBC 可能已向 latched 话题发布过非零速度，auto_wheel_bridge 会继续
-    // 转发缓存中的旧速度直到超时，因此进入接管的边沿无论速度控制开关如何都要清一次零。
-    if (chassisTakeover)
-    {
-      if (!chassis_takeover_zero_sent_)
+      if (base_cmd_vel_limit_enable_)
       {
-        geometry_msgs::Twist zeroCmd;
-        cmdVelPub_.publish(zeroCmd);
-        last_cmd_vel_pub_time_ = time;
-        chassis_takeover_zero_sent_ = true;
-        ROS_INFO("[chassis_takeover] 进入接管, 已向 /move_base/base_cmd_vel 发布一次零速度, 随后暂停运控速度发布");
+        clampBaseCmdVel(velCmdMsg);
       }
-      else
-      {
-        ROS_INFO_THROTTLE(2.0, "[chassis_takeover] 底盘处于接管状态, WBC 暂停发布 /move_base/base_cmd_vel");
-      }
-    }
-
-    if(use_vel_control_ && baseCmdVelStatus_ == true)
-    {
-      if (!chassisTakeover)
-      {
-        if (base_cmd_vel_limit_enable_)
-        {
-          clampBaseCmdVel(velCmdMsg);
-        }
-        // 限频发布：控制循环 500Hz，但底盘节点按 50Hz 消费，直接满频发布会导致命令
-        // 在其内部队列堆积数秒（见 底盘命令执行延迟分析记录.md），这里按 publish_rate 节流
-        if (last_cmd_vel_pub_time_.isZero() ||
-            (time - last_cmd_vel_pub_time_).toSec() >= 1.0 / base_cmd_vel_publish_rate_)
-        {
-          cmdVelPub_.publish(velCmdMsg);
-          last_cmd_vel_pub_time_ = time;
-        }
-      }
+      cmdVelPub_.publish(velCmdMsg);
     }else{
         ros::Time current_time = ros::Time::now();
         bool should_reset = false;
@@ -2122,7 +1523,6 @@ namespace humanoidController_wheel_wbc
 
   humanoidControllerWheelWbc::~humanoidControllerWheelWbc()
   {
-    lockParamTimer_.stop();
   }
 
   bool humanoidControllerWheelWbc::setupCpuIsolation()
@@ -2248,33 +1648,16 @@ namespace humanoidController_wheel_wbc
         }
       }
       if (!ruiwo_isolated_core_) {  // 7 号核心未隔离，不允许启动
-#if !defined(__aarch64__)
         std::cout << "7 号核心未隔离，跳过CPU亲和性设置" << std::endl;
         return false;
-#endif
       }
     } else {
       std::cout << "隔离的核心列表为空，跳过CPU亲和性设置" << std::endl;
       return false;
     }
 
-#if defined(__aarch64__)
-    // Orin 降本版：WBC 仅绑定隔离核心 2
-    constexpr int kWbcCpuAarch64 = 2;
-    if (std::find(actually_isolated_cpus.begin(), actually_isolated_cpus.end(), kWbcCpuAarch64) ==
-        actually_isolated_cpus.end()) {
-      std::cout << "CPU " << kWbcCpuAarch64 << " 未隔离，跳过CPU亲和性设置" << std::endl;
-      return false;
-    }
-    actually_isolated_cpus.assign(1, kWbcCpuAarch64);
-#endif
-
     // 只有在有真正隔离的CPU时才设置亲和性
-#if defined(__aarch64__)
-    if (actually_isolated_cpus.size() >= 1) {  // aarch64 WBC 单核
-#else
-    if (actually_isolated_cpus.size() >= 2) {  // x86 至少需要两个核心绑定 WBC
-#endif
+    if (actually_isolated_cpus.size() >= 2) {  // 至少需要两个核心绑定 WBC
       cpu_set_t cpuset;
       CPU_ZERO(&cpuset);
 
@@ -2299,12 +1682,8 @@ namespace humanoidController_wheel_wbc
         return true;
       }
     } else {
-#if defined(__aarch64__)
-      std::cout << "没有真正隔离的 CPU 核心（aarch64 需核心 2），跳过CPU亲和性设置"
-#else
       std::cout << "没有真正隔离的CPU核心或隔离的CPU核心数不足（至少需要2个核心，2个核心绑定WBC控制线程），"
                    "跳过CPU亲和性设置"
-#endif
                 << std::endl;
       return false;
     }
@@ -2501,52 +1880,6 @@ namespace humanoidController_wheel_wbc
     torso_rot = data.oMf[torso_id].rotation();
   }
 
-  // 对 update() 中从 /sensors_data_raw 读回的关节角做双手末端 FK，并发布 PoseStamped：
-  //   /sensors_data_raw/ee_fk/zarm_l7_end_effector
-  //   /sensors_data_raw/ee_fk/zarm_r7_end_effector
-  // state 为 MPC 观测，布局 [base_x, base_y, base_yaw, 下肢4 + 手臂14]。
-  // 位姿以 base_link 为参考坐标系，去掉浮动基底的 x/y/yaw，得到纯关节 FK 结果。
-  void humanoidControllerWheelWbc::publishHandEndEffectorFK(const vector_t& state)
-  {
-    auto model = pinocchioInterface_ptr_->getModel();
-    auto data = pinocchioInterface_ptr_->getData();
-    pinocchio::framesForwardKinematics(model, data, state.head(model.nq));
-
-    const int baseFrameId = model.getFrameId(manipulatorModelInfo_.baseFrame);
-    if (baseFrameId == model.frames.size()) {
-      ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] baseFrame %s not found in model",
-                        manipulatorModelInfo_.baseFrame.c_str());
-      return;
-    }
-    const pinocchio::SE3 basePose = data.oMf[baseFrameId];
-    const ros::Time stamp = ros::Time::now();
-
-    for (size_t i = 0; i < manipulatorModelInfo_.eeFrames.size(); ++i)
-    {
-      const auto& eeFrame = manipulatorModelInfo_.eeFrames[i];
-      const int eeFrameId = model.getFrameId(eeFrame);
-      if (eeFrameId == model.frames.size()) {
-        ROS_WARN_THROTTLE(1.0, "[publishHandEndEffectorFK] eeFrame %s not found in model", eeFrame.c_str());
-        continue;
-      }
-      // 末端在 base_link 系下的位姿
-      const pinocchio::SE3 eeInBase = basePose.inverse() * data.oMf[eeFrameId];
-
-      geometry_msgs::PoseStamped msg;
-      msg.header.stamp = stamp;
-      msg.header.frame_id = manipulatorModelInfo_.baseFrame;
-      msg.pose.position.x = eeInBase.translation()[0];
-      msg.pose.position.y = eeInBase.translation()[1];
-      msg.pose.position.z = eeInBase.translation()[2];
-      const Eigen::Quaterniond q(eeInBase.rotation());
-      msg.pose.orientation.x = q.x();
-      msg.pose.orientation.y = q.y();
-      msg.pose.orientation.z = q.z();
-      msg.pose.orientation.w = q.w();
-      handFkPubs_[i].publish(msg);
-    }
-  }
-
   // 简化的线性插值函数：生成从当前状态到目标状态的轨迹
   vector_t humanoidControllerWheelWbc::interpolateArmTarget(scalar_t currentTime, const vector_t& currentArmState, const vector_t& newDesiredArmState, scalar_t maxSpeed)
   {
@@ -2566,9 +1899,8 @@ namespace humanoidController_wheel_wbc
       return newDesiredArmState;
     }
     
-    // 仅退出外部控制的复位按速度插值；其余切换沿用原步长。
-    const bool externalArmReset = prev_arm_trajectory_mode_ == 2 && arm_trajectory_mode_ == 1;
-    const scalar_t stepDistance = externalArmReset ? arm_reset_speed_rad_s_ * dt_ : 0.001;
+    // 使用固定步长插值（弧度）
+    scalar_t stepDistance = 0.001;  // 每步移动0.1弧度（约5.7度）
     
     // 如果一步就能到达，直接返回目标状态
     if (stepDistance >= totalDistance) 
@@ -2636,8 +1968,7 @@ namespace humanoidController_wheel_wbc
     {
       arm_mode_switch_hold_phase_ = true;
       arm_mode_switch_start_time_ = time.toSec();
-      arm_start_pos_ = isExternalArmReset()
-          ? vector_t(optimizedState_mrt_limit_.tail(armNum_)) : current_qpos;
+      arm_start_pos_ = current_qpos;
       std::cout << "[ArmControl] 开始模式切换，进入200ms保持阶段" << std::endl;
     }
 
@@ -2646,14 +1977,7 @@ namespace humanoidController_wheel_wbc
     if (elapsed_time < ARM_MODE_SWITCH_HOLD_DURATION) 
     {
       std::cout << "[ArmControl] 保持阶段中，剩余时间: " << (ARM_MODE_SWITCH_HOLD_DURATION - elapsed_time) * 1000 << "ms" << std::endl;
-      return isExternalArmReset() ? arm_start_pos_ : current_qpos;
-    }
-
-    if (arm_trajectory_mode_ == 2)
-    {
-      // 上游 IK 已生成复位轨迹；最终边界制动保持生效。
-      isArmControlModeChanged_ = false;
-      return target_arm_state;
+      return current_qpos;  // 返回当前关节位置
     }
 
     // 处理模式切换插值 - 此函数只在isArmControlModeChanged_为true时调用
@@ -2665,8 +1989,7 @@ namespace humanoidController_wheel_wbc
     scalar_t error = (interpolated_target - target_arm_state).norm();
     
     // 对于外部控制模式(模式2)，由于目标位置可能持续变化，使用更宽松的收敛条件
-    scalar_t convergence_threshold = isExternalArmReset()
-        ? 1e-6 : ((arm_trajectory_mode_ == 2) ? 0.1 : 0.05);
+    scalar_t convergence_threshold = (arm_trajectory_mode_ == 2) ? 0.1 : 0.05;
     if(error < convergence_threshold)
     {
       isArmControlModeChanged_ = false;
@@ -2689,111 +2012,39 @@ namespace humanoidController_wheel_wbc
       return;
     }
 
-    // 保持期间禁止 quick/插补覆盖 MPC 冻结目标，且不 ingest 持续发布的 VR 轨迹。
-    // 复位期间禁止 ingest 默认姿态：Kalman 的 raw fallback 会将大偏差
-    // 直接透传为位置阶跃。也禁止 quickMode 尚未归零时覆盖复位保持目标。
-    if (arm_trajectory_mode_ == 0 || isExternalArmReset()) {
-      arm_interp_quick_active_ = false;
-      // 记录禁用状态，使下次进入 mode2 时 compute 从当时实测位置 reset，
-      // 而不是沿用复位前的 Kalman 状态。
-      ArmTrajectoryInterpolator::ModeFlags resetFlags;
-      resetFlags.useArmTrajectoryControl = false;
-      resetFlags.quickMode = 0;
-      resetFlags.lbMpcMode = lbMpcMode;
-      resetFlags.armCtrlMode = arm_trajectory_mode_;
-      armTrajectoryInterpolator_.compute(time, resetFlags, observation_wheel_.state.tail(armNum_));
-      armInterpSeenMode_ = arm_trajectory_mode_;
-      armInterpWaitFreshTraj_ = false;
-      return;
-    }
-
     ArmTrajectoryInterpolator::ModeFlags modeFlags;
     modeFlags.useArmTrajectoryControl = use_arm_trajectory_control_;
-    modeFlags.quickMode = isQuickArmControlActive(lbMpcMode) ? quickMode_ : 0;
+    modeFlags.quickMode = quickMode_;
     modeFlags.lbMpcMode = lbMpcMode;
     modeFlags.armCtrlMode = arm_trajectory_mode_;
 
     const vector_t currentArmQ = observation_wheel_.state.tail(armNum_);
 
-    if (arm_trajectory_mode_ != armInterpSeenMode_) {
-      if (arm_trajectory_mode_ == 2 && armInterpSeenMode_ != 2) {
-        armInterpWaitFreshTraj_ = true;
-        armInterpStampAtModeChange_ = control_data_manager_->getArmExternalControlStateTimestamp();
-      } else {
-        armInterpWaitFreshTraj_ = false;
-      }
-      armInterpSeenMode_ = arm_trajectory_mode_;
-    }
-
     vector_t armTargetRawQ = currentArmQ;
     vector_t armTargetRawV = vector_t::Zero(armNum_);
     bool hasArmTargetRaw = false;
-    ros::Time trajStamp;
-    ArmJointTrajectory armTrajRaw = control_data_manager_->getArmExternalControlState(&trajStamp);
-    if (armInterpWaitFreshTraj_) {
-      if (!trajStamp.isZero() && trajStamp != armInterpStampAtModeChange_) {
-        armInterpWaitFreshTraj_ = false;
-      }
-    }
-    if (armInterpWaitFreshTraj_) {
-      // 切入 mode2 后先钉在当前关节，丢掉缓存里上一轮增量姿态。
-      armTargetRawQ = currentArmQ;
-      armTargetRawV = vector_t::Zero(armNum_);
-      hasArmTargetRaw = true;
-      armTrajectoryInterpolator_.ingestRawTarget(time, currentArmQ, armTargetRawV);
-    } else if (armTrajRaw.pos.size() == static_cast<Eigen::Index>(armNum_)) {
+    ArmJointTrajectory armTrajRaw = control_data_manager_->getArmExternalControlState();
+    if (armTrajRaw.pos.size() == static_cast<Eigen::Index>(armNum_)) {
       armTargetRawQ = armTrajRaw.pos;
       hasArmTargetRaw = true;
       if (armTrajRaw.vel.size() == static_cast<Eigen::Index>(armNum_)) {
         armTargetRawV = armTrajRaw.vel;
       }
-      armTrajectoryInterpolator_.ingestRawTarget(trajStamp, armTrajRaw.pos, armTrajRaw.vel);
+      armTrajectoryInterpolator_.ingestRawTarget(time, armTrajRaw.pos, armTrajRaw.vel);
     }
     if (hasArmTargetRaw) {
       ros_logger_->publishVector("/humanoid_wheel/arm_target_qpos_raw", armTargetRawQ);
       ros_logger_->publishVector("/humanoid_wheel/arm_target_qvel_raw", armTargetRawV);
     }
 
-    auto output = armTrajectoryInterpolator_.compute(time, modeFlags, currentArmQ);
+    const auto output = armTrajectoryInterpolator_.compute(time, modeFlags, currentArmQ);
     if (!output.valid || output.smoothQ.size() != static_cast<Eigen::Index>(armNum_)) {
       return;
     }
-    const bool quickArmModeActive = isQuickArmControlActive(lbMpcMode);
-    // MPC -> 快速通路：承接上一拍最终执行 q/v，避免 MPC 与 IK 的跟踪差
-    // 被一次性送给执行器。偏置在 0.5s 内以三次 Hermite 曲线消除，
-    // 起点/终点的位置和速度均连续；不修改原始 IK 目标或安全限值。
-    constexpr double kQuickArmHandoffDuration = 0.5;  // [s]
-    if (quickArmModeActive && !arm_interp_quick_active_ && enable_mpc_ &&
-        !isArmControlModeChanged_) {
-      arm_quick_handoff_start_time_ = time.toSec();
-      arm_quick_handoff_q_offset_ =
-          optimizedState_mrt_limit_.tail(armNum_) - output.smoothQ;
-      arm_quick_handoff_v_offset_ =
-          optimizedInput_mrt_limit_.tail(armNum_) - output.smoothV;
-    }
-    if (!quickArmModeActive || isArmControlModeChanged_) {
-      arm_quick_handoff_q_offset_.resize(0);
-      arm_quick_handoff_v_offset_.resize(0);
-    }
-    arm_interp_quick_active_ = quickArmModeActive && !isArmControlModeChanged_;
-    if (quickArmModeActive && arm_quick_handoff_q_offset_.size() == armNum_) {
-      const double u = std::clamp(
-          (time.toSec() - arm_quick_handoff_start_time_) / kQuickArmHandoffDuration,
-          0.0, 1.0);
-      const double u2 = u * u;
-      const double u3 = u2 * u;
-      output.smoothQ += (2.0 * u3 - 3.0 * u2 + 1.0) * arm_quick_handoff_q_offset_ +
-          (u3 - 2.0 * u2 + u) * kQuickArmHandoffDuration * arm_quick_handoff_v_offset_;
-      output.smoothV += (6.0 * u2 - 6.0 * u) / kQuickArmHandoffDuration *
-          arm_quick_handoff_q_offset_ + (3.0 * u2 - 4.0 * u + 1.0) *
-          arm_quick_handoff_v_offset_;
-      if (u >= 1.0) {
-        arm_quick_handoff_q_offset_.resize(0);
-        arm_quick_handoff_v_offset_.resize(0);
-      }
-    }
     ros_logger_->publishVector("/humanoid_wheel/arm_target_qpos_smooth", output.smoothQ);
     ros_logger_->publishVector("/humanoid_wheel/arm_target_qvel_smooth", output.smoothV);
+
+    const bool quickArmModeActive = (quickMode_ == 2 || quickMode_ == 3) && (lbMpcMode == 1 || lbMpcMode == 3);
     const bool shouldUseOutput = use_arm_trajectory_control_ || quickArmModeActive;
     if (!shouldUseOutput) {
       return;
@@ -2807,177 +2058,6 @@ namespace humanoidController_wheel_wbc
     }
     ros_logger_->publishVector("/humanoid_wheel/arm_target_qpos_interp", output.smoothQ);
     ros_logger_->publishVector("/humanoid_wheel/arm_target_qvel_interp", output.smoothV);
-  }
-
-  int humanoidControllerWheelWbc::applyFinalArmJointLimitVelocityDamper(
-      const vector_t& previousArmQ, const vector_t& requestedArmV,
-      vector_t& nextArmQ, vector_t& nextArmV)
-  {
-    nextArmV = requestedArmV;
-    if (!arm_joint_limit_velocity_damper_enabled_ || !arm_joint_limits_valid_ ||
-        previousArmQ.size() != armNum_ || requestedArmV.size() != armNum_ ||
-        nextArmQ.size() != armNum_ || arm_joint_lower_limits_.size() != armNum_ ||
-        arm_joint_upper_limits_.size() != armNum_) {
-      return 0;
-    }
-
-    const double cycle = std::clamp(dt_, 1e-4, 0.02);
-    if (arm_joint_limit_integration_active_.size() !=
-        static_cast<std::size_t>(armNum_)) {
-      arm_joint_limit_integration_active_.assign(armNum_, 0);
-    }
-
-    // This correction is used only after limiting has created a q tracking
-    // error.  Normal joints remain a zero-delay upstream q/v pass-through.
-    constexpr double kResyncGain = 20.0;          // [1/s]
-    constexpr double kResyncPositionTolerance = 1e-4;  // [rad]
-    constexpr double kCompareTolerance = 1e-12;
-
-    int dampedCount = 0;
-    for (int i = 0; i < armNum_; ++i) {
-      const double lower = arm_joint_lower_limits_[i] +
-                           arm_joint_limit_hard_epsilon_;
-      const double upper = arm_joint_upper_limits_[i] -
-                           arm_joint_limit_hard_epsilon_;
-      const double requestedQRaw = std::isfinite(nextArmQ[i])
-                                       ? nextArmQ[i]
-                                       : previousArmQ[i];
-      const double requestedQ = std::clamp(requestedQRaw, lower, upper);
-      const double previousQRaw = std::isfinite(previousArmQ[i])
-                                      ? previousArmQ[i]
-                                      : requestedQ;
-      const double previousQ = std::clamp(previousQRaw, lower, upper);
-      const double rawRequestedV = std::isfinite(requestedArmV[i])
-                                       ? requestedArmV[i]
-                                       : 0.0;
-      const double cappedRequestedV = std::clamp(
-          rawRequestedV, -arm_joint_limit_max_velocity_,
-          arm_joint_limit_max_velocity_);
-
-      auto applyBoundaryDamper = [&](double desiredV,
-                                     bool& boundaryDamperActive) {
-        double boundedV = desiredV;
-        boundaryDamperActive = false;
-
-        if (desiredV > 0.0) {
-          const double distance = std::max(0.0, upper - previousQ);
-          const double brakingDistance = desiredV * desiredV /
-              (2.0 * arm_joint_limit_stop_acceleration_);
-          const double activationDistance = std::max(
-              arm_joint_limit_soft_zone_, brakingDistance);
-          if (distance < activationDistance) {
-            const double ratio = std::clamp(
-                distance / activationDistance, 0.0, 1.0);
-            const double smoothScale = ratio * ratio * (3.0 - 2.0 * ratio);
-            const double softLimit = desiredV * smoothScale;
-            const double brakeLimit = std::sqrt(
-                2.0 * arm_joint_limit_stop_acceleration_ * distance);
-            boundedV = std::min(
-                {desiredV, softLimit, brakeLimit, distance / cycle});
-            boundaryDamperActive =
-                boundedV < desiredV - kCompareTolerance;
-          }
-        } else if (desiredV < 0.0) {
-          const double distance = std::max(0.0, previousQ - lower);
-          const double speed = std::abs(desiredV);
-          const double brakingDistance = speed * speed /
-              (2.0 * arm_joint_limit_stop_acceleration_);
-          const double activationDistance = std::max(
-              arm_joint_limit_soft_zone_, brakingDistance);
-          if (distance < activationDistance) {
-            const double ratio = std::clamp(
-                distance / activationDistance, 0.0, 1.0);
-            const double smoothScale = ratio * ratio * (3.0 - 2.0 * ratio);
-            const double softLimit = speed * smoothScale;
-            const double brakeLimit = std::sqrt(
-                2.0 * arm_joint_limit_stop_acceleration_ * distance);
-            boundedV = -std::min(
-                {speed, softLimit, brakeLimit, distance / cycle});
-            boundaryDamperActive =
-                boundedV > desiredV + kCompareTolerance;
-          }
-        }
-
-        const bool insideSoftZone =
-            (boundedV > 0.0 && upper - previousQ <
-                                   arm_joint_limit_soft_zone_) ||
-            (boundedV < 0.0 && previousQ - lower <
-                                   arm_joint_limit_soft_zone_);
-        if (insideSoftZone &&
-            std::abs(boundedV) < arm_joint_limit_settle_velocity_) {
-          boundaryDamperActive = boundaryDamperActive ||
-              std::abs(boundedV) > kCompareTolerance;
-          boundedV = 0.0;
-        }
-        return boundedV;
-      };
-
-      bool baseBoundaryDamperActive = false;
-      const double baseBoundedV = applyBoundaryDamper(
-          cappedRequestedV, baseBoundaryDamperActive);
-      const bool velocityCapActive =
-          std::abs(cappedRequestedV - rawRequestedV) > kCompareTolerance;
-      const bool positionClampActive =
-          std::abs(requestedQ - requestedQRaw) > kCompareTolerance;
-      const bool limiterActs = velocityCapActive ||
-          baseBoundaryDamperActive || positionClampActive;
-      const bool wasIntegrating =
-          arm_joint_limit_integration_active_[i] != 0;
-
-      // With no current or historical limiting, preserve the low-latency
-      // path exactly: do not integrate and do not add a tracking filter.
-      if (!wasIntegrating && !limiterActs) {
-        nextArmQ[i] = requestedQ;
-        nextArmV[i] = rawRequestedV;
-        continue;
-      }
-
-      arm_joint_limit_integration_active_[i] = 1;
-
-      // Once q has fallen behind because of a limiter, add a bounded catch-up
-      // term.  This prevents a direct q snap when the requested velocity drops
-      // back below max_velocity.  Boundary damping is applied after catch-up.
-      const double positionError = requestedQ - previousQ;
-      double trackingV = cappedRequestedV + kResyncGain * positionError;
-      trackingV = std::clamp(trackingV,
-                             -arm_joint_limit_max_velocity_,
-                             arm_joint_limit_max_velocity_);
-      bool trackingBoundaryDamperActive = false;
-      double finalV = applyBoundaryDamper(
-          trackingV, trackingBoundaryDamperActive);
-
-      double finalQ = std::clamp(previousQ + finalV * cycle,
-                                 lower, upper);
-      finalV = (finalQ - previousQ) / cycle;
-
-      // Close only a tiny residual in a q/v-consistent way.  Do not release
-      // while an outward boundary damper or velocity cap is still required.
-      const double remainingError = requestedQ - finalQ;
-      if (!limiterActs && !trackingBoundaryDamperActive &&
-          std::abs(remainingError) <= kResyncPositionTolerance) {
-        const double syncV = (requestedQ - previousQ) / cycle;
-        if (std::abs(syncV) <=
-            arm_joint_limit_max_velocity_ + kCompareTolerance) {
-          bool syncBoundaryDamperActive = false;
-          const double safeSyncV = applyBoundaryDamper(
-              syncV, syncBoundaryDamperActive);
-          if (!syncBoundaryDamperActive &&
-              std::abs(safeSyncV - syncV) <= kCompareTolerance) {
-            finalQ = requestedQ;
-            finalV = syncV;
-            arm_joint_limit_integration_active_[i] = 0;
-          }
-        }
-      }
-
-      if (std::abs(finalV - rawRequestedV) > kCompareTolerance ||
-          std::abs(finalQ - requestedQRaw) > kCompareTolerance) {
-        ++dampedCount;
-      }
-      nextArmQ[i] = finalQ;
-      nextArmV[i] = finalV;
-    }
-    return dampedCount;
   }
 
   void humanoidControllerWheelWbc::updateUserJointCmd(const ros::Time &time, vector_t& target_qpos, vector_t& target_qvel)
@@ -3204,69 +2284,10 @@ namespace humanoidController_wheel_wbc
     return true;
   }
 
-  bool humanoidControllerWheelWbc::configureDaggerArmQuickMode(bool enable, std::string& message)
-  {
-    if (enable == daggerArmQuickModeActive_) return true;
-    if (soft_pause_state_.load() != SoftPauseState::IDLE) {
-      message = "Rejected: DAgger execution cannot change during soft pause.";
-      return false;
-    }
-    if (enable) {
-      SensorData feedback;
-      if (!control_data_manager_->getDaggerSensorData(feedback) || armNum_ <= 0 ||
-          feedback.jointPos_.size() < lowJointNum_ + armNum_) {
-        message = "Rejected: DAgger requires fresh locally received arm feedback.";
-        return false;
-      }
-      const vector_t armPosition = feedback.jointPos_.segment(lowJointNum_, armNum_);
-      if (!armPosition.allFinite()) {
-        message = "Rejected: DAgger arm feedback is invalid.";
-        return false;
-      }
-      // Replace an earlier VR/episode target under ControlDataManager's lock.
-      // The existing WBC mode-2 transition then starts from a measured hold and
-      // waits for a new trajectory before using the quick/interpolated target.
-      const vector_t zero = vector_t::Zero(armNum_);
-      control_data_manager_->updateArmExternalControlState(armPosition, zero, zero);
-    }
-
-    kuavo_msgs::changeArmCtrlMode::Request modeRequest;
-    kuavo_msgs::changeArmCtrlMode::Response modeResponse;
-    // Mode 1 requests the initial posture. DAgger exits to mode 0 (hold),
-    // avoiding both an automatic reset and a persistent 2->1 reset guard.
-    modeRequest.control_mode = enable ? 2 : 0;
-    if (!changeArmCtrlModeCallback(modeRequest, modeResponse) || !modeResponse.result ||
-        modeResponse.mode != modeRequest.control_mode) {
-      message = "Rejected: DAgger WBC mode was not confirmed: " + modeResponse.message;
-      return false;
-    }
-    daggerArmQuickModeActive_ = enable;
-    ROS_INFO("[DAgger] WBC arm mode=%d, execution=%s", modeRequest.control_mode,
-             enable ? "enabled" : "released");
-    return true;
-  }
-
   bool humanoidControllerWheelWbc::enableLbArmQuickModeCallback(kuavo_msgs::changeLbQuickModeSrv::Request &req, 
                                                                 kuavo_msgs::changeLbQuickModeSrv::Response &res)
   {
     std::cout << "[ArmControl] 快速模式切换请求, 请求模式为: " << int(req.quickMode) << std::endl;
-    const bool armQuickRequested = req.quickMode == 2 || req.quickMode == 3;
-    bool daggerCandidateOnly = false;
-    if (armQuickRequested) {
-      // Read at the execution request: VR may start after the controller, and
-      // candidate-only defaults must not change ordinary VR/run quick mode.
-      controllerNh_.param("/quest3/dagger_candidate_only", daggerCandidateOnly, false);
-    }
-    if ((armQuickRequested && daggerCandidateOnly) ||
-        (!armQuickRequested && daggerArmQuickModeActive_)) {
-      // Always honor an upper-arm quick-mode shutdown, even if a paused WBC
-      // rejects the accompanying mode release. Keep ownership for a retry.
-      if (!armQuickRequested) quickMode_ = req.quickMode;
-      if (!configureDaggerArmQuickMode(armQuickRequested, res.message)) {
-        res.success = false;
-        return true;
-      }
-    }
     quickMode_ = req.quickMode;
     res.success = true;
     res.message = "success change quick ctrl mode to " + std::to_string(req.quickMode);
@@ -3796,29 +2817,6 @@ namespace humanoidController_wheel_wbc
     {
       base_emergency_triggered_.store(false);
     }
-
-    if(msg->cmd_vel_effective != baseCmdVelStatus_)   // 仅当命令生效时才更新状态
-    {
-      ROS_INFO_STREAM("[baseCmdVelStatusCallback] baseCmdVelStatus:  [ " << (msg->cmd_vel_effective ? "true" : "false") << " ]");
-      baseCmdVelStatus_ = msg->cmd_vel_effective;
-    }
-  }
-
-  void humanoidControllerWheelWbc::chassisTakeoverStateCallback(const kuavo_msgs::ChassisTakeoverState::ConstPtr& msg)
-  {
-    const bool takeover = (msg->state == kuavo_msgs::ChassisTakeoverState::STATE_TAKEOVER);
-    const bool prev = chassis_takeover_.exchange(takeover, std::memory_order_acq_rel);
-    if (prev == takeover) return;
-
-    if (takeover)
-    {
-      ROS_WARN_STREAM("[chassis_takeover] 底盘进入接管(source=" << static_cast<int>(msg->source)
-                      << "), WBC 停止向底盘发送速度指令");
-    }
-    else
-    {
-      ROS_INFO_STREAM("[chassis_takeover] 底盘退出接管, WBC 恢复向底盘发送速度指令");
-    }
   }
 
   void humanoidControllerWheelWbc::publishStopRobot()
@@ -3834,314 +2832,5 @@ namespace humanoidController_wheel_wbc
     ROS_ERROR("[humanoidControllerWheelWbc] stop_robot messages published");
   }
 
-  bool humanoidControllerWheelWbc::guardOdomAndHold(const ros::Time& time, bool sensor_ok,
-                                                    const SensorData& sensorData, vector6_t& odom_out)
-  {
-    if (odom_fault_latched_)
-    {
-      publishOdomFaultHold(time, sensor_ok, sensorData);
-      return true;
-    }
-
-    vector6_t odom = vector6_t::Zero();
-    ros::Time stamp;
-    double steady_age_sec = 1.0e9;
-    const bool seen = control_data_manager_->getLatestOdom(odom, stamp, steady_age_sec);
-
-    uint32_t code = 0;
-    std::string detail;
-    bool accepted = false;
-    if (assessOdomSample(seen, odom, stamp, steady_age_sec, code, detail, accepted))
-    {
-      latchOdomFault(code, detail);
-      publishOdomFaultHold(time, sensor_ok, sensorData);
-      if (enable_mpc_ && mrtRosInterface_ && !odom_mpc_paused_)
-      {
-        mrtRosInterface_->pauseResumeMpcNode(true);
-        odom_mpc_paused_ = true;
-      }
-      return true;
-    }
-
-    if (!accepted)
-    {
-      ROS_WARN_THROTTLE(1.0, "[odom_guard] 尚无可用里程计，本拍不送入 MPC");
-      odom_out.setZero();
-      return false;
-    }
-
-    odom_out = odom;
-    return false;
-  }
-
-  bool humanoidControllerWheelWbc::assessOdomSample(bool seen, const vector6_t& odom, const ros::Time& stamp,
-                                                    double steady_age_sec, uint32_t& code, std::string& detail,
-                                                    bool& accepted)
-  {
-    accepted = false;
-    std::ostringstream oss;
-    const bool fresh = seen && steady_age_sec <= odom_guard_timeout_sec_;
-    // 还没有一帧合格里程计时，断流只跳过本拍，避免启动阶段把 MPC 永久锁死。
-    if (!odom_guard_has_baseline_ && !fresh)
-    {
-      return false;
-    }
-
-    if (!fresh)
-    {
-      code = 31001;
-      oss << "断流 age=" << std::fixed << std::setprecision(3) << steady_age_sec << "s";
-      detail = oss.str();
-      return true;
-    }
-
-    if (!odom.allFinite())
-    {
-      code = 31003;
-      detail = "里程计含 NaN/Inf";
-      return true;
-    }
-
-    const double linear_speed = std::hypot(odom[3], odom[4]);
-    if (linear_speed > odom_guard_max_sample_linear_speed_ ||
-        std::abs(odom[5]) > odom_guard_max_sample_yaw_rate_)
-    {
-      code = 31002;
-      oss << "速度突变 vxy=" << linear_speed << " wz=" << odom[5];
-      detail = oss.str();
-      return true;
-    }
-
-    const auto now_steady = std::chrono::steady_clock::now();
-    if (!odom_guard_has_baseline_)
-    {
-      odom_guard_last_ = odom;
-      odom_guard_last_stamp_ = stamp;
-      odom_guard_last_steady_ = now_steady;
-      odom_guard_has_baseline_ = true;
-      accepted = true;
-      return false;
-    }
-
-    double sample_dt = std::chrono::duration<double>(now_steady - odom_guard_last_steady_).count();
-    if (!stamp.isZero() && !odom_guard_last_stamp_.isZero())
-    {
-      const double stamp_dt = (stamp - odom_guard_last_stamp_).toSec();
-      if (stamp_dt < -odom_guard_stamp_backward_sec_ || stamp_dt > odom_guard_stamp_forward_sec_)
-      {
-        code = 31004;
-        oss << "时间戳跳变 dt=" << stamp_dt << "s";
-        detail = oss.str();
-        return true;
-      }
-      // 同一帧被 500Hz 重复读到，或轻微乱序时，不要用 2ms 轮询间隔把正常位移折成超速。
-      sample_dt = stamp_dt > 1e-4 ? stamp_dt : std::max(sample_dt, 0.02);
-    }
-
-    const double trusted_dt = std::min(std::max(sample_dt, 0.0), odom_guard_trusted_dt_sec_);
-    const double pos_limit = std::max(odom_guard_min_pos_jump_m_,
-                                       odom_guard_speed_margin_ * odom_guard_max_linear_speed_ * trusted_dt);
-    const double yaw_limit = std::max(odom_guard_min_yaw_jump_rad_,
-                                       odom_guard_speed_margin_ * odom_guard_max_yaw_rate_ * trusted_dt);
-    const double dx = odom[0] - odom_guard_last_[0];
-    const double dy = odom[1] - odom_guard_last_[1];
-    const double dist = std::hypot(dx, dy);
-    const double dyaw = std::abs(angles::shortest_angular_distance(odom_guard_last_[2], odom[2]));
-    // 单拍位移低于绝对阈值时，仍用位移/时间戳间隔折算速度，抓住 10ms 内数厘米的跳变。
-    const bool implied_jump = sample_dt > 1e-3 &&
-                              (dist / sample_dt > odom_guard_max_sample_linear_speed_ ||
-                               dyaw / sample_dt > odom_guard_max_sample_yaw_rate_);
-    if (dist > pos_limit || dyaw > yaw_limit || implied_jump)
-    {
-      code = 31002;
-      oss << std::fixed << std::setprecision(3)
-          << "位姿突变 dist=" << dist << "m dyaw=" << dyaw
-          << "rad limit=" << pos_limit << "/" << yaw_limit
-          << " dt=" << sample_dt;
-      detail = oss.str();
-      return true;
-    }
-
-    odom_guard_last_ = odom;
-    odom_guard_last_stamp_ = stamp;
-    odom_guard_last_steady_ = now_steady;
-    accepted = true;
-    return false;
-  }
-
-  void humanoidControllerWheelWbc::latchOdomFault(uint32_t code, const std::string& detail)
-  {
-    odom_fault_latched_ = true;
-    odom_fault_code_ = code;
-    odom_fault_detail_ = detail;
-    mpc_policy_gate_open_.store(false);
-
-    // setParam 要等 ROS master 应答。故障首拍不能被这次通信挡住，镜像参数放到后台写。
-    ros::NodeHandle param_nh = controllerNh_;
-    const int code_param = static_cast<int>(code);
-    std::thread([param_nh, code_param]() mutable {
-      param_nh.setParam("/humanoid_wheel/error_code", code_param);
-    }).detach();
-
-    ROS_ERROR("[odom_guard] 里程计异常，停止 MPC 解算，机器人保持当前指令。error_code=%u %s",
-              code, detail.c_str());
-  }
-
-  bool humanoidControllerWheelWbc::buildHoldJointCmdFromSensor(const ros::Time& time, const SensorData& sensorData,
-                                                               kuavo_msgs::jointCmd& cmd) const
-  {
-    const int n = static_cast<int>(lowJointNum_ + armNum_ + headNum_);
-    if (n <= 0 || sensorData.jointPos_.size() < n)
-    {
-      return false;
-    }
-    const auto& max_current = kuavo_settings_.hardware_settings.max_current;
-    cmd = kuavo_msgs::jointCmd();
-    cmd.header.stamp = time;
-    cmd.joint_q.reserve(n);
-    cmd.joint_v.reserve(n);
-    cmd.tau.reserve(n);
-    cmd.tau_ratio.reserve(n);
-    cmd.tau_max.reserve(n);
-    cmd.control_modes.reserve(n);
-    cmd.joint_kp.reserve(n);
-    cmd.joint_kd.reserve(n);
-    for (int i = 0; i < n; ++i)
-    {
-      cmd.joint_q.push_back(sensorData.jointPos_[i]);
-      cmd.joint_v.push_back(0.0);
-      cmd.tau.push_back(0.0);
-      cmd.tau_ratio.push_back(1.0);
-      cmd.tau_max.push_back(i < static_cast<int>(max_current.size()) ? max_current[i] : 0.0);
-      cmd.control_modes.push_back(2);
-      cmd.joint_kp.push_back(0.0);
-      cmd.joint_kd.push_back(0.0);
-    }
-    return true;
-  }
-
-  void humanoidControllerWheelWbc::publishOdomFaultHold(const ros::Time& time, bool sensor_ok,
-                                                        const SensorData& sensorData)
-  {
-    if (!has_published_joint_cmd_ && sensor_ok)
-    {
-      kuavo_msgs::jointCmd hold_cmd;
-      if (buildHoldJointCmdFromSensor(time, sensorData, hold_cmd))
-      {
-        last_published_joint_cmd_ = hold_cmd;
-        has_published_joint_cmd_ = true;
-      }
-    }
-
-    if (has_published_joint_cmd_)
-    {
-      kuavo_msgs::jointCmd hold_cmd = last_published_joint_cmd_;
-      hold_cmd.header.stamp = time;
-      std::fill(hold_cmd.joint_v.begin(), hold_cmd.joint_v.end(), 0.0);
-      std::fill(hold_cmd.tau.begin(), hold_cmd.tau.end(), 0.0);
-      replaceDefaultEcMotorPdoGait(hold_cmd);
-      jointCmdPub_.publish(hold_cmd);
-      control_data_manager_->publishJointCmdToShm(hold_cmd);
-      last_published_joint_cmd_ = hold_cmd;
-    }
-    else
-    {
-      ROS_ERROR_THROTTLE(1.0, "[odom_guard] 没有可保持的关节指令");
-    }
-
-    const auto now_steady = std::chrono::steady_clock::now();
-    const double zero_period = 1.0 / std::max(1.0, base_cmd_vel_publish_rate_);
-    const bool due = !odom_fault_zero_vel_sent_ ||
-                     std::chrono::duration<double>(now_steady - odom_fault_zero_vel_steady_).count() >= zero_period;
-    if (due)
-    {
-      cmdVelPub_.publish(geometry_msgs::Twist());
-      odom_fault_zero_vel_steady_ = now_steady;
-      odom_fault_zero_vel_sent_ = true;
-      last_cmd_vel_pub_time_ = time;
-    }
-
-    std_msgs::UInt32 code_msg;
-    code_msg.data = odom_fault_code_;
-    odomFaultCodePub_.publish(code_msg);
-    std_msgs::String text_msg;
-    text_msg.data = odom_fault_detail_;
-    odomFaultMsgPub_.publish(text_msg);
-    if (ros_logger_)
-    {
-      ros_logger_->publishValue("/monitor/wheel/odom_fault_code", static_cast<double>(odom_fault_code_));
-    }
-
-    if (!odom_fault_announced_)
-    {
-      odom_fault_announced_ = true;
-    }
-    else
-    {
-      ROS_ERROR_THROTTLE(1.0, "[odom_guard] MPC 已停止，机器人保持。error_code=%u %s",
-                         odom_fault_code_, odom_fault_detail_.c_str());
-    }
-  }
-
-  namespace
-  {
-    std::string captureCommand(const char* cmd)
-    {
-      std::string output;
-      FILE* pipe = popen(cmd, "r");
-      if (pipe == nullptr)
-      {
-        return output;
-      }
-      char buf[256];
-      while (fgets(buf, sizeof(buf), pipe) != nullptr)
-      {
-        output += buf;
-      }
-      pclose(pipe);
-      return output;
-    }
-
-    std::string trimCopy(std::string text)
-    {
-      const auto not_space = [](unsigned char ch) { return std::isspace(ch) == 0; };
-      text.erase(text.begin(), std::find_if(text.begin(), text.end(), not_space));
-      text.erase(std::find_if(text.rbegin(), text.rend(), not_space).base(), text.end());
-      return text;
-    }
-  }
-
-  void humanoidControllerWheelWbc::warnIfHostNtpService()
-  {
-    // 只查控制器所在主机。底盘时钟跟随这台机器时，NTP 阶跃会先打到 robot_localization。
-    const char* cmd =
-        "timeout 2 bash -c '"
-        "timedatectl show -p NTP --value 2>/dev/null; echo ---; "
-        "for u in systemd-timesyncd.service chrony.service chronyd.service ntp.service ntpd.service; do "
-        "systemctl is-active --quiet \"$u\" && echo \"$u\"; "
-        "done'";
-    const std::string report = captureCommand(cmd);
-    const auto sep = report.find("---");
-    const std::string ntp = trimCopy(sep == std::string::npos ? report : report.substr(0, sep));
-    std::string units = trimCopy(sep == std::string::npos ? std::string() : report.substr(sep + 3));
-    std::replace(units.begin(), units.end(), '\n', ' ');
-    units = trimCopy(units);
-
-    if (ntp == "yes")
-    {
-      ROS_WARN("[ntp] 控制器所在主机的 NTP 服务已开启（timedatectl NTP=yes%s%s）。"
-               "底盘时间跟随机器人时，联网对时会让系统时间阶跃，robot_localization 里程计发散，"
-               "MPC 基座代价淹没手臂跟踪。请关闭 NTP，见 humanoid_controllers/docs/关闭NTP服务说明.md",
-               units.empty() ? "" : "，正在运行: ",
-               units.empty() ? "" : units.c_str());
-      return;
-    }
-    if (ntp == "no")
-    {
-      ROS_INFO("[ntp] 控制器所在主机的 NTP 服务未开启（timedatectl NTP=no）");
-      return;
-    }
-    ROS_WARN("[ntp] 无法确认 NTP 服务状态（timedatectl 无有效输出）。请在机器人上执行 timedatectl 查看 NTP service");
-  }
-
 } // namespace humanoidController_wheel_wbc
+

@@ -1,2 +1,0 @@
-string session_id
-robotHandPosition command

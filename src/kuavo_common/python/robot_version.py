@@ -9,7 +9,6 @@
 - STRING: PPPPMMMMN  Patch 为 0 时，不显示 Patch 部分, 比如 M(4), N(5),P(0) 表示为 45 而非 000000045 (0000,0004,5)
 """
 
-# 同步维护: SDK 内嵌副本 src/kuavo_humanoid_sdk/kuavo_humanoid_sdk/common/robot_version.py 需同步更新
 import warnings
 
 
@@ -232,22 +231,6 @@ def _coerce_robot_version(version):
     return RobotVersion.create(version_number)
 
 
-# 410062/410063 的 PPPPMMMMN 把 patch=4 进位后 major 变成 1006，
-# start_with(major=6) 为假，但它们仍是 kuavo5w（黑漫 SG100 V4 轮臂）。
-# 与 MobileManipulatorJoyCommandNode.cpp 的 is_wheel_ 保持一致。
-WHEEL_ARM_VERSIONS_BEYOND_MAJOR = (410062, 410063)
-
-
-def is_wheel_arm_version(version) -> bool:
-    """major==6 的轮臂，以及编码后 major 不再是 6 的轮臂版本。"""
-    robot_version = _coerce_robot_version(version)
-    if robot_version is None:
-        return False
-    if robot_version.start_with(major=6):
-        return True
-    return robot_version.version_number() in WHEEL_ARM_VERSIONS_BEYOND_MAJOR
-
-
 def is_tact_robot_type_compatible(tact_robot_type, current_robot_version) -> bool:
     """判断 .tact 文件 robotType 是否兼容当前机器人版本。"""
     tact_version = _coerce_robot_version(tact_robot_type)
@@ -255,11 +238,9 @@ def is_tact_robot_type_compatible(tact_robot_type, current_robot_version) -> boo
     if tact_version is None or robot_version is None:
         return False
 
-    # SG100 V4 IDs retain the wheel-arm action layout of 62/63.
-    wheel_v4 = (410062, 410063)
-    tact_major = 6 if tact_version.version_number() in wheel_v4 else tact_version.major()
+    tact_major = tact_version.major()
     tact_minor = tact_version.minor()
-    robot_major = 6 if robot_version.version_number() in wheel_v4 else robot_version.major()
+    robot_major = robot_version.major()
     robot_minor = robot_version.minor()
 
     # 4.1/4.2 结构差异较大，只允许同小版本动作互通。
@@ -302,33 +283,9 @@ VERSION_REGISTRY = {
     "49.1": {"internal": 100049, "series": "kuavo4",  "desc": "展厅版"},
     "52":   {"internal": 52,     "series": "kuavo5",  "desc": "普通kuavo5"},
     "53":   {"internal": 53,     "series": "kuavo5",  "desc": "手臂pitch电机改ruiwo"},
-    "53.2": {"internal": 200053, "series": "kuavo5",  "desc": "53 二指夹爪双足版"},
-    "53.3": {"internal": 300053, "series": "kuavo5",  "desc": "53 强脑手双足版"},
-    "53.4": {"internal": 400053, "series": "kuavo5",  "desc": "53 黑漫(heiman)灵巧手双足版"},
-    "53.5": {"internal": 500053, "series": "kuavo5",  "desc": "53 O6灵巧手双足版"},
     "55":   {"internal": 55,     "series": "kuavo5",  "desc": "手臂部分电机改ruiwoPA4310"},
-    "57":   {"internal": 57,     "series": "kuavo5",  "desc": "55基础上2/8/13关节使用单圈编码器"},
-    "55.2": {"internal": 200055, "series": "kuavo5",  "desc": "55 二指夹爪双足版"},
-    "55.3": {"internal": 300055, "series": "kuavo5",  "desc": "55 强脑手双足版"},
-    "55.5": {"internal": 500055, "series": "kuavo5",  "desc": "55 O6灵巧手双足版"},
     "60":   {"internal": 60,     "series": "kuavo5w", "desc": "悟时底盘轮臂"},
     "61":   {"internal": 61,     "series": "kuavo5w", "desc": "玖物底盘轮臂"},
-    "62":   {"internal": 62,     "series": "kuavo5w", "desc": "62夹爪轮臂"},
-    "63":   {"internal": 63,     "series": "kuavo5w", "desc": "63轮臂版本"},
-    "62.2": {"internal": 200062, "series": "kuavo5w", "desc": "62夹爪轮臂(v2)"},
-    "62.3": {"internal": 300062, "series": "kuavo5w", "desc": "62夹爪轮臂(v3)"},
-    "55.4":  {"internal": 400055, "series": "kuavo5",  "desc": "55 黑漫(heiman)灵巧手双足版"},
-    "62.4":  {"internal": 400062, "series": "kuavo5w", "desc": "62 黑漫(heiman)灵巧手轮臂"},
-    "63.2": {"internal": 200063, "series": "kuavo5w", "desc": "63夹爪轮臂(v2)"},
-    "63.3":  {"internal": 300063, "series": "kuavo5w", "desc": "63 强脑手轮臂(v3)"},
-    "63.4":  {"internal": 400063, "series": "kuavo5w", "desc": "63 黑漫(heiman)灵巧手轮臂"},
-    "410062": {"internal": 410062, "series": "kuavo5w", "desc": "62 黑漫 SG100 V4 轮臂"},
-    "410063": {"internal": 410063, "series": "kuavo5w", "desc": "63 黑漫 SG100 V4 轮臂"},
-    "62.5":  {"internal": 500062, "series": "kuavo5w", "desc": "62 O6灵巧手轮臂"},
-    "62.6":  {"internal": 600062, "series": "kuavo5w", "desc": "62 工业二指夹爪轮臂"},
-    "62.7":  {"internal": 210062, "series": "kuavo5w", "desc": "62 二指夹爪轮臂(210062)"},
-    "62.8":  {"internal": 310062, "series": "kuavo5w", "desc": "62 强脑手轮臂(310062)"},
-    "63.5":  {"internal": 500063, "series": "kuavo5w", "desc": "63 O6灵巧手轮臂"},
     "13":   {"internal": 13,     "series": "roban",   "desc": "roban2.0版本"},
     "14":   {"internal": 14,     "series": "roban",   "desc": "roban2.1版本"},
     "15":   {"internal": 15,     "series": "roban",   "desc": "roban2.2版本"},
@@ -355,3 +312,4 @@ def get_version_series(version_str):
     """获取版本所属的资源系列 (kuavo4/kuavo5/kuavo5w/roban)"""
     info = VERSION_REGISTRY.get(str(version_str))
     return info["series"] if info else "kuavo4"
+

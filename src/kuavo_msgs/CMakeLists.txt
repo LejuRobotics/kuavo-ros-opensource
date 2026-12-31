@@ -23,7 +23,7 @@ find_package(catkin REQUIRED COMPONENTS
 ## Uncomment this if the package has a setup.py. This macro ensures
 ## modules and global scripts declared therein get installed
 ## See http://ros.org/doc/api/catkin/html/user_guide/setup_dot_py.html
-catkin_python_setup()
+# catkin_python_setup()
 
 ################################################
 ## Declare ROS messages, services and actions ##
@@ -52,7 +52,6 @@ catkin_python_setup()
 ## Generate messages in the 'msg' folder
 add_message_files(
   FILES
-  VrHandCommand.msg
   imuData.msg
   jointData.msg
   FTsensorData.msg
@@ -65,8 +64,6 @@ add_message_files(
   robotHandPosition.msg
   picoPoseInfo.msg
   picoPoseInfoList.msg
-  xsensePoseInfo.msg
-  xsensePoseInfoList.msg
   gaitTimeName.msg
   JoySticks.msg
   armTargetPoses.msg
@@ -81,7 +78,6 @@ add_message_files(
   gestureInfo.msg
   gestureTask.msg
   lejuClawState.msg
-  lejuClawTarget.msg
   Metadata.msg
   switchGaitByName.msg
   lejuClawCommand.msg
@@ -104,17 +100,11 @@ add_message_files(
   robotArmQVVD.msg
   ikSolveError.msg
   handPose.msg
-  HandshakeTarget.msg
   armHandPose.msg
   twoArmHandPose.msg
   headBodyPose.msg
   ikSolveParam.msg
   twoArmHandPoseFree.msg
-  SG100HandCommand.msg
-  SG100HandState.msg
-  SG100HandFilteredCommand.msg
-  SG100Keypoint.msg
-  SG100Curve.msg
   twoArmHandPoseCmd.msg
   twoArmHandPoseCmdFree.msg
   armHandPoseFree.msg
@@ -148,8 +138,6 @@ add_message_files(
   FaceBoundingBox.msg
   AudioPlaybackStatus.msg
 
-  picoPoseRetarget.msg
-  xsensePoseRetarget.msg
   mpc_target_trajectories.msg
   mpc_state.msg
   mpc_input.msg
@@ -159,11 +147,6 @@ add_message_files(
   VMPTrajectoryState.msg
   DanceTrajectoryState.msg
 
-  # kuavo_mocap_gmr messages
-  RigidBodyFrame.msg
-  SkeletonFrame.msg
-  RigidBodyDescription.msg
-  MocapPoseRetarget.msg
   # Battery info
   BatteryInfo.msg
   ControllerSwitchEvent.msg
@@ -178,16 +161,11 @@ add_message_files(
   timedPoint.msg
   lbTimedOfflineTraj.msg
   Float32MultiArrayStamped.msg
-
-  # 底盘接管状态 /odom/chassis_takeover_state
-  ChassisTakeoverState.msg
 )
 
 ## Generate services in the 'srv' folder
 add_service_files(
   FILES
-  SetVrHandSession.srv
-  CloseVrHandSession.srv
   jointMoveTo.srv
   setHwIntialState.srv
   changeArmCtrlMode.srv
@@ -203,7 +181,6 @@ add_service_files(
   gestureList.srv
   gestureExecuteState.srv
   controlLejuClaw.srv
-  lejuClawRecovery.srv
   setTagId.srv
   footPoseTargetTrajectoriesSrv.srv
   footPose6DTargetTrajectoriesSrv.srv
@@ -263,9 +240,6 @@ add_service_files(
 
   # Battery service
   GetBatteryInfo.srv
-  RelaySelectChannel.srv
-  # Power board status service (0x01 系统状态读取)
-  GetPowerBoardStatus.srv
 
 
   # Lb obs update mode
@@ -295,14 +269,6 @@ add_service_files(
 
   # Transport mode
   TransportModeCommand.srv
-
-  # SG100 heiman 手势管理（增删改查 + 切换）
-  SG100GetGestures.srv
-  SG100AddGestures.srv
-  SG100DeleteGesture.srv
-  SG100UpdateGesture.srv
-  SG100SwitchGesture.srv
-  SG100StepGesture.srv
 )
 
 ## Generate actions in the 'action' folder
@@ -351,7 +317,7 @@ generate_messages(
 ## CATKIN_DEPENDS: catkin_packages dependent projects also need
 ## DEPENDS: system dependencies of this project that dependent projects also need
 catkin_package(
-  INCLUDE_DIRS include
+# #  INCLUDE_DIRS include
 #  LIBRARIES kuavo_msgs
  CATKIN_DEPENDS message_generation message_runtime 
 # #  DEPENDS system_lib
@@ -427,9 +393,11 @@ include_directories(
 # )
 
 ## Mark cpp header files for installation
-install(DIRECTORY include/${PROJECT_NAME}/
-  DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
-)
+# install(DIRECTORY include/${PROJECT_NAME}/
+#   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
+#   FILES_MATCHING PATTERN "*.h"
+#   PATTERN ".svn" EXCLUDE
+# )
 
 ## Mark other files for installation (e.g. launch and bag files, etc.)
 # install(FILES

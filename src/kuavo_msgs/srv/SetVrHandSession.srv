@@ -1,5 +1,0 @@
-string session_id
-bool enabled
----
-bool success
-string message

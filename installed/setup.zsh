@@ -1,7 +1,8 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
+# generated from catkin/cmake/templates/setup.zsh.in
+
 CATKIN_SHELL=zsh
-export _KUAVO_MULTIARCH_ROOT="$(cd "$(dirname "${(%):-%x}")" && pwd)"
-emulate sh
-# shellcheck disable=SC1091
-source "${_KUAVO_MULTIARCH_ROOT}/setup.sh"
-emulate zsh
+
+# source setup.sh from same directory as this file
+_CATKIN_SETUP_DIR=$(builtin cd -q "`dirname "$0"`" > /dev/null && pwd)
+emulate -R zsh -c 'source "$_CATKIN_SETUP_DIR/setup.sh"'

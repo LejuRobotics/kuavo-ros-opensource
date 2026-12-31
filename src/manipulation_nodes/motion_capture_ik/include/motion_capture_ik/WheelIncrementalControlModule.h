@@ -1,7 +1,5 @@
 #pragma once
 
-#include "motion_capture_ik/BoundedHandQuaternion.h"
-
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
 #include <memory>
@@ -175,58 +173,35 @@ class WheelIncrementalPoseResult {
   }
 
  public:
-  std::pair<Eigen::Quaterniond, Eigen::Quaterniond> getLatestRobotLeftHandQuatInc(
-      bool smoothRotation = true, bool clipAroundMeasured = true) const {
+  std::pair<Eigen::Quaterniond, Eigen::Quaterniond> getLatestRobotLeftHandQuatInc(bool smoothRotation = true) const {
     (void)smoothRotation;
-    if (!clipAroundMeasured) {
-      return std::make_pair(robotLeftHandQuatTarget_.normalized(), leftHandDeltaQuatLast_);
-    }
-    return std::make_pair(limitIncrementalTargetQuatSafe(robotLeftHandQuatTarget_,
-                                                         robotLeftHandQuatMeasEERealTime_,
-                                                         zyxLimitsFinal_),
-                          leftHandDeltaQuatLast_);
+
+    Eigen::Quaterniond qRobotTarget = robotLeftHandQuatTarget_;
+
+    qRobotTarget = robotLeftHandQuatMeasEERealTime_.conjugate() * qRobotTarget;
+    qRobotTarget = robotLeftHandQuatMeasEERealTime_ * limitQuaternionAngleEulerZYX(qRobotTarget, zyxLimitsFinal_);
+
+    return std::make_pair(qRobotTarget, leftHandDeltaQuatLast_);
   }
 
-  std::pair<Eigen::Quaterniond, Eigen::Quaterniond> getLatestRobotRightHandQuatInc(
-      bool smoothRotation = true, bool clipAroundMeasured = true) const {
-    (void)smoothRotation;
-    if (!clipAroundMeasured) {
-      return std::make_pair(robotRightHandQuatTarget_.normalized(), rightHandDeltaQuatLast_);
-    }
-    return std::make_pair(limitIncrementalTargetQuatSafe(robotRightHandQuatTarget_,
-                                                         robotRightHandQuatMeasEERealTime_,
-                                                         zyxLimitsFinal_),
-                          rightHandDeltaQuatLast_);
-  }
+  std::pair<Eigen::Quaterniond, Eigen::Quaterniond> getLatestRobotRightHandQuatInc(bool smoothRotation = true) const {
+    Eigen::Quaterniond qRobotTarget = robotRightHandQuatTarget_;
 
-  // Clip a chest-remapped command around the current measured EE.  Used after
-  // followChest so waist yaw is not inside the Euler relative pose.
-  Eigen::Quaterniond clipHandQuatAroundMeasuredEE(bool leftArm, const Eigen::Quaterniond& qCmd) const {
-    const Eigen::Quaterniond& qMeas =
-        leftArm ? robotLeftHandQuatMeasEERealTime_ : robotRightHandQuatMeasEERealTime_;
-    return limitIncrementalTargetQuatSafe(qCmd, qMeas, zyxLimitsFinal_);
-  }
+    qRobotTarget = robotRightHandQuatMeasEERealTime_.conjugate() * qRobotTarget;
+    // Keep symmetric with left hand in python-incremental mode:
+    // clip relative rotation in end-effector frame with the same limits to avoid right-hand under-tracking.
+    qRobotTarget = robotRightHandQuatMeasEERealTime_ * limitQuaternionAngleEulerZYX(qRobotTarget, zyxLimitsFinal_);
 
-  Eigen::Quaterniond boundIncrementalHandQuat(bool leftArm, const Eigen::Quaterniond& qCmd) const {
-    return boundHandQuaternion(qCmd, measuredHandQuat(leftArm), incrementalQuatRadius());
-  }
-  Eigen::Quaterniond measuredHandQuat(bool leftArm) const {
-    return leftArm ? robotLeftHandQuatMeasEERealTime_ : robotRightHandQuatMeasEERealTime_;
-  }
-  double incrementalQuatRadius() const {
-    // Below pi/2, each principal ZYX component is bounded by the rotation
-    // angle. This ball is conservatively inside the configured Euler box.
-    return std::max(0.0, std::min(zyxLimitsFinal_.minCoeff(), M_PI / 2.0 - 1e-6));
+    return std::make_pair(qRobotTarget, rightHandDeltaQuatLast_);
   }
 
   std::tuple<Eigen::Quaterniond, Eigen::Quaterniond, Eigen::Vector3d, Eigen::Vector3d> getLatestIncrementalHandPose(
       bool incrementalPos = true,
       bool incrementalQuat = false,
-      bool smoothRotation = true,
-      bool clipAroundMeasured = true) const {
+      bool smoothRotation = true) const {
     if (incrementalQuat) {
-      return std::make_tuple(getLatestRobotLeftHandQuatInc(smoothRotation, clipAroundMeasured).first,
-                             getLatestRobotRightHandQuatInc(smoothRotation, clipAroundMeasured).first,
+      return std::make_tuple(getLatestRobotLeftHandQuatInc(smoothRotation).first,
+                             getLatestRobotRightHandQuatInc(smoothRotation).first,
                              getLatestRobotLeftHandPos(),
                              getLatestRobotRightHandPos());
     } else {
@@ -314,10 +289,11 @@ struct HandStatus {
     double normError = (currentPosition - lastPosition).norm();
     lastMovementDistance = normError;  // 保存移动距离，供外部使用
 
+    // 更新上一帧位置
+    lastPosition = currentPosition;
+
     // 检查是否超过阈值
     if (normError > threshold) {
-      // 更新上一帧位置
-      lastPosition = currentPosition;
       moving = true;
       return true;
     }

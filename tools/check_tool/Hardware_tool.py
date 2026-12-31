@@ -18,7 +18,6 @@ import random
 import string
 import pwd
 import grp
-import getpass
 
 if sys.version_info[0] == 2:
     print("你正在使用 Python 2.x , 请更换运行指令为：$ sudo python3 tools/check_tool/Hardware_tool.py ")
@@ -26,13 +25,6 @@ if sys.version_info[0] == 2:
 
 
 folder_path = os.path.dirname(os.path.abspath(__file__))    # check_tool/
-
-CURRENT_USER = os.getenv("SUDO_USER") or getpass.getuser()
-try:
-    USER_HOME = pwd.getpwnam(CURRENT_USER).pw_dir
-except KeyError:
-    USER_HOME = os.path.expanduser('~{}'.format(CURRENT_USER))
-LAB_CONFIG_DIR = os.path.join(USER_HOME, '.config', 'lejuconfig')
 
 # 导入 robot_version 模块
 robot_version_path = os.path.join(os.path.dirname(os.path.dirname(folder_path)), 'src/kuavo_common/python')
@@ -43,7 +35,7 @@ except ImportError:
     RobotVersion = None
     # 只在需要时打印警告，避免在导入时就打印
 
-sys.path.append(os.path.join(USER_HOME, '.local/lib/python3.8/site-packages/'))
+sys.path.append('/home/lab/.local/lib/python3.8/site-packages/')
 sys.path.append(os.path.join(folder_path,"Ruierman"))
 
 import yaml
@@ -84,7 +76,8 @@ class bcolors:
 
 def get_robot_version():
     # 获取用户的主目录
-    bashrc_path = os.path.join(USER_HOME, '.bashrc')
+    home_dir = os.path.expanduser('/home/lab/')
+    bashrc_path = os.path.join(home_dir, '.bashrc')
 
     # 初始化变量
     robot_version = None
@@ -167,7 +160,8 @@ def usb_port():
 
 def imu_software():
     # 定义要运行的命令
-    command = os.path.join(USER_HOME, "mtmanager/linux-x64/bin/mtmanager")
+    command = "/home/lab/mtmanager/linux-x64/bin/mtmanager" 
+
     # 使用 subprocess.run() 运行命令
     subprocess.run(command, shell=True)
 
@@ -230,10 +224,10 @@ def leju_claw_test():
     """
     主菜单使用的简单测试函数
     """
-    uid = pwd.getpwnam(CURRENT_USER).pw_uid
-    gid = grp.getgrnam(CURRENT_USER).gr_gid
+    uid = pwd.getpwnam('lab').pw_uid
+    gid = grp.getgrnam('lab').gr_gid
     source_file = folder_path + '/config.yaml'
-    target_file = os.path.join(LAB_CONFIG_DIR, 'config.yaml')
+    target_file = '/home/lab/.config/lejuconfig/config.yaml'
     if not os.path.exists(source_file):
         print("kuavo_opensource 手臂电机 config.yaml 文件丢失")
     elif not os.path.exists(target_file):
@@ -295,10 +289,10 @@ def leju_claw_test_with_menu():
     """
     开发者工具菜单使用的带子菜单的测试函数
     """
-    uid = pwd.getpwnam(CURRENT_USER).pw_uid
-    gid = grp.getgrnam(CURRENT_USER).gr_gid
+    uid = pwd.getpwnam('lab').pw_uid
+    gid = grp.getgrnam('lab').gr_gid
     source_file = folder_path + '/config.yaml'
-    target_file = os.path.join(LAB_CONFIG_DIR, 'config.yaml')
+    target_file = '/home/lab/.config/lejuconfig/config.yaml'
     if not os.path.exists(source_file):
         print("kuavo_opensource 手臂电机 config.yaml 文件丢失")
     elif not os.path.exists(target_file):
@@ -452,8 +446,8 @@ def leju_claw_send_position():
 
 def dxl_zero():
     # 定义要运行的命令
-    if(folder_path.startswith(os.path.join(USER_HOME, "kuavo_opensource/"))):
-        command = "sudo bash " + os.path.join(USER_HOME, "kuavo_opensource/bin/start_tools.sh") + " " + os.path.join(USER_HOME, "kuavo_opensource/bin/dynamixel_calibrate_servos") + "  --record"
+    if(folder_path.startswith("/home/lab/kuavo_opensource/")):
+        command = "sudo bash /home/lab/kuavo_opensource/bin/start_tools.sh /home/lab/kuavo_opensource/bin/dynamixel_calibrate_servos  --record"
     else:
         command =  folder_path +"/../../build/lib/DynamixelSDK/dynamixel_calibrate_servos --record" 
 
@@ -522,7 +516,7 @@ def elmo_position_read():
     almoZR_path = folder_path + "/elmoZeroRead.py"
     print("1.复制运行该行命令修改内容进行零点数据转换：code " + almoZR_path)
     print("2.复制运行指令，将运行结果复制粘贴到零点文件中保存：python3 " + almoZR_path)
-    print("3.复制运行该行命令打开零点文件进行修改：code " + os.path.join(LAB_CONFIG_DIR, "offset.csv"))
+    print("3.复制运行该行命令打开零点文件进行修改：code /home/lab/.config/lejuconfig/offset.csv")
 
 def claw_usb(choice):
 
@@ -1099,7 +1093,7 @@ def isolate_cores():
     subprocess.run(command, shell=True)
 
 def license_sign():
-    FILE = os.path.join(LAB_CONFIG_DIR, "ec_master.key")
+    FILE = "/home/lab/.config/lejuconfig/ec_master.key"
     # 检查文件是否存在
     if os.path.exists(FILE):
         # 打开文件并读取内容
@@ -1177,7 +1171,7 @@ def reset_folder():
     }
 
     # 指定目标路径
-    target_path = USER_HOME + "/"
+    target_path = "/home/lab/"
 
     license_str = input("请谨慎，此操作将会删除文件和文件夹内容不可恢复！！！（回车继续）：")
 
@@ -1188,7 +1182,7 @@ def reset_folder():
     # 检查用户输入是否正确（区分大小写）
     if user_input == random_char:
         delete_except_preserved(target_path, preserve)
-        delete_except_preserved(os.path.join(USER_HOME, ".ssh/"), {})
+        delete_except_preserved("/home/lab/.ssh/", {})
         print("文件夹清除成功。")
     else:
         print("您输入的字符不符，请重试。")
@@ -1283,55 +1277,12 @@ def robot_login():
     
 
     # 定义要运行的命令
-    command = "bash "+ folder_path +"/report_robot_network_info_service/setup.sh"
+    command = "bash "+ folder_path +"/report_robot_network_info_service/setup.sh"  
 
     # 使用 subprocess.run() 运行命令
     subprocess.run(command, shell=True)
-
+    
     # sudo systemctl start report_robot_network_info.service
-
-def is_hotspot_installed():
-    """检测热点是否已安装（依据 dpkg 中 linux-wifi-hotspot 软件包状态）"""
-    try:
-        result = subprocess.run(
-            ["dpkg", "-s", "linux-wifi-hotspot"],
-            capture_output=True, text=True
-        )
-        # 仅在状态为 install ok installed 时判定为已安装
-        return result.returncode == 0 and "install ok installed" in result.stdout
-    except Exception as e:
-        print("Error checking hotspot install state: {}".format(e))
-        return False
-
-
-def hotspot_toggle():
-    """一键安装/卸载热点，按当前状态自动切换（已安装→卸载，未安装→安装）"""
-    hotspot_dir = os.path.normpath(os.path.join(folder_path, "..", "linux_wifi_hotspot"))
-    install_script = os.path.join(hotspot_dir, "kuavo_hotspot_install.sh")
-    uninstall_script = os.path.join(hotspot_dir, "uninstall.sh")
-
-    if is_hotspot_installed():
-        print(bcolors.OKGREEN + "检测到热点已安装，当前可执行【卸载】操作" + bcolors.ENDC)
-        print("提示：卸载后开机不再自动开启热点，如需恢复请重新安装")
-        if not os.path.exists(uninstall_script):
-            print(bcolors.FAIL + "错误：未找到卸载脚本: {}".format(uninstall_script) + bcolors.ENDC)
-            return
-        confirm = input("确定要卸载热点吗？(yes/no)：").strip().lower()
-        if confirm == "yes":
-            subprocess.run("sudo bash " + uninstall_script, shell=True)
-        else:
-            print("操作已取消")
-    else:
-        print(bcolors.OKCYAN + "检测到热点未安装，当前可执行【安装】操作" + bcolors.ENDC)
-        print("提示：安装过程需要联网下载依赖包，请保持网络畅通")
-        if not os.path.exists(install_script):
-            print(bcolors.FAIL + "错误：未找到安装脚本: {}".format(install_script) + bcolors.ENDC)
-            return
-        confirm = input("确定要安装热点吗？(yes/no)：").strip().lower()
-        if confirm == "yes":
-            subprocess.run("sudo bash " + install_script, shell=True)
-        else:
-            print("操作已取消")
 
 def get_git_info():
     """
@@ -1427,7 +1378,6 @@ def secondary_menu():
         print("p. 国产IMU测试")
         print("r. 隔离CPU核心 ")
         print("u. 配置robot上线提醒")
-        print("s. 一键安装/卸载WiFi热点")
         print("t. 恢复出厂文件夹")
         print("v. 执行CPU压力测试，检查散热")
 
@@ -1437,7 +1387,7 @@ def secondary_menu():
             break
         if option == "0":
             print(bcolors.HEADER + "###开始，打开零点文件###" + bcolors.ENDC)
-            print("复制运行该行命令打开：code " + os.path.join(LAB_CONFIG_DIR, "offset.csv"))
+            print("复制运行该行命令打开：code /home/lab/.config/lejuconfig/offset.csv")
             print(bcolors.HEADER + "###结束，打开零点文件###" + bcolors.ENDC)
             break
         elif option == "1":
@@ -1541,9 +1491,8 @@ def secondary_menu():
             if robot_version:
                 try:
                     version_num = int(robot_version)
-                    rv = RobotVersion.create(version_num)
 
-                    if version_num in (62, 63, 410062, 410063):
+                    if version_num == 62 or version_num == 63:
                         # 检查是开源仓库还是闭源仓库
                         # 开源仓库：installed/lib/hardware_node/hardware_plant_wheel_arm_test
                         # 闭源仓库：devel/lib/hardware_node/hardware_plant_wheel_arm_test
@@ -1595,22 +1544,28 @@ def secondary_menu():
                         else:
                             print(bcolors.WARNING + "无效输入，将执行默认的单关节测试" + bcolors.ENDC)
 
-                    elif (rv.start_with(1, 3) or rv.start_with(1, 4) or rv.start_with(1, 7)):
+                    elif 13 <= version_num <= 14:
                         kuavo_breakin_script = os.path.join(folder_path, "joint_breakin_ros", "src", "breakin_control", "scripts", "breakin_main_controller.py")
-                        script_description = f"roban磨线脚本 joint_breakin_ros/src/breakin_control/scripts/breakin_main_controller.py (版本 {robot_version})"
+                        script_description = f"roban2磨线脚本 joint_breakin_ros/src/breakin_control/scripts/breakin_main_controller.py (版本 {robot_version})"
 
-                    elif rv.start_with(4):
+                    elif version_num == 17:
+                        kuavo_breakin_script = os.path.join(folder_path, "joint_breakin_ros", "src", "breakin_control", "scripts", "breakin_main_controller.py")
+                        script_description = f"roban2磨线脚本 joint_breakin_ros/src/breakin_control/scripts/breakin_main_controller.py (版本 {robot_version})"
+
+                    elif version_num == 17:
+                        kuavo_breakin_script = os.path.join(folder_path, "joint_breakin_ros", "src", "breakin_control", "scripts", "breakin_main_controller.py")
+                        script_description = f"roban2磨线脚本 joint_breakin_ros/src/breakin_control/scripts/breakin_main_controller.py (版本 {robot_version})"
+
+                    elif 40 <= version_num <= 49:
                         kuavo_breakin_script = os.path.join(folder_path, "joint_breakin", "joint_breakin.py")
                         script_description = f"Kuavo4磨线脚本 joint_breakin/joint_breakin.py (版本 {robot_version})"
 
-                    elif (rv.start_with(5, 0) or rv.start_with(5, 1) or rv.start_with(5, 2)
-                          or rv.start_with(5, 3) or rv.start_with(5, 4) or rv.start_with(5, 5)
-                          or rv.start_with(5, 6) or rv.start_with(5, 7)):
+                    elif 50 <= version_num <= 56:
                         kuavo_breakin_script = os.path.join(folder_path, "joint_breakin_ros", "src", "breakin_control", "scripts", "breakin_main_controller.py")
                         script_description = f"Kuavo5磨线脚本 joint_breakin_ros/src/breakin_control/scripts/breakin_main_controller.py (版本 {robot_version})"
 
                     else:
-                        print(bcolors.WARNING + f"警告：版本 {robot_version} 不在支持的范围内（13-14、17、40-49、50-57、62-63），当前不支持自动选择磨线脚本" + bcolors.ENDC)
+                        print(bcolors.WARNING + f"警告：版本 {robot_version} 不在支持的范围内（13-14、17、40-49、50-56、62-63），当前不支持自动选择磨线脚本" + bcolors.ENDC)
                 except (ValueError, TypeError):
                     print(bcolors.WARNING + f"警告：无法解析版本号 {robot_version}，请检查 ~/.bashrc 中的 ROBOT_VERSION 设置" + bcolors.ENDC)
             else:
@@ -1621,7 +1576,7 @@ def secondary_menu():
                     print(bcolors.OKGREEN + f"\n使用{script_description}" + bcolors.ENDC)
                     
                     # 询问用户是否已校准零点并位于零点位置（仅单关节测试需要）
-                    if version_num is not None and (version_num in (62, 63, 410062, 410063)) and is_single_joint_test:
+                    if version_num is not None and (version_num == 62 or version_num == 63) and is_single_joint_test:
                         print(bcolors.FAIL + "\n⚠ 请确认轮臂机器人已校准零点，且当前位于零点位置" + bcolors.ENDC)
                         user_confirm = input("确认无误后按回车继续，或输入 'q' 取消: ").strip()
                         
@@ -1638,7 +1593,7 @@ def secondary_menu():
                     else:
                         # Python脚本：使用python3执行
                         # 对于整机磨线测试，需要先source devel/setup.bash
-                        if version_num is not None and (version_num in (62, 63, 410062, 410063)) and "cmd_arm_leg_joint_test.py" in kuavo_breakin_script:
+                        if version_num is not None and (version_num == 62 or version_num == 63) and "cmd_arm_leg_joint_test.py" in kuavo_breakin_script:
                             script_dir = os.path.dirname(kuavo_breakin_script)
                             command = f"cd {workspace_root} && source devel/setup.bash && cd {script_dir} && python3 cmd_arm_leg_joint_test.py"
                             subprocess.run(command, shell=True, executable='/bin/bash')
@@ -1675,15 +1630,10 @@ def secondary_menu():
             print("运行指令将触发提示：sudo systemctl start report_robot_network_info.service")
             print(bcolors.HEADER + "###结束，robot上线提醒配置###" + bcolors.ENDC)   
             break
-        elif option == "s":
-            print(bcolors.HEADER + "###开始，一键安装/卸载WiFi热点###" + bcolors.ENDC)
-            hotspot_toggle()
-            print(bcolors.HEADER + "###结束，一键安装/卸载WiFi热点###" + bcolors.ENDC)
-            break
         elif option == "t":
             print(bcolors.HEADER + "###开始，恢复出厂文件夹###" + bcolors.ENDC)
             reset_folder()
-            print(bcolors.HEADER + "###结束，恢复出厂文件夹###" + bcolors.ENDC)
+            print(bcolors.HEADER + "###结束，恢复出厂文件夹###" + bcolors.ENDC) 
             break
         elif option == "v":
             print(bcolors.HEADER + "###开始，执行CPU压力测试，检查散热###" + bcolors.ENDC)
@@ -1775,7 +1725,7 @@ if __name__ == '__main__':
             break
         elif option == "0":
             print(bcolors.HEADER + "###开始，打开零点文件###" + bcolors.ENDC)
-            print("复制运行该行命令打开：code " + os.path.join(LAB_CONFIG_DIR, "offset.csv"))
+            print("复制运行该行命令打开：code /home/lab/.config/lejuconfig/offset.csv")
             print(bcolors.HEADER + "###结束，打开零点文件###" + bcolors.ENDC)
             break
         elif option == "1":

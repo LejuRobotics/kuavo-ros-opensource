@@ -20,10 +20,9 @@ import enum
 import time
 import math
 import threading
-from collections import deque
 from typing import List, Optional, Any
 from tf2_msgs.msg import TFMessage
-from std_msgs.msg import Float64MultiArray, String
+from std_msgs.msg import Float64MultiArray,Float64,String
 from kuavo_msgs.msg import (
     twoArmHandPoseCmd, robotBodyMatrices, picoPoseInfoList,
     robotHeadMotionData, ikSolveParam, footPoseTargetTrajectories,
@@ -33,8 +32,8 @@ from kuavo_msgs.msg import (
 from kuavo_msgs.srv import changeArmCtrlMode, changeTorsoCtrlMode, changeTorsoCtrlModeRequest, changeArmCtrlMode, changeArmCtrlModeRequest
 from kuavo_msgs.srv import fkSrv
 from kuavo_msgs.srv import SetHeadControlMode, SetHeadControlModeRequest
-from std_msgs.msg import Float32MultiArray, Int32, Bool, Empty, Float64
-from std_srvs.srv import Trigger, TriggerResponse, SetBool
+from std_msgs.msg import Float32MultiArray, Int32, Bool, Empty
+from std_srvs.srv import Trigger, TriggerResponse
 from geometry_msgs.msg import Twist
 from .pico_utils import KuavoPicoInfoTransformer
 from common.logger import SDKLogger
@@ -44,7 +43,6 @@ from copy import deepcopy
 from scipy.spatial.transform import Rotation as R
 from ..config.pico_vr_config import PicoVrConfig, HandWrenchConfig
 from ..utils.toggle_switch import ToggleSwitch, ToggleEvent
-from ..pico_diagnostic_runtime import monotonic_ns
 
 class ControlMode(enum.Enum):
         NONE_MODE = 0
@@ -283,16 +281,8 @@ class KuavoPicoNode:
             self._init_toggle_switch()
             # Initialize model and transformers
             self._init_model_and_transformers()
-            self.diagnostic_logger = None
-            self._pico_bone_trace_lock = threading.Lock()
-            self._pico_bone_traces = {}
-            self._pico_bone_trace_order = deque()
-            self._pico_bone_trace_limit = 512
             # Initialize publishers
             self._init_publishers()
-            self._init_latency_diagnostics()
-            self._wheel_incremental_hold_cmd = None
-            self._wheel_need_rebase = True
             # Initialize subscribers
             self._init_subscribers()
             # Initialize joy handler
@@ -332,38 +322,6 @@ class KuavoPicoNode:
         else:
             # Allow updating play_mode if already initialized
             self._play_mode = play_mode
-
-    @staticmethod
-    def _duration_ns(end_ns, start_ns):
-        return end_ns - start_ns if end_ns > 0 and start_ns > 0 and end_ns >= start_ns else None
-
-    def set_diagnostic_logger(self, logger):
-        self.diagnostic_logger = logger
-
-    def record_pico_bone_trace(self, trace: dict):
-        stamp_ms = int(trace.get("stamp_ms", 0) or 0)
-        if stamp_ms <= 0:
-            return
-        with self._pico_bone_trace_lock:
-            if stamp_ms not in self._pico_bone_traces:
-                self._pico_bone_trace_order.append(stamp_ms)
-            self._pico_bone_traces[stamp_ms] = dict(trace)
-            while len(self._pico_bone_traces) > self._pico_bone_trace_limit:
-                old_key = self._pico_bone_trace_order.popleft()
-                self._pico_bone_traces.pop(old_key, None)
-
-    def _take_pico_bone_trace(self, stamp_ms: int):
-        if stamp_ms <= 0:
-            return None
-        with self._pico_bone_trace_lock:
-            trace = self._pico_bone_traces.pop(stamp_ms, None)
-            if trace is not None:
-                return trace
-            candidates = [key for key in self._pico_bone_traces.keys() if abs(key - stamp_ms) <= 5]
-            if not candidates:
-                return None
-            closest = min(candidates, key=lambda key: abs(key - stamp_ms))
-            return self._pico_bone_traces.pop(closest, None)
 
     def set_play_mode(self, enable: bool):
         """Enable or disable play mode (controls /robot_body_matrices subscription)."""
@@ -484,10 +442,6 @@ class KuavoPicoNode:
         # teleop unlock
         def on_teleop_unlock_changed(event: ToggleEvent):
             SDKLogger.info(f"遥操作锁定状态变化: {event.old_state} -> {event.new_state}")
-            if self._is_wheel_robot and self.control_mode == ControlMode.INCREMENTAL_MODE:
-                # 锁定期间上游不交付骨骼帧，增量回调无法感知这一段中断。
-                # 保留已发目标；重新解锁后以当前人的位姿重建参考，不补算锁定期间的变化。
-                self._wheel_need_rebase = True
             if event.new_state:
                 if self.pico_info_transformer.control_mode == "UpperBody":
                     self.toggle_auto_swing_arm.turn_off() # 手臂关闭自动摆手模式
@@ -556,22 +510,12 @@ class KuavoPicoNode:
     def _init_model_and_transformers(self) -> None:
         """Initialize model and transformers."""
         model_path = self.set_robot_model_params()
-        # 轮臂读取统一VR限速；初始化时缓存，避免摇杆回调反复查询参数服务器。
-        # 双足保留原来的速度限制。
-        self.max_linear_x_speed = 0.4
-        self.max_linear_y_speed = 0.2
-        self.max_angular_z_speed = 0.4
-        if self._is_wheel_robot:
-            self.max_linear_x_speed = rospy.get_param('/vr_cmd_vel/linear_scale_x', 0.4)
-            self.max_linear_y_speed = rospy.get_param('/vr_cmd_vel/linear_scale_y', 0.4)
-            self.max_angular_z_speed = rospy.get_param('/vr_cmd_vel/angular_scale_z', 0.25)
         self.bone_frame_publisher = KuavoPicoBoneFramePublisher()
         self.tf_broadcaster = tf.TransformBroadcaster()
         self.pico_info_transformer = KuavoPicoInfoTransformer(
             model_path, 
             tf_broadcaster=self.tf_broadcaster,
-            bone_frame_publisher=self.bone_frame_publisher,
-            is_wheel_robot=self._is_wheel_robot
+            bone_frame_publisher=self.bone_frame_publisher
         )
 
     def _init_publishers(self) -> None:
@@ -622,84 +566,6 @@ class KuavoPicoNode:
         self.pub_switch_gait = rospy.Publisher('/humanoid_switch_gait_by_name', switchGaitByName, queue_size=10)
         self.pub_stop_robot = rospy.Publisher('/stop_robot', Bool, queue_size=10)
 
-    def _init_latency_diagnostics(self) -> None:
-        """对齐 Quest3: VR 节点处理延迟默认关闭, 由 /enable_vr_latency_diagnostics 打开."""
-        self.enable_vr_latency_diagnostics = bool(
-            rospy.get_param(
-                "~enable_vr_latency_diagnostics",
-                rospy.get_param("/enable_vr_latency_diagnostics", False),
-            )
-        )
-        self.processing_latency_pub = None
-        self.bone_comm_latency_pub = None
-        self.eef_processing_latency_pub = None
-        self._processing_latency_samples = []
-        self._processing_latency_log_every = 100
-        self._bone_callback_recv_ns = 0
-        if self.enable_vr_latency_diagnostics:
-            self.processing_latency_pub = rospy.Publisher(
-                "/pico/node_processing_latency_ms", Float64, queue_size=10
-            )
-            # /leju_pico_bone_poses 发布 → 本节点回调收到
-            self.bone_comm_latency_pub = rospy.Publisher(
-                "/pico/comm_latency_ms", Float64, queue_size=10
-            )
-            # 回调入口 → 发布 /mm/two_arm_hand_pose_cmd (或 /ik/two_arm_hand_pose_cmd)
-            self.eef_processing_latency_pub = rospy.Publisher(
-                "/pico/node_latency_ms", Float64, queue_size=10
-            )
-        SDKLogger.info(
-            "Pico VR latency diagnostics: %s",
-            "enabled" if self.enable_vr_latency_diagnostics else "disabled",
-        )
-
-    @staticmethod
-    def _unix_timestamp_ms() -> int:
-        # 与 Quest3 monitor 一致: 本机 Unix 毫秒, 供 IK 用 ros::Time::now() 同钟算通信延迟.
-        return int(time.time() * 1000)
-
-    def _on_bone_poses_received(self, pico_hands_poses_msg: picoPoseInfoList) -> None:
-        """骨骼话题通信: 发布时刻 timestamp_ms → 本回调收到."""
-        self._bone_callback_recv_ns = monotonic_ns()
-        if self.bone_comm_latency_pub is None:
-            return
-        ts_ms = int(getattr(pico_hands_poses_msg, "timestamp_ms", 0) or 0)
-        if ts_ms <= 0:
-            return
-        delay_ms = time.time() * 1000.0 - ts_ms
-        if delay_ms < 0:
-            return
-        self.bone_comm_latency_pub.publish(Float64(data=delay_ms))
-
-    def _stamp_ik_cmd(self, eef_pose_msg: twoArmHandPoseCmd) -> twoArmHandPoseCmd:
-        if self.eef_processing_latency_pub is not None and self._bone_callback_recv_ns > 0:
-            delay_ms = (monotonic_ns() - self._bone_callback_recv_ns) / 1e6
-            if delay_ms >= 0:
-                self.eef_processing_latency_pub.publish(Float64(data=delay_ms))
-        eef_pose_msg.timestamp_ms = self._unix_timestamp_ms()
-        return eef_pose_msg
-
-    def publish_node_processing_latency(self, recv_monotonic_ns: int) -> None:
-        """UDP 收到 → 骨骼话题即将发布, 对齐 Quest3 /quest3/node_processing_latency_ms."""
-        if self.processing_latency_pub is None or recv_monotonic_ns <= 0:
-            return
-        delay_ms = (monotonic_ns() - recv_monotonic_ns) / 1e6
-        if delay_ms < 0:
-            return
-        self.processing_latency_pub.publish(Float64(data=delay_ms))
-        self._processing_latency_samples.append(delay_ms)
-        if len(self._processing_latency_samples) >= self._processing_latency_log_every:
-            samples = self._processing_latency_samples
-            avg = sum(samples) / len(samples)
-            SDKLogger.info(
-                "Pico node processing latency: n=%d avg=%.2f ms min=%.2f max=%.2f",
-                len(samples),
-                avg,
-                min(samples),
-                max(samples),
-            )
-            self._processing_latency_samples = []
-
     def _init_subscribers(self) -> None:
         """Initialize ROS subscribers."""
         rospy.Subscriber(
@@ -735,8 +601,6 @@ class KuavoPicoNode:
         """Initialize joy controller"""
         self.joy_button_handler = JoySticksHandler()
         rospy.Subscriber("/pico/joy", JoySticks, self.sub_joy_callback)
-        # 初始化VMP推流控制服务客户端
-        self._vmp_stream_control_client = None
         # 按键回调配置字典
         self.joy_callbacks = {
             "teleop_unlock": ({"LT_PRESSED", "LG_PRESSED"}, self._teleop_unlock_callback),  # 基础模式/全身遥操模式 - 解锁
@@ -751,10 +615,7 @@ class KuavoPicoNode:
             # "switch_view": ({"Y_LONG_PRESSED"}, self._switch_view_callback),                # 基础模式/全身遥操模式 - 切换视角
             "enter_walk": ({"B_PRESSED"}, self._enter_walk_callback),                       # 基础模式 - 切换到行走模式
             "auto_swing_arm": ({"LT_PRESSED","Y_PRESSED"}, self._auto_swing_arm_callback),  # 基础模式 - 切换手臂模式
-            "switch_increase_arm": ({"LT_PRESSED", "X_PRESSED"}, self._switch_increase_arm_mode_callback),       # 基础模式/全身遥操模式 - 增量模式开启/关闭
-            "vmp_stream_pause": ({"RG_PRESSED", "Y_PRESSED"}, self._vmp_stream_pause_callback),   # VMP模式 - 暂停推流（冻结当前姿态）
-            "vmp_stream_resume": ({"RG_PRESSED", "X_PRESSED"}, self._vmp_stream_resume_callback), # VMP模式 - 恢复推流
-            # gmr_calibrate 已迁移到 pico_comm_minimal.py（LG+B 触发）
+            "switch_increase_arm": ({"LT_PRESSED", "X_PRESSED"}, self._switch_increase_arm_mode_callback)        # 基础模式/全身遥操模式 - 增量模式开启/关闭
         }
         for name, (key_combination, callback) in self.joy_callbacks.items():
             self.joy_button_handler.add_callback(name, key_combination, callback)
@@ -797,13 +658,8 @@ class KuavoPicoNode:
         eef_freeze = (callback_triggered and has_rg_lg_keys) or self.toggle_freeze_finger
         self.publish_end_effector_control(joy, eef_freeze)
         
-        # 轮臂底盘使用摇杆控制，不受双足踏步或躯干控制范围开关限制。
-        # 保持双足原有处理逻辑不变。
-        if self._is_wheel_robot:
-            if self.toggle_teleop_unlock:
-                self.handle_joystick_movement(joy)
-            # 锁定时停止PICO速度输出；底层沿用现有超时处理，不把发零当作刹停。
-        elif self.pico_info_transformer.control_mode == "UpperBody":
+        # 全身遥操不处理左右摇杆控制
+        if self.pico_info_transformer.control_mode == "UpperBody":
             if self.toggle_torso_change_debug:
                 # SDKLogger.warning("\033[93m躯干模式开启中，无法切换左右摇杆控制\033[0m")
                 return
@@ -840,47 +696,6 @@ class KuavoPicoNode:
     def _freeze_finger_callback(self, key_combination: Set[str], joy:JoySticks)->None:
         """Callback for freeze finger."""
         self.toggle_freeze_finger.toggle() # 锁定/解锁手指
-
-    def _get_vmp_stream_control_client(self):
-        """获取VMP推流控制服务客户端（惰性初始化）"""
-        if self._vmp_stream_control_client is None:
-            service_name = "/vmp/pico_stream_control"
-            try:
-                rospy.wait_for_service(service_name, timeout=1.0)
-                self._vmp_stream_control_client = rospy.ServiceProxy(service_name, SetBool)
-                SDKLogger.info(f"VMP推流控制服务客户端已连接: {service_name}")
-            except rospy.ROSException:
-                SDKLogger.warning(f"VMP推流控制服务 {service_name} 不可用（VMPController可能未启动）")
-                return None
-        return self._vmp_stream_control_client
-
-    def _vmp_stream_pause_callback(self, key_combination: Set[str], joy: JoySticks) -> None:
-        """VMP推流暂停回调 - RG+Y按键"""
-        client = self._get_vmp_stream_control_client()
-        if client is not None:
-            try:
-                resp = client(True)  # data=True -> 暂停推流
-                if resp.success:
-                    SDKLogger.info(f"\033[93m========== VMP推流已暂停 (RG+Y) ==========\033[0m")
-                else:
-                    SDKLogger.warning(f"VMP推流暂停失败: {resp.message}")
-            except rospy.ServiceException as e:
-                SDKLogger.error(f"调用VMP推流控制服务失败: {e}")
-                self._vmp_stream_control_client = None  # 重置客户端，下次重新连接
-
-    def _vmp_stream_resume_callback(self, key_combination: Set[str], joy: JoySticks) -> None:
-        """VMP推流恢复回调 - RG+X按键"""
-        client = self._get_vmp_stream_control_client()
-        if client is not None:
-            try:
-                resp = client(False)  # data=False -> 恢复推流
-                if resp.success:
-                    SDKLogger.info(f"\033[92m========== VMP推流已恢复 (RG+X) ==========\033[0m")
-                else:
-                    SDKLogger.warning(f"VMP推流恢复失败: {resp.message}")
-            except rospy.ServiceException as e:
-                SDKLogger.error(f"调用VMP推流控制服务失败: {e}")
-                self._vmp_stream_control_client = None  # 重置客户端，下次重新连接
 
     def _left_thumb_open_toggle_callback(self, key_combination: Set[str], joy: JoySticks) -> None:
         """Callback for left thumb open toggle."""
@@ -1139,17 +954,7 @@ class KuavoPicoNode:
         """Set robot model parameters."""
         SDKLogger.info("Setting robot model parameters...")
         kuavo_assests_path = self._get_package_path("kuavo_assets")
-        # 使用公共版本解析器，兼容包含补丁编码的5W版本号。
-        common_python = os.path.join(self._get_package_path("kuavo_common"), "python")
-        if common_python not in sys.path:
-            sys.path.insert(0, common_python)
-        from robot_version import RobotVersion, get_version_internal
-
-        robot_version = str(get_version_internal(os.environ.get('ROBOT_VERSION', '45')))
-        self._is_wheel_robot = (
-            robot_version in ('210062', '310062', '410062', '410063')
-            or RobotVersion.create(int(robot_version)).major() == 6
-        )
+        robot_version = os.environ.get('ROBOT_VERSION', '45')
         model_config_file = kuavo_assests_path + f"/config/kuavo_v{robot_version}/kuavo.json"
         
         with open(model_config_file, 'r') as f:
@@ -1203,8 +1008,7 @@ class KuavoPicoNode:
             SDKLogger.error(f"\033[31m服务 /change_arm_ctrl_mode 连接超时或连接失败, 请检查服务是否启动: {e}\033[0m")
         except Exception as e:
             SDKLogger.error(f"服务 /change_arm_ctrl_mode 调用失败: {e}")
-
-
+    
     def _handle_head_mode_on_arm_mode_change(self, arm_mode: int) -> None:
         """根据手臂控制模式切换头部控制模式.
         
@@ -1314,9 +1118,6 @@ class KuavoPicoNode:
 
     def change_mm_wbc_arm_ctrl_mode(self, mode: int) -> None:
         """Change MM WBC arm control mode via /enable_mm_wbc_arm_trajectory_control."""
-        # 轮臂不使用双足MM-WBC手臂轨迹开关。
-        if self._is_wheel_robot:
-            return
         try:
             rospy.wait_for_service("/enable_mm_wbc_arm_trajectory_control", timeout=3.0)
             changeHandTrackingMode_srv = rospy.ServiceProxy("/enable_mm_wbc_arm_trajectory_control", changeArmCtrlMode)
@@ -1462,26 +1263,30 @@ class KuavoPicoNode:
     def handle_joystick_movement(self, joy: JoySticks) -> None:
         """Handle all joystick movement controls for cmd_vel."""
         try:
+            # 定义速度限制常量
+            MAX_LINEAR_X_SPEED = 0.4    # 前后方向
+            MAX_LINEAR_Y_SPEED = 0.2    # 左右横移
+            MAX_ANGULAR_Z_SPEED = 0.4   # 旋转速度
             
             # 创建 Twist 消息
             cmd_vel_msg = Twist()
             
             # 左侧摇杆控制
-            # joy.left_y 控制 linear.x (前后方向)
+            # joy.left_y 控制 linear.x (前后方向 -0.4~0.4)
             joy_y = apply_deadzone(joy.left_y, CmdVelConstants.LINEAR_DEADZONE)
-            cmd_vel_msg.linear.x = clamp(joy_y * self.max_linear_x_speed, -self.max_linear_x_speed, self.max_linear_x_speed)
+            cmd_vel_msg.linear.x = clamp(joy_y * MAX_LINEAR_X_SPEED, -MAX_LINEAR_X_SPEED, MAX_LINEAR_X_SPEED)
             
-            # joy.left_x 控制 linear.y (左右横移)
+            # joy.left_x 控制 linear.y (左右横移 -0.2~0.2)
             joy_x = apply_deadzone(joy.left_x, CmdVelConstants.LINEAR_DEADZONE)
             # PICO的X方向: https://developer-cn.picoxr.com/document/unreal/input-mappings/
             # cmd_vel 控制左右横移，左是正值，右是负值
-            cmd_vel_msg.linear.y = clamp(-joy_x * self.max_linear_y_speed, -self.max_linear_y_speed, self.max_linear_y_speed)
+            cmd_vel_msg.linear.y = clamp(-joy_x * MAX_LINEAR_Y_SPEED, -MAX_LINEAR_Y_SPEED, MAX_LINEAR_Y_SPEED)
             
             # 右侧摇杆控制
-            # joy.right_x 控制 angular.z (旋转速度)
+            # joy.right_x 控制 angular.z (旋转速度 -0.4~0.4)
             joy_right_x = apply_deadzone(joy.right_x, CmdVelConstants.LINEAR_DEADZONE)
             # PICO的X方向: https://developer-cn.picoxr.com/document/unreal/input-mappings/
-            cmd_vel_msg.angular.z = clamp(-joy_right_x * self.max_angular_z_speed, -self.max_angular_z_speed, self.max_angular_z_speed)
+            cmd_vel_msg.angular.z = clamp(-joy_right_x * MAX_ANGULAR_Z_SPEED, -MAX_ANGULAR_Z_SPEED, MAX_ANGULAR_Z_SPEED)
             
             # 发布 cmd_vel 消息
             self.pub_cmd_vel.publish(cmd_vel_msg)
@@ -1490,12 +1295,9 @@ class KuavoPicoNode:
             SDKLogger.error(f"Error publishing cmd_vel: {e}")
         
 
-
-
     def pico_hands_poses_callback(self, pico_hands_poses_msg: picoPoseInfoList) -> None:
         """Callback for Pico hands poses."""
-        if not self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg):
-            return
+        self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg)
 
         left_pose, left_elbow_pos = self.pico_info_transformer.get_hand_pose("Left")
         right_pose, right_elbow_pos = self.pico_info_transformer.get_hand_pose("Right")
@@ -1520,7 +1322,7 @@ class KuavoPicoNode:
             return
             
         if self.pico_info_transformer.is_running:
-            self.pub.publish(self._stamp_ik_cmd(eef_pose_msg))
+            self.pub.publish(eef_pose_msg)
         else:
             SDKLogger.warn("Not publishing to /mm/two_arm_hand_pose_cmd because is_running is False")
         
@@ -1540,9 +1342,7 @@ class KuavoPicoNode:
 
     def pico_hands_poses_callback_ik(self, pico_hands_poses_msg: picoPoseInfoList) -> None:
         """Callback for Pico hands poses."""
-        pose_ready = self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg)
-        if self._is_wheel_robot and not pose_ready:
-            return
+        self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg)
 
         left_pose, left_elbow_pos = self.pico_info_transformer.get_hand_pose("Left")
         right_pose, right_elbow_pos = self.pico_info_transformer.get_hand_pose("Right")
@@ -1567,10 +1367,7 @@ class KuavoPicoNode:
         if self.pico_info_transformer.is_running:
             if self.control_mode_changing:
                 eef_pose_msg = self.interpolate_eef_pose(eef_pose_msg)
-            if eef_pose_msg is not None and self._is_wheel_robot:
-                eef_pose_msg = self._wheel_target_to_ik_model(eef_pose_msg)
-            if eef_pose_msg is not None:
-                self.pub_ik.publish(self._stamp_ik_cmd(eef_pose_msg))
+            self.pub_ik.publish(eef_pose_msg)
         else:
             SDKLogger.warn("Not publishing to /ik/two_arm_hand_pose_cmd because is_running is False")
             # Handle service mode changes
@@ -1583,35 +1380,6 @@ class KuavoPicoNode:
             self.change_arm_ctrl_mode(mode)
             self.change_mm_wbc_arm_ctrl_mode(wbc_mode)
             self.last_pico_running_state = self.pico_info_transformer.is_running
-    def _wheel_target_to_ik_model(self, command):
-        """将底盘坐标系下的目标转换到裁剪上半身IK模型的根坐标系。
-
-        轮臂上半身URDF将肩部直接连接到base_link，
-        使用的是完整模型中相对于waist_yaw_link的原点。
-        因此该base_link并非/mm使用的底盘base_link。
-        此变换仅应用于/ik输出路径。
-        """
-        if not rospy.get_param('/use_upper_body_urdf', False):
-            return command
-        transform = self.pico_info_transformer.tools.try_get_tf_transform(
-            'waist_yaw_link', 'base_link', return_type='homogeneous')
-        if transform is None:
-            rospy.logwarn_throttle(2.0, 'PICO wheel: waiting for chassis-to-IK-root TF')
-            return None
-        matrix = transform.matrix
-        result = deepcopy(command)
-        for pose in (result.hand_poses.left_pose, result.hand_poses.right_pose):
-            target = tf.transformations.quaternion_matrix(pose.quat_xyzw)
-            target[:3, 3] = pose.pos_xyz
-            target = matrix @ target
-            pose.pos_xyz = target[:3, 3].tolist()
-            pose.quat_xyzw = tf.transformations.quaternion_from_matrix(target).tolist()
-            # 肘部坐标全零是原有的“无肘部约束”标记，保持不变。
-            if np.linalg.norm(pose.elbow_pos_xyz) > 1e-8:
-                pose.elbow_pos_xyz = (matrix[:3, :3] @ np.asarray(pose.elbow_pos_xyz)
-                                      + matrix[:3, 3]).tolist()
-        return result
-
     def set_item_mass_force(self, case_name:str, hand_wrench_config:HandWrenchConfig)->None:
         """Set item mass force."""
         self.hand_wrench_config = hand_wrench_config
@@ -1670,23 +1438,13 @@ class KuavoPicoNode:
 
     def set_in_incremental_mode(self, incremental_mode: bool) -> None:
         """Set incremental mode."""
-        if self._is_wheel_robot and self.is_in_incremental_mode != incremental_mode:
-            # 即使暂停和恢复之间没有骨骼帧，下一帧也必须重新记录人的参考位姿。
-            self._wheel_need_rebase = True
         self.is_in_incremental_mode = incremental_mode
 
     def set_control_mode(self, control_mode: str) -> None:
         """Set control mode."""
-        previous_mode = self.control_mode
-        previous_incremental_state = self.last_control_mode
-        if self._is_wheel_robot:
-            # ROS与protobuf模式请求必须使用一致的位姿坐标系：
-            # mobile_mpc使用odom，follow和incremental使用base_link。
-            self.pico_info_transformer.is_mobile_mpc = control_mode == "mobile_mpc"
         if self.last_control_mode == ControlMode.INCREMENTAL_MODE and control_mode != "incremental":
             print("\033[93m--------------------退出增量模式-----------------\033[0m")
-            if not self._is_wheel_robot:
-                self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.ArmOnly.value)
+            self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.ArmOnly.value)
             self._left_target_pose = (None, None)
             self._right_target_pose = (None, None)  ## 清空上一次目标位姿
         self.last_control_mode = self.control_mode
@@ -1701,22 +1459,9 @@ class KuavoPicoNode:
         else:
             SDKLogger.error(f"Invalid control mode: {control_mode}")
 
-        if self._is_wheel_robot:
-            if self.control_mode != previous_mode:
-                self._wheel_incremental_hold_cmd = None
-                self._wheel_need_rebase = True
-            else:
-                # 同模式重复通知保留模式历史；是否重建参考由独立标志记录。
-                self.last_control_mode = previous_incremental_state
-
-        if self.control_mode != previous_mode:
-            SDKLogger.info(f"PICO arm mode changed: {previous_mode.name} -> {self.control_mode.name} "
-                           f"(requested={control_mode})")
-
     def sensors_data_raw_callback(self, msg):
-        arm_start = 4 if self._is_wheel_robot else 12
-        if len(msg.joint_data.joint_q) >= arm_start + 14:
-            self.arm_joint_angles = msg.joint_data.joint_q[arm_start:arm_start + 14]
+        if len(msg.joint_data.joint_q) >= 26:
+            self.arm_joint_angles = msg.joint_data.joint_q[12:26]
     
     def ik_error_norm_callback(self, msg):
         """
@@ -1740,20 +1485,7 @@ class KuavoPicoNode:
 
     def pico_hands_poses_callback_incremental(self, pico_hands_poses_msg: picoPoseInfoList) -> None:
         """Callback for Pico hands poses."""
-        if self._is_wheel_robot:
-            if not self.is_in_incremental_mode:
-                # 暂停保持最后完整目标（含肘部），不回落绝对目标，也不切NoControl。
-                self._wheel_need_rebase = True
-                if (self._wheel_incremental_hold_cmd is not None
-                        and not any(error > 75.0 for error in self.ik_error_norm)
-                        and self.pico_info_transformer.is_running):
-                    self.pub.publish(self._stamp_ik_cmd(deepcopy(self._wheel_incremental_hold_cmd)))
-                return
-        if not self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg):
-            if self._is_wheel_robot:
-                self._wheel_need_rebase = True
-            return
-        resume_hold = None
+        self.pico_info_transformer.read_msg_hand(pico_hands_poses_msg)
 
         left_pose, left_elbow_pos = self.pico_info_transformer.get_hand_pose("Left")
         right_pose, right_elbow_pos = self.pico_info_transformer.get_hand_pose("Right")
@@ -1772,14 +1504,13 @@ class KuavoPicoNode:
         eef_pose_msg.frame = 3
 
         if self.is_in_incremental_mode:
-            need_rebase = (self._wheel_need_rebase if self._is_wheel_robot
-                           else self.last_control_mode != ControlMode.INCREMENTAL_MODE)
-            if need_rebase:
-                # 轮臂重建参考不切控制模式；模式服务由末尾的运行状态变化处理。
+            if self.last_control_mode != ControlMode.INCREMENTAL_MODE:
+                print("\033[93m++++++++++++++++++++开始增量模式+++++++++++++++++\033[0m")
+                # 刚开始切换到增量控制模式
                 self.control_mode = ControlMode.INCREMENTAL_MODE
-                if not self._is_wheel_robot:
-                    print("\033[93m++++++++++++++++++++开始增量模式+++++++++++++++++\033[0m")
-                    self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.ArmOnly.value)
+                
+                
+                self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.ArmOnly.value)
                 # 设置当前VR的末端位姿为锚点
                 self._left_anchor_pose = left_pose
                 self._right_anchor_pose = right_pose
@@ -1788,25 +1519,7 @@ class KuavoPicoNode:
                 def is_pose_empty(pose):
                     return pose[0] is None or pose[1] is None
                 
-                if self._is_wheel_robot:
-                    if self._wheel_incremental_hold_cmd is not None:
-                        # 恢复沿用暂停前目标；人的参考已更新，暂停期间的位移/旋转不计入。
-                        resume_hold = deepcopy(self._wheel_incremental_hold_cmd)
-                        left = resume_hold.hand_poses.left_pose
-                        right = resume_hold.hand_poses.right_pose
-                        self._left_target_pose = (np.asarray(left.pos_xyz), np.asarray(left.quat_xyzw))
-                        self._right_target_pose = (np.asarray(right.pos_xyz), np.asarray(right.quat_xyzw))
-                    else:
-                        # 首次进入才取机器人实际末端；TF缺失时本帧不发目标。
-                        tools = self.pico_info_transformer.tools
-                        left_current = tools.try_get_tf_transform("base_link", "zarm_l7_end_effector")
-                        right_current = tools.try_get_tf_transform("base_link", "zarm_r7_end_effector")
-                        if left_current is None or right_current is None:
-                            rospy.logwarn_throttle(2.0, "PICO wheel: waiting for end-effector TF")
-                            return
-                        self._left_target_pose = (np.asarray(left_current.position), np.asarray(left_current.orientation))
-                        self._right_target_pose = (np.asarray(right_current.position), np.asarray(right_current.orientation))
-                elif is_pose_empty(self._left_target_pose) or is_pose_empty(self._right_target_pose):
+                if is_pose_empty(self._left_target_pose) or is_pose_empty(self._right_target_pose):
                     self._left_target_pose = left_pose
                     self._right_target_pose = right_pose
                 else:
@@ -1816,8 +1529,6 @@ class KuavoPicoNode:
                     print("\033[92m右手保持目标位置: {}\033[0m".format(self._right_target_pose[0]))
                     print("\033[92m右手保持目标姿态(四元数): {}\033[0m".format(self._right_target_pose[1]))
                 self.last_control_mode = ControlMode.INCREMENTAL_MODE
-                if self._is_wheel_robot:
-                    self._wheel_need_rebase = False
             # 计算位置增量
             l_xyz_delta = np.subtract(left_pose[0], self._left_anchor_pose[0])
             r_xyz_delta = np.subtract(right_pose[0], self._right_anchor_pose[0])
@@ -1900,26 +1611,18 @@ class KuavoPicoNode:
             self.last_control_mode = ControlMode.NONE_MODE
 
         
-        if resume_hold is not None:
-            # 恢复首帧完整保持，肘部约束也不因暂停期间移动而跳变。
-            eef_pose_msg = resume_hold
         if eef_pose_msg is not None:
             eef_pose_msg.ik_param = self.ik_solve_param
             # eef_pose_msg.use_custom_ik_param = self.use_custom_ik_param
             eef_pose_msg.use_custom_ik_param = False
-            # 轮臂/mm使用2表示base_link局部坐标，不支持双足使用的3。
-            eef_pose_msg.frame = 2 if self._is_wheel_robot else 3
+            eef_pose_msg.frame = 3
 
             if any(error > 75.0 for error in self.ik_error_norm):
-                if self._is_wheel_robot:
-                    self._wheel_need_rebase = True
                 rospy.logwarn(f"Hand error norm too large: {self.ik_error_norm}, skipping arm trajectory publication")
             elif self.pico_info_transformer.is_running:
-                if self.control_mode_changing and not self._is_wheel_robot:
+                if self.control_mode_changing:
                     eef_pose_msg = self.interpolate_eef_pose(eef_pose_msg)
-                self.pub.publish(self._stamp_ik_cmd(eef_pose_msg))
-                if self._is_wheel_robot:
-                    self._wheel_incremental_hold_cmd = deepcopy(eef_pose_msg)
+                self.pub.publish(eef_pose_msg)
         
         # Handle service mode changes
         if self.send_srv and (self.last_pico_running_state != self.pico_info_transformer.is_running):
@@ -1934,42 +1637,6 @@ class KuavoPicoNode:
 
     def pico_hands_poses_callback_choose(self, pico_hands_poses_msg: picoPoseInfoList) -> None:
         """Callback for Pico hands poses."""
-        self._on_bone_poses_received(pico_hands_poses_msg)
-        if self.diagnostic_logger is not None:
-            callback_monotonic_ns = monotonic_ns()
-            trace = self._take_pico_bone_trace(int(getattr(pico_hands_poses_msg, "timestamp_ms", 0) or 0))
-            log_fields = {
-                "stamp_ms": int(getattr(pico_hands_poses_msg, "timestamp_ms", 0) or 0),
-                "callback_monotonic_ns": callback_monotonic_ns,
-                "trace_found": trace is not None,
-                "bone_topic": "/leju_pico_bone_poses",
-            }
-            if trace:
-                log_fields.update(trace)
-                log_fields.update({
-                    "bone_publish_done_to_callback_ns": self._duration_ns(
-                        callback_monotonic_ns,
-                        int(trace.get("bone_publish_done_monotonic_ns", 0) or 0),
-                    ),
-                    "bone_publish_start_to_callback_ns": self._duration_ns(
-                        callback_monotonic_ns,
-                        int(trace.get("bone_publish_start_monotonic_ns", 0) or 0),
-                    ),
-                    "udp_recv_to_bone_callback_ns": self._duration_ns(
-                        callback_monotonic_ns,
-                        int(trace.get("recv_monotonic_ns", 0) or 0),
-                    ),
-                    "receiver_start_to_bone_callback_ns": self._duration_ns(
-                        callback_monotonic_ns,
-                        int(trace.get("process_start_monotonic_ns", 0) or 0),
-                    ),
-                    "protobuf_parse_to_bone_callback_ns": self._duration_ns(
-                        callback_monotonic_ns,
-                        int(trace.get("protobuf_parse_done_monotonic_ns", 0) or 0),
-                    ),
-                })
-            self.diagnostic_logger.log("pico_bone_callback_timing", **log_fields)
-
         # 控制头部运动
         self._pub_head_pose()
 
@@ -1980,9 +1647,7 @@ class KuavoPicoNode:
         if self.control_mode == ControlMode.INCREMENTAL_MODE:
             self.pico_hands_poses_callback_incremental(pico_hands_poses_msg)
         elif self.control_mode == ControlMode.FOLLOW_MODE:
-            # 轮臂由IK回调按运行/模式状态变化切服务，不在每帧重复请求NoControl。
-            if not self._is_wheel_robot:
-                self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.NoControl.value)
+            self.change_mobile_ctrl_mode(IncrementalMpcCtrlMode.NoControl.value)
             self.pico_hands_poses_callback_ik(pico_hands_poses_msg)
         elif self.control_mode == ControlMode.MOBILE_MPC_MODE:
             self.pico_hands_poses_callback(pico_hands_poses_msg)
@@ -1993,7 +1658,7 @@ class KuavoPicoNode:
 ) -> 'twoArmHandPoseCmd':
         """对双手末端位姿进行线性插值，返回插值后的消息。"""
 
-        if self.arm_joint_angles is None and not self._is_wheel_robot:
+        if self.arm_joint_angles is None:
             return None
 
         # 拷贝原始消息，避免副作用
@@ -2004,25 +1669,6 @@ class KuavoPicoNode:
         r_target_pos = np.array(eef_pose_msg.hand_poses.right_pose.pos_xyz)
 
         # 获取当前实际末端（通过FK服务）
-        if self._is_wheel_robot:
-            # 使用包含四个躯干关节影响的轮臂实际末端位姿；
-            # 仅含手臂关节的FK请求无法反映当前躯干配置。
-            tools = self.pico_info_transformer.tools
-            left_current = tools.try_get_tf_transform("base_link", "zarm_l7_end_effector")
-            right_current = tools.try_get_tf_transform("base_link", "zarm_r7_end_effector")
-            if left_current is None or right_current is None:
-                return None
-            for pose, current in ((interp_msg.hand_poses.left_pose, left_current),
-                                  (interp_msg.hand_poses.right_pose, right_current)):
-                current_pos = np.asarray(current.position)
-                target_pos = np.asarray(pose.pos_xyz)
-                if np.linalg.norm(target_pos - current_pos) > max_dist_threshold:
-                    pose.pos_xyz = (current_pos + interp_alpha * (target_pos - current_pos)).tolist()
-            self.control_mode_changing = (
-                np.linalg.norm(l_target_pos - left_current.position) > max_dist_threshold or
-                np.linalg.norm(r_target_pos - right_current.position) > max_dist_threshold
-            )
-            return interp_msg
         hand_poses = self.fk_srv_client(self.arm_joint_angles)
         if hand_poses is not None:
             l_current_pos = np.array(hand_poses.left_pose.pos_xyz)

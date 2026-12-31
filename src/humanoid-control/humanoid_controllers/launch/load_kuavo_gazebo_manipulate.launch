@@ -25,9 +25,7 @@
     <arg name="use_joint_filter"   default="false"/>
     <arg name="estimator_type"     default="1"/>
     <arg name="wbc_only"           default="false"/>
-    <arg name="play_back"          default="false"/>
-    <arg name="real"               default="false"/>   <!-- false表示仿真环境，true表示真实机器人 -->
-    <env name="KUAVO_REAL" value="$(arg real)"/>
+    <arg name="play_back"          default="false"/>  
     <arg name="joystick_type"      default="sim"/>
     <arg name="arm_move_spd"      default="3.0"/>
     <arg name="waist_move_spd"     default="2.6"/>
@@ -36,8 +34,7 @@
     <arg name="end_effector_type"      default="qiangnao"/>
 
     <!-- RL相关参数 -->
-    <arg name="rl_controllers_config" default="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/rl_controllers.yaml"/>
-    <arg name="rl_param" default="" doc="Legacy fallback; set rl_controllers_config empty to use it"/>
+    <arg name="rl_param"  default="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/rl/skw_rl_param.info"/>
     <arg name="network_model_file" default="$(find humanoid_controllers)/model/networks"/>
     <!-- Set with_coredump parameter based on coredump value -->
     <arg name="coredump" default="false"/>
@@ -62,7 +59,6 @@
     <param name="use_joint_filter"  value="$(arg use_joint_filter)"/>
     <param name="estimator_type"    value="$(arg estimator_type)"/>
     <param name="play_back"         value="$(arg play_back)"/>
-    <param name="real"             value="$(arg real)"/>
     <param name="joystick_type"  value="$(arg joystick_type)"/>
     <param name="arm_move_spd"  value="$(arg arm_move_spd)"/>
     <param name="waist_move_spd"  value="$(arg waist_move_spd)"/>
@@ -71,7 +67,6 @@
     <param name="build_cppad_state"   value="0"/>  <!-- build_cppad_state is set to 0(waiting), 1(building), 2(done) -->
     <param name="end_effector_type"  value="$(arg end_effector_type)"/>
     <param name="rl_param"             value="$(arg rl_param)"/>
-    <param name="rl_controllers_config" value="$(arg rl_controllers_config)"/>
     <param name="network_model_file"   value="$(arg network_model_file)"/>
     
     <!-- Launch script to collect kuavo-launch information -->
@@ -115,10 +110,6 @@
         <arg name="use_grab_box_scene" value="$(arg use_grab_box_scene)"/>
         <arg name="use_grab_box_new_scene" value="$(arg use_grab_box_new_scene)"/>
         <arg name="world_name" value="$(find gazebo_sim)/worlds/grab_box.world"/>
-        <!-- 抓取场景整体绕Z转+90°：tag组从-y转到+x，机器人默认朝+x站立即可看到tag。箱子位置同步旋转(0,-1.9)→(1.9,0) -->
-        <arg name="scene_yaw" value="1.5708"/>
-        <arg name="block_x" value="1.9"/>
-        <arg name="block_y" value="0.0"/>
       </include>
       </group>
     </group>

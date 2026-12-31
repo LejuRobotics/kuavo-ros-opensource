@@ -61,7 +61,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "std_srvs/Trigger.h"
 #include <kuavo_common/common/common.h>
 #include <std_msgs/Bool.h>
-#include <std_msgs/Empty.h>
 #include <ocs2_robotic_tools/common/RotationTransforms.h>
 
 #include "humanoid_interface_drake/humanoid_interface_drake.h"
@@ -89,7 +88,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <memory>
 #include <stdexcept>
 #include <array>
-#include <atomic>
 #include <thread>
 #include <future>
 #include <chrono>
@@ -457,7 +455,16 @@ namespace ocs2
           }
         }
       });
-      // 外层事件只维护外层名称；族内成员事件不能覆盖用于控制器循环的缓存。
+      // 订阅控制器切换事件，在任意控制器切换（包括RL->RL）时更新速度限制
+      controller_switch_event_sub_ = nodeHandle_.subscribe<kuavo_msgs::ControllerSwitchEvent>(
+        "/humanoid_controller/controller_switch_event", 1, [this](const kuavo_msgs::ControllerSwitchEvent::ConstPtr& msg) {
+      ROS_INFO("[JoyControl] Controller switch event: %s -> %s, updating velocity limits",
+               msg->from_controller.c_str(), msg->to_controller.c_str());
+      updateVelocityLimitsFromParam(true);
+      });
+      
+
+      // 订阅控制器切换事件，更新AMP控制器状态
       controller_switch_event_sub_ = nodeHandle_.subscribe<kuavo_msgs::ControllerSwitchEvent>("/humanoid_controller/controller_switch_event", 1, [this](const kuavo_msgs::ControllerSwitchEvent::ConstPtr &msg)
       {
         ROS_INFO("[JoyControl] Controller switch event: %s -> %s, updating velocity limits",
@@ -466,45 +473,20 @@ namespace ocs2
         cached_controller_time_ = ros::Time::now().toSec();
         updateVelocityLimitsFromParam(true);
 
-        updateAmpControllerState();
+        // 检查是否切换到AMP控制器
+        bool old_is_amp = is_amp_controller_;
+        is_amp_controller_ = (msg->to_controller == "amp_controller");
+
+        // 只在状态切换时打印一次提示
+        if (!old_is_amp && is_amp_controller_)
+        {
+          ROS_INFO("[JoyControl] Entered AMP mode: right stick vertical control will be ignored");
+        }
+        else if (old_is_amp && !is_amp_controller_)
+        {
+          ROS_INFO("[JoyControl] Exited AMP mode: right stick vertical control restored");
+        }
       });
-      amp_family_member_sub_ = nodeHandle_.subscribe<std_msgs::String>(
-          "/humanoid_controller/amp_family/active_member", 1,
-          [this](const std_msgs::String::ConstPtr& msg) {
-            cached_amp_member_name_ = msg->data;
-            updateAmpControllerState();
-            if (cached_controller_name_ == "amp_assemble_controller")
-              updateVelocityLimitsFromParam(true);
-          });
-      amp_family_switch_event_sub_ = nodeHandle_.subscribe<kuavo_msgs::ControllerSwitchEvent>(
-          "/humanoid_controller/amp_family/switch_event", 1,
-          [this](const kuavo_msgs::ControllerSwitchEvent::ConstPtr& msg) {
-            cached_amp_member_name_ = msg->to_controller;
-            updateAmpControllerState();
-            if (cached_controller_name_ == "amp_assemble_controller")
-              updateVelocityLimitsFromParam(true);
-          });
-      // Public queries expose members; keep the outer identity for joystick switching.
-      amp_family_status_sub_ = nodeHandle_.subscribe<std_msgs::String>(
-          "/humanoid_controller/amp_family/status", 1,
-          [this](const std_msgs::String::ConstPtr& msg) {
-            try {
-              const auto status = nlohmann::json::parse(msg->data);
-              const auto members = status.at("enabled_members").get<std::vector<std::string>>();
-              const bool active = status.at("family_active").get<bool>();
-              const auto member = status.at("active_member").get<std::string>();
-              cached_amp_member_names_ = members;
-              cached_amp_family_active_ = active;
-              if (cached_amp_member_name_.empty() && active) cached_amp_member_name_ = member;
-              if (isActiveAmpFamilyMember(cached_controller_name_)) {
-                cached_controller_name_ = "amp_assemble_controller";
-                updateVelocityLimitsFromParam(true);
-              }
-              updateAmpControllerState();
-            } catch (const std::exception& e) {
-              ROS_WARN_THROTTLE(5.0, "[JoyControl] Invalid AMP family status: %s", e.what());
-            }
-          });
       amp_hand_mode_sub_ = nodeHandle_.subscribe<std_msgs::Int32>(
           "/humanoid_controller/amp_hand_controller/amp_mode", 1,
           [this](const std_msgs::Int32::ConstPtr &msg)
@@ -542,8 +524,6 @@ namespace ocs2
       waist_motion_pub_ = nodeHandle_.advertise<kuavo_msgs::robotWaistControl>("/robot_waist_motion_data", 10);
       enable_waist_control_pub_ = nodeHandle_.advertise<std_msgs::Bool>("/humanoid_controller/enable_waist_control", 10);
       slope_planning_pub_ = nodeHandle_.advertise<std_msgs::Bool>("/humanoid/mpc/enable_slope_planning", 10);
-      amp_cycle_request_pub_ = nodeHandle_.advertise<std_msgs::Empty>(
-          "/humanoid_controller/amp_family/cycle_request", 1, false);
       hand_position_pub_ = nodeHandle_.advertise<kuavo_msgs::robotHandPosition>("/control_robot_hand_position", 10);
 
       // Service clients
@@ -552,8 +532,6 @@ namespace ocs2
       real_launch_status_client_ = nodeHandle_.serviceClient<std_srvs::Trigger>("/humanoid_controller/real_launch_status");
       // Dance controller: kuavo_msgs/SetString（空 data=列表首项，或 #下标/名称）
       switch_dance_client_ = nodeHandle_.serviceClient<kuavo_msgs::SetString>("/humanoid_controller/switch_to_dance_controller");
-      seat_sit_down_client_ = nodeHandle_.serviceClient<std_srvs::Trigger>("/humanoid/sit_down");
-      seat_stand_up_client_ = nodeHandle_.serviceClient<std_srvs::Trigger>("/humanoid/stand_up");
       last_status_check_time_ = ros::Time(0);
 
       // 加载命令配置
@@ -1643,35 +1621,6 @@ namespace ocs2
         return;
       }
 
-      // AMP-only manual ring. Consume the chord before single-trigger head/waist
-      // commands, and publish only on its rising edge (holding never repeats).
-      if (!IS_ROBAN(rb_version_) && cached_controller_name_ == "amp_assemble_controller")
-      {
-        const auto chord_held = [this](const sensor_msgs::Joy& joy) {
-          const auto button = [&](const char* key) {
-            const auto it = joyButtonMap.find(key);
-            return it != joyButtonMap.end() && it->second >= 0 &&
-                   static_cast<size_t>(it->second) < joy.buttons.size() && joy.buttons[it->second] != 0;
-          };
-          const auto trigger = [&](const char* key) {
-            const auto it = joyAxisMap.find(key);
-            return it != joyAxisMap.end() && it->second >= 0 &&
-                   static_cast<size_t>(it->second) < joy.axes.size() && joy.axes[it->second] < -0.5;
-          };
-          return (trigger("AXIS_LEFT_LT") && trigger("AXIS_RIGHT_RT")) ||
-                 (button("BUTTON_LB") && button("BUTTON_RB"));
-        };
-        if (chord_held(*joy_msg)) {
-          if (!chord_held(old_joy_msg_)) {
-            amp_cycle_request_pub_.publish(std_msgs::Empty());
-            ROS_INFO("[JoyControl] RT+LT / LB+RB: requested next AMP manual member");
-          }
-          updateWalkAxisDuringLtRtHold(joy_msg);
-          old_joy_msg_ = *joy_msg;
-          return;
-        }
-      }
-
       if(joy_msg->axes[joyAxisMap["AXIS_RIGHT_RT"]] < -0.5)
       {
         head_control_active_ = true;  // 标记进入头部控制模式
@@ -1690,34 +1639,6 @@ namespace ocs2
         // 发布头部控制命令
         controlHead(current_head_yaw_, current_head_pitch_);
         // return;
-
-        // Kuavo5 北通：RT+B 坐下，RT+A 起立
-        if (rb_version_.start_with(5) && joy_msg->buttons.size() == JOYSTICK_BEITONG_BUTTON_NUM)
-        {
-          const int b_trot = joyButtonMap["BUTTON_TROT"];
-          const int b_stance = joyButtonMap["BUTTON_STANCE"];
-          std_srvs::Trigger seat_srv;
-          if (!old_joy_msg_.buttons[b_trot] && joy_msg->buttons[b_trot])
-          {
-            seat_sit_down_client_.call(seat_srv);
-            seat_b_button_held_ = true;
-          }
-          else if (!old_joy_msg_.buttons[b_stance] && joy_msg->buttons[b_stance])
-          {
-            seat_stand_up_client_.call(seat_srv);
-            seat_a_button_held_ = true;
-          }
-          // 记录 B/A 抬起，允许下一轮 rising edge
-          if (seat_b_button_held_ && !joy_msg->buttons[b_trot])
-            seat_b_button_held_ = false;
-          if (seat_a_button_held_ && !joy_msg->buttons[b_stance])
-            seat_a_button_held_ = false;
-          // 有按钮按下时立即返回，避免落入后续 walk/stance 逻辑
-          if (joy_msg->buttons[b_trot] || joy_msg->buttons[b_stance]){
-            old_joy_msg_ = *joy_msg;
-            return;
-          }
-        }
 
         // 按住 RT 时仍用左摇杆/方向键控制行走（推走松停），避免主循环发布冻结速度导致松杆继续行走
         updateWalkAxisDuringLtRtHold(joy_msg);
@@ -1908,8 +1829,8 @@ namespace ocs2
       
       const bool lb_held = buttonPressed(joy_msg, "BUTTON_LB");
       const bool rb_held = buttonPressed(joy_msg, "BUTTON_RB");
-      // Roban retains its original shoulder-chord handling.
-      if (lb_held && rb_held && IS_ROBAN(rb_version_))
+      // LB+RB 同时按下（仅 roban）：搬运/起身已全部前移至 Python，C++ 吞帧
+      if (IS_ROBAN(rb_version_) && lb_held && rb_held)
       {
         old_joy_msg_ = *joy_msg;
         return;
@@ -1961,17 +1882,6 @@ namespace ocs2
 
     void checkGaitSwitchCommand(const sensor_msgs::Joy::ConstPtr &joy_msg)
     {
-      const bool rl_button_pressed =
-          !old_joy_msg_.buttons[joyButtonMap["BUTTON_RL"]] &&
-          joy_msg->buttons[joyButtonMap["BUTTON_RL"]];
-
-      // RL 控制器切换允许在 walking 中触发，不能被摇杆轴量提前吞掉。
-      if (rl_button_pressed && !IS_ROBAN(rb_version_))
-      {
-        ROS_INFO("[JoyControl] switch to next controller");
-        switchToNextController();
-        return;
-      }
       // 有摇杆数据不可以步态切换
       if (
         std::abs(joy_msg->axes[joyAxisMap["AXIS_LEFT_STICK_Y"]]) > DEAD_ZONE ||
@@ -2200,12 +2110,7 @@ namespace ocs2
         // 姿态控制模式:
         // linear.y -> 预留/侧向姿态通道
         // linear.z -> base高度偏移(下蹲)
-        // angular.z -> 禁止旋转，避免与下蹲语义冲突
-        if (std::abs(joystick_origin_axis(0)) > DEAD_ZONE && commad_line_target_(0) >= 0.0)
-        {
-          cmdVel.linear.x = commad_line_target_(0);
-          updated[0] = true;
-        }
+        // angular.z -> 入口处 axis_local(3)=0 已禁止旋转
         if (std::abs(axis_local(1)) > DEAD_ZONE)
         {
           cmdVel.linear.y = commad_line_target_(1);
@@ -2306,14 +2211,8 @@ namespace ocs2
         return false;
       }
 
-      const std::string active_controller = resolveAmpMemberName(current_controller);
-      if (active_controller.empty())
-      {
-        ROS_WARN("[JoyControl] change_amp_mode(%d) skipped: AMP family active member is unknown", mode);
-        return false;
-      }
       const std::string service_name =
-          "/humanoid_controller/" + active_controller + "/change_amp_mode";
+          "/humanoid_controller/" + current_controller + "/change_amp_mode";
       ros::ServiceClient amp_mode_client =
           nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>(service_name);
 
@@ -2458,7 +2357,7 @@ namespace ocs2
     }
 
     // 通用 /play_music 调用。music_number 透传给服务，支持纯文件名(从默认 music 目录解析)
-    // 或绝对路径(audio_player 用 os.path.join 处理，绝对路径会原样使用)。
+    // 或绝对路径(loundspeaker 用 os.path.join 处理，绝对路径会原样使用)。
     bool playMusic(const std::string& music_number)
     {
       kuavo_msgs::playmusic srv;
@@ -2695,33 +2594,27 @@ namespace ocs2
     bool resetGrabBoxDemo(bool reset)
     {
       const std::string service_name = "/grab_box_demo/reset_bt";
-      auto in_flight = grab_box_reset_in_flight_;
-      bool expected = false;
-      if (!in_flight->compare_exchange_strong(expected, true)) {
-        ROS_DEBUG("Grab box reset request already in flight");
+      ros::NodeHandle nh;
+
+      // 等待服务可用
+      if (!ros::service::waitForService(service_name, ros::Duration(1))) {
+        ROS_ERROR("Service %s not available", service_name.c_str());
         return false;
       }
 
-      std::thread([service_name, reset, in_flight]() {
-        ros::NodeHandle nh;
-        if (!ros::service::waitForService(service_name, ros::Duration(1))) {
-          ROS_ERROR("Service %s not available", service_name.c_str());
-          in_flight->store(false);
-          return;
-        }
+      // 创建服务代理
+      ros::ServiceClient client = nh.serviceClient<std_srvs::SetBool>(service_name);
+      std_srvs::SetBool srv;
+      srv.request.data = reset;
 
-        ros::ServiceClient client = nh.serviceClient<std_srvs::SetBool>(service_name);
-        std_srvs::SetBool srv;
-        srv.request.data = reset;
-        if (client.call(srv)) {
-          ROS_INFO("resetGrabBoxDemo call succeeded, received response: %s", srv.response.success ? "Success" : "Failure");
-        } else {
-          ROS_ERROR("Failed to call service %s", service_name.c_str());
-        }
-        in_flight->store(false);
-      }).detach();
-
-      return true;
+      // 调用服务
+      if (client.call(srv)) {
+        ROS_INFO("resetGrabBoxDemo call succeeded, received response: %s", srv.response.success ? "Success" : "Failure");
+        return srv.response.success; // 服务调用成功
+      } else {
+        ROS_ERROR("Failed to call service %s", service_name.c_str());
+        return false; // 服务调用失败
+      }
     }
 
     bool callExecuteArmAction(const std::string &action_name)
@@ -2795,37 +2688,6 @@ namespace ocs2
       return false;
     }
 
-    bool isActiveAmpFamilyMember(const std::string& name) const
-    {
-      return cached_amp_family_active_ &&
-          std::find(cached_amp_member_names_.begin(), cached_amp_member_names_.end(), name)
-              != cached_amp_member_names_.end();
-    }
-
-    // 只解析具体成员，不修改外层循环使用的名称缓存。
-    std::string resolveAmpMemberName(const std::string& controller_name) const
-    {
-      if (controller_name != "amp_assemble_controller")
-        return controller_name;
-      if (cached_amp_member_name_ == "amp_controller" ||
-          cached_amp_member_name_ == "amp_wild_controller" ||
-          cached_amp_member_name_ == "amp_run_controller" ||
-          cached_amp_member_name_ == "amp_wild_imp_controller" ||
-          cached_amp_member_name_ == "amp_walk_waq_controller")
-        return cached_amp_member_name_;
-      return "";
-    }
-
-    void updateAmpControllerState()
-    {
-      const bool old_is_amp = is_amp_controller_;
-      is_amp_controller_ = resolveAmpMemberName(cached_controller_name_) == "amp_controller";
-      if (!old_is_amp && is_amp_controller_)
-        ROS_INFO("[JoyControl] Entered AMP mode: right stick vertical control will be ignored");
-      else if (old_is_amp && !is_amp_controller_)
-        ROS_INFO("[JoyControl] Exited AMP mode: right stick vertical control restored");
-    }
-
     // 控制器名 TTL 缓存, 避免 100Hz 控制循环里高频调 service。
     // 缓存失败时保持上次结果, 启动初期未取到时按 false 处理(不误拦)。
     void refreshControllerCacheIfStale()
@@ -2837,11 +2699,6 @@ namespace ocs2
         if (getCurrentControllerName(name))
         {
           cached_controller_name_ = name;
-          if (isActiveAmpFamilyMember(name)) {
-            cached_amp_member_name_ = name;
-            cached_controller_name_ = "amp_assemble_controller";
-          }
-          updateAmpControllerState();
         }
         cached_controller_time_ = now;
       }
@@ -2850,7 +2707,7 @@ namespace ocs2
     bool isAmpControllerActive()
     {
       refreshControllerCacheIfStale();
-      return is_amp_controller_;
+      return cached_controller_name_ == "amp_controller";
     }
 
     bool isAmpHandControllerActive()
@@ -2954,9 +2811,6 @@ namespace ocs2
     ros::Subscriber gait_change_sub_;
     ros::Subscriber is_rl_controller_sub_;
     ros::Subscriber controller_switch_event_sub_;
-    ros::Subscriber amp_family_member_sub_;
-    ros::Subscriber amp_family_switch_event_sub_;
-    ros::Subscriber amp_family_status_sub_;
     ros::Subscriber amp_hand_mode_sub_;
     ros::Subscriber arm_ctrl_mode_sub_;
     ros::Subscriber dance_trajectory_state_sub_;
@@ -2964,13 +2818,10 @@ namespace ocs2
 
     // refreshControllerCacheIfStale() 的 TTL 缓存, 避免每帧 service call
     std::string cached_controller_name_;
-    std::string cached_amp_member_name_;
-    std::vector<std::string> cached_amp_member_names_;
-    bool cached_amp_family_active_{false};
     double cached_controller_time_{0.0};
     static constexpr double kControllerCacheTtl_{0.3};
     bool is_rl_controller_{false};  // 当前是否为RL控制器
-    bool is_amp_controller_{false};  // 当前执行者是否为 MANIPULATE（amp_controller）
+    bool is_amp_controller_{false};  // 当前是否为AMP控制器
     ocs2::scalar_array_t mpc_default_velocity_limits_{0.4, 0.2, 0.3, 0.4};  // 保存MPC默认速度限制
     int amp_hand_cmd_vel_line_x_limit_level_{1};  // 0=low, 1=default, 2=up
     double amp_hand_cmd_vel_line_x_default_{0.4};
@@ -3012,7 +2863,6 @@ namespace ocs2
     ros::Publisher waist_motion_pub_;
     ros::Publisher enable_waist_control_pub_;
     ros::Publisher slope_planning_pub_;
-    ros::Publisher amp_cycle_request_pub_;
     float total_mode_scale_{1.0};
     bool button_start_released_{true};
     // TargetTrajectories current_target_traj_;
@@ -3029,7 +2879,6 @@ namespace ocs2
     ros::ServiceClient switch_to_next_controller_client_;
     ros::ServiceClient switch_to_previous_controller_client_;
     ros::ServiceClient auto_gait_change_client_;
-    std::shared_ptr<std::atomic_bool> grab_box_reset_in_flight_{std::make_shared<std::atomic_bool>(false)};
     
     // 楼梯检测相关
     bool stair_detection_enabled_ = false;
@@ -3064,10 +2913,6 @@ namespace ocs2
     ros::ServiceClient execute_arm_action_client_;
     // Launch status
     ros::ServiceClient real_launch_status_client_;
-    ros::ServiceClient seat_sit_down_client_;
-    ros::ServiceClient seat_stand_up_client_;
-    bool seat_b_button_held_{false};   // 防重复：B 抬起后才允许下一轮 rising edge
-    bool seat_a_button_held_{false};   // 防重复：A 抬起后才允许下一轮 rising edge
     // Dance controller (SetString, 同 RLControllerManager::switchDanceControllerByStringCallback)
     ros::ServiceClient switch_dance_client_;
     // 搬运模式状态订阅（由 Python joy 驱动，C++ 仅读取用于早返）

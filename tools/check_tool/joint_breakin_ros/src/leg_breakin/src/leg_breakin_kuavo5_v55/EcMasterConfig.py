@@ -56,11 +56,6 @@ ENCODER_RANGE_TABLE = {
         7: BIT_17_18, 8: BIT_17_25, 9: BIT_17_18, 10: BIT_17_18, 11: BIT_17_18, 12: BIT_17_18,
         13: BIT_17_25
     },
-    57: {
-        1: BIT_17_18, 2: BIT_17_25, 3: BIT_17_18, 4: BIT_17_18, 5: BIT_17_18, 6: BIT_17_18,
-        7: BIT_17_18, 8: BIT_17_25, 9: BIT_17_18, 10: BIT_17_18, 11: BIT_17_18, 12: BIT_17_18,
-        13: BIT_17_25
-    },
     10045: {
         1: BIT_17_18, 2: BIT_17_10, 3: BIT_17_10, 4: BIT_17_18, 5: BIT_17_36, 6: BIT_17_36,
         7: BIT_17_18,8: BIT_17_10, 9: BIT_17_10, 10: BIT_17_18, 11: BIT_17_36, 12: BIT_17_36,
@@ -118,11 +113,6 @@ JOINT2SLAVE_TABLE = {
         13: 14,
     },
     55: {
-        1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7,
-        7: 8, 8: 9, 9: 10, 10: 11, 11: 12, 12: 13,
-        13: 14,
-    },
-    57: {
         1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7,
         7: 8, 8: 9, 9: 10, 10: 11, 11: 12, 12: 13,
         13: 14,
@@ -218,8 +208,6 @@ class EcMasterConfig:
             return "kuavo5_v53", 13
         elif robot_version == 55:
             return "kuavo5_v55", 13
-        elif robot_version == 57:
-            return "kuavo5_v55", 13
         else:
             print(f"\033[33mwarning: 机器人版本不存在, 使用默认值 'kuavo' 机器人类型\033[0m", file=sys.stderr)
             return "kuavo", 14
@@ -228,19 +216,15 @@ class EcMasterConfig:
         if driver_type == "elmo":
             return f"./config/ENI_config/elmo_{slave_num}_c500.xml"
         elif driver_type == "youda":
-            # 53/55 与 actuators_interface / hardware_plant 一致，使用 kpkd_ntc（硬件与 ENI 相同）
-            if self.robot_version in (53, 55):
-                return "./config/ENI_config/Kuavo5_T26_kpkd_ntc.xml"
+            # 55
+            if self.robot_version == 55:
+                return f"./config/ENI_config/kuavo5_55_version.xml"
+            if self.robot_version == 53:
+                return f"./config/ENI_config/Kuavo5_T26_yangxu.xml"
             return f"./config/ENI_config/Kuavo5_T25_kpkd.xml"
             # return f"./config/ENI_config/yd_{slave_num}_c501.xml"
         elif driver_type == "youda3":
             return f"./config/ENI_config/yd300_{slave_num}_c501.xml"
-        elif driver_type == "leju":
-            # 与 actuators_interface.cpp 中 53/55 + leju 一致
-            return "./config/ENI_config/leju_driver_T27_new.xml"
-        else:
-            print(f"\033[31merror: 不支持的驱动器类型 '{driver_type}'\033[0m", file=sys.stderr)
-            return None
 
     def build_command(self, eni_config_path):
         base_command = [

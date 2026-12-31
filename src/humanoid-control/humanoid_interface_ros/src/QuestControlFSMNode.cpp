@@ -1,6 +1,5 @@
 #include <ros/ros.h>
 #include <std_srvs/Trigger.h>
-#include <mutex>
 #include <string>
 #include <vector>
 #include "kuavo_msgs/JoySticks.h"
@@ -201,20 +200,17 @@ namespace ocs2
 
             std::string change_arm_mode_service_name = robot_type_ == 1 ? "/wheel_arm_change_arm_ctrl_mode" : "/humanoid_change_arm_ctrl_mode";
             change_arm_mode_service_client_ = nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>(change_arm_mode_service_name);
-            change_head_mode_service_VR_client_ = nodeHandle_.serviceClient<kuavo_msgs::SetHeadControlMode>("/head_control_node/set_head_control_mode");
+            change_head_mode_service_VR_client_ = nodeHandle_.serviceClient<kuavo_msgs::SetHeadControlMode>("/quest3/set_head_control_mode");
 
             change_arm_mode_service_VR_client_ = nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>("/change_arm_ctrl_mode");
 
             get_arm_mode_service_client_ = nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>("/humanoid_get_arm_ctrl_mode");
             whole_torso_ctrl_pub_ = nodeHandle_.advertise<std_msgs::Bool>("/vr_whole_torso_ctrl", 1);
-            more_posture_reset_pub_ =
-                nodeHandle_.advertise<std_msgs::Bool>("/rl_controller/more_posture_reset", 1);
 
             cmd_torso_pose_pub_ = nodeHandle_.advertise<geometry_msgs::PoseStamped>("/cmd_torso_pose_vr", 1);
             
             // 添加 enable_wbc_arm_trajectory_control 服务客户端
             enable_wbc_arm_trajectory_control_client_ = nodeHandle_.serviceClient<kuavo_msgs::changeArmCtrlMode>("/enable_wbc_arm_trajectory_control");
-            reset_arm_traj_to_stand_client_ = nodeHandle_.serviceClient<std_srvs::Trigger>("/humanoid_controller/reset_arm_traj_to_stand");
             
             // VR腰部控制动态Q矩阵服务客户端
             vr_waist_control_service_client_ = nodeHandle_.serviceClient<std_srvs::SetBool>("/humanoid/mpc/vr_waist_control");
@@ -246,8 +242,6 @@ namespace ocs2
 
             // 添加arm_collision_control服务
             arm_collision_control_service_ = nodeHandle_.advertiseService("/quest3/set_arm_collision_control", &QuestControlFSM::armCollisionControlCallback, this);
-            reset_vr_torso_state_service_ = nodeHandle_.advertiseService(
-                "/quest3/reset_vr_torso_state", &QuestControlFSM::resetVrTorsoStateCallback, this);
             bootstrap_wheel_arm_mode_service_ = nodeHandle_.advertiseService(
                 "/quest3/bootstrap_wheel_arm_mode", &QuestControlFSM::bootstrapWheelArmModeCallback, this);
             
@@ -260,23 +254,7 @@ namespace ocs2
             controller_switch_event_sub_ = nodeHandle_.subscribe<kuavo_msgs::ControllerSwitchEvent>(
                 "/humanoid_controller/controller_switch_event", 1,
                 [this](const kuavo_msgs::ControllerSwitchEvent::ConstPtr& msg) {
-                    {
-                        std::lock_guard<std::mutex> lock(active_controller_name_mutex_);
-                        active_controller_name_ = msg->to_controller;
-                    }
-
                     c_relative_base_limit_ = default_vr_cmdvel_limit_;
-
-                    // 使用当前控制器速度限制
-                    std::vector<double> velocity_limits;
-                    if (nodeHandle_.getParam("/velocity_limits", velocity_limits) &&
-                        velocity_limits.size() == 6)
-                    {
-                        c_relative_base_limit_[0] = velocity_limits[0];
-                        c_relative_base_limit_[1] = velocity_limits[1];
-                        c_relative_base_limit_[3] = velocity_limits[5];
-                    }
-
                     if (msg->to_controller == "amp_hand_controller")
                     {
                         nodeHandle_.param("/amp_hand_controller/ampVRcmdvelLinearXLimit",
@@ -347,24 +325,6 @@ namespace ocs2
             return -1;
             
         }
-
-        // issue #3714: 五代/5W 统一 VR 手臂按键逻辑
-        // X+B: 跟随(2)↔固定(0)；复位(1)态禁止
-        static int resolveVrArmModeForXb(int currentMode)
-        {
-            if (currentMode == 2) return 0;
-            if (currentMode == 0) return 2;
-            return -1;
-        }
-        // X+A: 跟随(2)↔复位(1)；固定(0)态允许复位
-        static int resolveVrArmModeForXa(int currentMode)
-        {
-            if (currentMode == 2) return 1;
-            if (currentMode == 1) return 2;
-            if (currentMode == 0) return 1;
-            return -1;
-        }
-
         void callSetArmModeSrv(int32_t mode)
         {
             kuavo_msgs::changeArmCtrlMode srv;
@@ -451,24 +411,6 @@ namespace ocs2
             else
             {
                 ROS_ERROR("Failed to call EnableWbcArmTrajectorySrv");
-            }
-        }
-
-        void callResetArmTrajToStandSrv()
-        {
-            if (!reset_arm_traj_to_stand_client_.waitForExistence(ros::Duration(0.5)))
-            {
-                ROS_WARN("reset_arm_traj_to_stand service not available, skipping call");
-                return;
-            }
-            std_srvs::Trigger srv;
-            if (reset_arm_traj_to_stand_client_.call(srv) && srv.response.success)
-            {
-                ROS_INFO("ResetArmTrajToStandSrv call successful: %s", srv.response.message.c_str());
-            }
-            else
-            {
-                ROS_WARN("Failed to replace arm_joint_trajectory_.pos with stand pose");
             }
         }
 
@@ -600,21 +542,6 @@ namespace ocs2
         {
             if (waist_dof_ == 0)
             {
-                return;
-            }
-
-            // VMP 的腰跟着全身参考走，偏离零位不是未结束的 VR 转腰。
-            // 只在当前正按着转腰键时挡住切换，松手后不必等腰关节回到 3° 内。
-            if (isVmpControllerActive())
-            {
-                if (isWaistTurnCommandActive())
-                {
-                    waist_amp_switch_guard_active_ = true;
-                    waist_near_zero_since_ = ros::Time(0);
-                    return;
-                }
-                waist_amp_switch_guard_active_ = false;
-                waist_near_zero_since_ = ros::Time(0);
                 return;
             }
 
@@ -776,61 +703,9 @@ namespace ocs2
             if (req.data) {
                 callSetArmModeSrv(0);
                 arm_ctrl_mode_ = 0;
-                arm_ctrl_mode_current_ = 0;
             }
             res.message = "Arm collision control set to " + std::string(req.data ? "true" : "false");
             ROS_INFO("Arm collision control set to %s", req.data ? "true" : "false");
-            return true;
-        }
-
-        bool resetVrTorsoStateCallback(std_srvs::Trigger::Request&, std_srvs::Trigger::Response& res)
-        {
-            const bool was_torso_control_enabled = torso_control_enabled_;
-            torso_control_enabled_ = false;
-
-            std_msgs::Bool whole_torso_ctrl_msg;
-            whole_torso_ctrl_msg.data = false;
-            whole_torso_ctrl_pub_.publish(whole_torso_ctrl_msg);
-
-            if (was_torso_control_enabled && robot_type_ != 1)
-            {
-                // 先通知 ReferenceManager 以当前命令为起点进行平滑回正，再清空 VR 的 /cmd_pose
-                callAutoGaitModeSrv(true);
-                callVRWaistControlSrv(false);
-
-                geometry_msgs::Twist cmd_pose;
-                cmd_pose_pub_.publish(cmd_pose);
-
-                if (waist_dof_ > 0)
-                {
-                    controlWaist(0.0);
-                }
-            }
-
-            torso_yaw_zero_ = 0.0;
-            torso_pitch_zero_ = 0.0;
-            torso_roll_zero_ = 0.0;
-            body_height_zero_ = 0.0;
-            body_x_zero_ = 0.0;
-            last_relative_height_ = 0.0;
-            last_body_pitch_ = 0.0;
-            last_body_yaw_ = 0.0;
-            accumulated_yaw_offset_ = 0.0;
-            torso_control_start_time_ = ros::Time(0);
-
-            // 退出 VR 时清掉低时延留下的 WBC 手臂轨迹标志。该标志活在仍在运行的
-            // humanoidController 里，只关掉 VR 节点不会自动置 0；残留会使后续
-            // G12 动作在 Phase2 入口用到过期的 /kuavo_arm_traj（kuavodevlab#5064）。
-            // 必须放在「腰部是否曾使能」判断之外：#5064 复现时腰部控制已经是关闭的。
-            callEnableWbcArmTrajectorySrv(0);
-            // 低时延最后一帧还留在 humanoidController 的 arm_joint_trajectory_.pos。
-            // 下次打开轨迹控制时，10Hz 滤波会先朝这帧抬一下。退出 VR 后换成站立姿态。
-            callResetArmTrajToStandSrv();
-
-            res.success = true;
-            res.message = was_torso_control_enabled ? "Torso control disabled (VR node shutdown reset)"
-                                                   : "Torso control already disabled (VR node shutdown reset)";
-            ROS_INFO("[QuestControlFSM] %s", res.message.c_str());
             return true;
         }
 
@@ -851,7 +726,6 @@ namespace ocs2
             callSetArmModeSrv(1);
             callWheelMpcControlMode(3);
             arm_ctrl_mode_ = 1;
-            arm_ctrl_mode_current_ = 1;
             res.success = true;
             res.message = "wheel arm mode initialized to 1";
             ROS_INFO("[QuestControlFSM] bootstrap_wheel_arm_mode -> mode 1");
@@ -1026,14 +900,12 @@ namespace ocs2
         {
             if(mode_msg->data.size() >= 2)
             {
-                arm_ctrl_mode_dual_feed_ = true;
                 arm_ctrl_mode_current_ = static_cast<int>(mode_msg->data[0]); // 兼容MPC发布 [current, desired]
                 arm_ctrl_mode_ = static_cast<int>(mode_msg->data[1]);
                 return;
             }
             if(mode_msg->data.size() == 1)
             {
-                arm_ctrl_mode_dual_feed_ = false; // 轮臂仅发布 current，无过渡态语义
                 arm_ctrl_mode_current_ = static_cast<int>(mode_msg->data[0]);
                 arm_ctrl_mode_ = static_cast<int>(mode_msg->data[0]); // 兼容轮臂发布 [current]
                 return;
@@ -1043,24 +915,10 @@ namespace ocs2
 
         void headCtrlModeCallback(const kuavo_msgs::headCtrlMode::ConstPtr &mode_msg)
         {
-            const bool hand_tracking_mode =
-                mode_msg->mode == "track_hand" || mode_msg->mode == "both_hands_midpoint" ||
-                mode_msg->mode == "left_hand" || mode_msg->mode == "right_hand" ||
-                mode_msg->mode == "active_hand" || mode_msg->mode == "auto_track_active" ||
-                mode_msg->mode == "fixed_main_hand" || mode_msg->mode == "fixed_left_hand" ||
-                mode_msg->mode == "fixed_right_hand";
-            if (hand_tracking_mode)
+            if (mode_msg->mode == "auto_track_active" || mode_msg->mode == "fixed_main_hand")
             {
                 use_auto_track_ = true;
-                if (mode_msg->mode == "left_hand" || mode_msg->mode == "fixed_left_hand")
-                {
-                    fixed_hand_ = "left";
-                }
-                else if (mode_msg->mode == "right_hand" || mode_msg->mode == "fixed_right_hand")
-                {
-                    fixed_hand_ = "right";
-                }
-                else if (mode_msg->mode == "fixed_main_hand" && !mode_msg->fixed_main_hand.empty())
+                if (mode_msg->mode == "fixed_main_hand")
                 {
                     fixed_hand_ = mode_msg->fixed_main_hand;
                 }
@@ -1230,10 +1088,6 @@ namespace ocs2
             {
                 nodeHandle_.getParam("/enable_vr_stop_robot", enable_vr_stop_robot_);
             }
-            if(nodeHandle_.hasParam("reset_joint_to_default"))
-            {
-                nodeHandle_.getParam("reset_joint_to_default", resetJointToDefault_);
-            }
 
             if (!rec_joystick_data_)
             {
@@ -1323,50 +1177,25 @@ namespace ocs2
 
             if (joystick_data_.left_first_button_pressed) // 左边第一个按钮按下了，切换模式
             {
-                // 参数可能在控制器节点启动后由 VR launch 设置，按键时刷新一次。
-                ros::param::getCached("/use_cpp_incremental_ik", use_cpp_incremental_ik_);
-                if (!joystick_data_prev_.right_second_button_pressed && joystick_data_.right_second_button_pressed) // X+B：固定↔恢复跟随
+                if (!joystick_data_prev_.right_second_button_pressed && joystick_data_.right_second_button_pressed) // X+B：保持姿态 or 自动摆手
                 {
-                    if (use_cpp_incremental_ik_)
-                    {
-                        ROS_INFO_THROTTLE(1.0, "[QuestControlFSM] X+B ignored in incremental VR mode.");
-                    }
-                    else if (isMoreControllerActive())
-                    {
-                        // MoRE 自己在 MoREController 内处理 X+B 手臂冻结/解冻，
-                        // 其他控制器继续由 FSM 切换 arm_mode。
-                        ROS_INFO_THROTTLE(1.0, "[QuestControlFSM] MoRE controller active, X+B arm toggle handled by MoRE controller.");
-                        return;
-                    }
-                    else
-                    {
-                        const int new_arm_mode = resolveVrArmModeForXb(arm_ctrl_mode_);
-                        if (new_arm_mode < 0)
-                        {
-                            ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] X+B ignored in arm mode %d (only allowed in follow/fix).", arm_ctrl_mode_);
-                            return;
-                        }
-                        std::cout << "[QuestControlFSM] change arm mode to :" << new_arm_mode << std::endl;
-                        callSetArmModeSrv(new_arm_mode);
-                    }
+                    auto new_arm_mode = (arm_ctrl_mode_!=0) ? 0 : 1;
+                    std::cout << "[QuestControlFSM] change arm mode to :" << new_arm_mode << std::endl;
+                    callSetArmModeSrv(new_arm_mode);
                 }
-                else if (!joystick_data_prev_.right_first_button_pressed && joystick_data_.right_first_button_pressed) // X+A：复位↔恢复跟随
+                else if (!joystick_data_prev_.right_first_button_pressed && joystick_data_.right_first_button_pressed) // X+A：外部控制 or 自动摆手
                 {
                     // 如果手臂碰撞控制中，手臂正在回归，回归完成会切换到手臂 KEEP 模式，此时再按 XA 继续手臂跟踪 
                     if (arm_collision_control_) {
                         arm_collision_control_ = false;
                         return;
                     }
-                    if (incrementalArmModeTransitionBlocksXa()) {
+                    ros::param::getCached("/use_cpp_incremental_ik", use_cpp_incremental_ik_);
+                    if (use_cpp_incremental_ik_ && arm_ctrl_mode_current_ != arm_ctrl_mode_) {
                         ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] arm mode transition is in progress, ignore X+A.");
                         return;
                     }
-                    const int new_arm_mode = resolveVrArmModeForXa(arm_ctrl_mode_);
-                    if (new_arm_mode < 0)
-                    {
-                        ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] X+A ignored in arm mode %d.", arm_ctrl_mode_);
-                        return;
-                    }
+                    auto new_arm_mode = (arm_ctrl_mode_!=2) ? 2 : 1;
                     std::cout << "[QuestControlFSM] change arm mode to :" << new_arm_mode << std::endl;
 
                     // 如果头部控制模式为主动手跟踪模式（auto_track_active），手臂复位时头部也自动回正
@@ -1388,9 +1217,7 @@ namespace ocs2
                         callVRSetHeadModeSrv(new_head_mode);
                     }
 
-                    if (only_half_up_body_ || isMoreControllerActive()) {
-                        // MoRE 的 X+A 由全局模式请求单点驱动。wrapper 已会转发到
-                        // /humanoid_change_arm_ctrl_mode，避免完整机路径重复调用两次。
+                    if (only_half_up_body_) {
                         callVRSetArmModeSrv(new_arm_mode);
                     }
                     else {
@@ -1431,13 +1258,6 @@ namespace ocs2
 
                         if(1 != robot_type_)
                         {
-                            if (isMoreControllerActive())
-                            {
-                                // 与退出复位共用同一 MoRE 私有 topic，保证快速重进时消息有序。
-                                std_msgs::Bool more_posture_reset_msg;
-                                more_posture_reset_msg.data = false;
-                                more_posture_reset_pub_.publish(more_posture_reset_msg);
-                            }
                             // 失能GaitReceiver的自动步态模式
                             callAutoGaitModeSrv(false);
                             // 调用VR腰部控制服务，启用VR腰部控制动态Q矩阵
@@ -1455,42 +1275,27 @@ namespace ocs2
                         whole_torso_ctrl_pub_.publish(whole_torso_ctrl_msg);
                         std::cout << "腰部控制模式已关闭" << std::endl;
 
-                        const bool more_controller_active = isMoreControllerActive();
                         if(1 != robot_type_)
                         {
-                            if (more_controller_active)
-                            {
-                                // MoRE 自己接管退出复位；不向共享 /cmd_pose 发布零值，
-                                // 避免通过退出零帧改写 MPC 与其他 RL 控制器的姿态缓存。
-                                std_msgs::Bool more_posture_reset_msg;
-                                more_posture_reset_msg.data = true;
-                                more_posture_reset_pub_.publish(more_posture_reset_msg);
-                            }
-                            else
-                            {
-                                // MPC 及其他 RL 控制器沿用原路径：仍发布最后姿态，
-                                // 后续 auto-gait / VR-waist 服务调用保持不变。
-                                geometry_msgs::Twist cmd_pose;
-                                cmd_pose.linear.z = last_relative_height_;
-                                cmd_pose.angular.y = last_body_pitch_;
-                                cmd_pose_pub_.publish(cmd_pose);
-                            }
+                            // 发送最后一帧，使用记录的relative_height和body_pitch
+                            geometry_msgs::Twist cmd_pose;
+                            cmd_pose.linear.x = 0.0;
+                            cmd_pose.linear.y = 0.0;
+                            cmd_pose.linear.z = last_relative_height_;  // 使用记录的相对高度
+                            cmd_pose.angular.x = 0.0;
+                            cmd_pose.angular.y = last_body_pitch_;      // 使用记录的body_pitch
+                            cmd_pose.angular.z = 0.0;  // 基于当前位置旋转（偏航）的角度，单位为弧度 (radian)
+                            cmd_pose_pub_.publish(cmd_pose);
 
+                            
                             // 使能GaitReceiver的自动步态模式
                             callAutoGaitModeSrv(true);
                             // 调用VR腰部控制服务，禁用VR腰部控制动态Q矩阵
                             callVRWaistControlSrv(false);
                         }
 
-                        if (more_controller_active)
-                        {
-                            std::cout << "躯干控制退出，已请求 MoRE 平滑恢复默认站姿" << std::endl;
-                        }
-                        else
-                        {
-                            std::cout << "腰部控制模式已关闭，发送最后一帧 - 相对高度: " << last_relative_height_
-                                      << ", body_pitch: " << last_body_pitch_ << std::endl;
-                        }
+                        std::cout << "腰部控制模式已关闭，发送最后一帧 - 相对高度: " << last_relative_height_ 
+                                  << ", body_pitch: " << last_body_pitch_ << std::endl;
                     }
                     return;
                 }
@@ -1567,36 +1372,19 @@ namespace ocs2
 
             if (joystick_data_.left_first_button_pressed)
             {
-                // 参数可能在控制器节点启动后由 VR launch 设置，按键时刷新一次。
-                ros::param::getCached("/use_cpp_incremental_ik", use_cpp_incremental_ik_);
-                if (!joystick_data_prev_.right_second_button_pressed && joystick_data_.right_second_button_pressed)  // X+B：固定↔恢复跟随
+                if (!joystick_data_prev_.right_second_button_pressed && joystick_data_.right_second_button_pressed)  // 锁定或解锁手臂
                 {
-                    const int new_arm_ctrl_mode_wheel_ = resolveVrArmModeForXb(arm_ctrl_mode_);
-                    if (new_arm_ctrl_mode_wheel_ < 0)
-                    {
-                        ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] X+B ignored in arm mode %d (only allowed in follow/fix).", arm_ctrl_mode_);
-                        return;
-                    }
+                    auto new_arm_ctrl_mode_wheel_ = (arm_ctrl_mode_ != 0) ? 0 : 2;
                     callSetArmModeSrv(new_arm_ctrl_mode_wheel_);
                     std::cout << "[QuestControlFSM] change arm mode to :" << new_arm_ctrl_mode_wheel_ << std::endl;
                 }
-                else if (!joystick_data_prev_.right_first_button_pressed && joystick_data_.right_first_button_pressed)  // X+A：复位↔恢复跟随
+                else if (!joystick_data_prev_.right_first_button_pressed && joystick_data_.right_first_button_pressed)  // 跟随或外部控制模式
                 {
                     if (arm_collision_control_) {
                         arm_collision_control_ = false;
                         return;
                     }
-                    if (incrementalArmModeTransitionBlocksXa()) {
-                        ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] arm mode transition is in progress, ignore X+A.");
-                        return;
-                    }
-                    const int new_arm_ctrl_mode_wheel_ = resolveVrArmModeForXa(arm_ctrl_mode_);
-                    if (new_arm_ctrl_mode_wheel_ < 0)
-                    {
-                        ROS_WARN_THROTTLE(1.0, "[QuestControlFSM] X+A ignored in arm mode %d.", arm_ctrl_mode_);
-                        return;
-                    }
-                    
+                    auto new_arm_ctrl_mode_wheel_ = (arm_ctrl_mode_ != 1) ? 1 : 2;
                     std::cout << "[QuestControlFSM] change arm mode to :" << new_arm_ctrl_mode_wheel_ << std::endl;
 
                     // 如果头部控制模式为主动手跟踪模式（auto_track_active），手臂复位时头部也自动回正
@@ -1735,6 +1523,7 @@ namespace ocs2
             // 控制腰部yaw（左右转动）
             float yaw_sensitivity = static_cast<float>(waist_yaw_max_angle_deg_); // 灵敏度，从配置文件读取
             float target_yaw = -1 * right_x * yaw_sensitivity;
+            std::cout << "controling torso_yaw: " << target_yaw << std::endl;
             controlWaist(target_yaw);
         }
 
@@ -1745,8 +1534,8 @@ namespace ocs2
             kuavo_msgs::robotWaistControl msg;
             msg.header.stamp = ros::Time::now();
             msg.data.data.resize(1);
-            msg.data.data[0] = waist_yaw;
-            ROS_INFO_THROTTLE(2.0, "[QuestControlFSM] waist_yaw: %.2f deg (max %.0f deg)", waist_yaw, max_angle);
+            msg.data.data[0] =  waist_yaw;
+            std::cout << "waist_yaw:" << waist_yaw <<std::endl;
             waist_motion_pub_.publish(msg);
         }
         
@@ -1770,39 +1559,6 @@ namespace ocs2
         void isRlControllerCallback(const std_msgs::Float64::ConstPtr& msg)
         {
             is_rl_controller_ = (std::abs(msg->data) > 0.5);
-        }
-
-        bool isMoreControllerActive()
-        {
-            std::lock_guard<std::mutex> lock(active_controller_name_mutex_);
-            return active_controller_name_ == "more_controller";
-        }
-
-        bool isVmpControllerActive()
-        {
-            std::lock_guard<std::mutex> lock(active_controller_name_mutex_);
-            return active_controller_name_ == "vmp_controller";
-        }
-
-        bool isMpcControllerActive()
-        {
-            std::lock_guard<std::mutex> lock(active_controller_name_mutex_);
-            return active_controller_name_.empty() || active_controller_name_ == "mpc";
-        }
-
-        // MPC 用 [current, desired] 表示手臂模式交接。RL/VMP 期间 MPC 暂停，current 会停住，
-        // 交接永不结束。这时仍要让 X+A 按 desired 在复位(1)和增量跟随(2)之间切换。
-        bool incrementalArmModeTransitionBlocksXa()
-        {
-            if (!use_cpp_incremental_ik_ || !arm_ctrl_mode_dual_feed_)
-            {
-                return false;
-            }
-            if (arm_ctrl_mode_current_ == arm_ctrl_mode_)
-            {
-                return false;
-            }
-            return isMpcControllerActive();
         }
         
         bool useLegacyWheelVr() const
@@ -1865,44 +1621,21 @@ namespace ocs2
             hand_wrench_enabled_ = false;
         }
 
-        // 获取当前步态名称。单步转向每个摇杆周期都会问一次，服务在控制器起来前和关机后都不存在。
-        // 这时 call() 会马上失败；按周期打 ERROR 就会刷屏。失败后隔一段时间再试，关机过程不再调用。
+        // 获取当前步态名称
         std::string getCurrentGaitName()
         {
-            if (!ros::ok())
-            {
-                return "";
-            }
-
-            const ros::Time now = ros::Time::now();
-            if (!gait_name_retry_time_.isZero() && now < gait_name_retry_time_)
-            {
-                return "";
-            }
-
             kuavo_msgs::getCurrentGaitName srv;
-            if (!get_current_gait_name_service_client_.call(srv))
-            {
-                gait_name_retry_time_ = now + ros::Duration(0.5);
-                if (gait_name_service_available_)
-                {
-                    ROS_WARN_THROTTLE(5.0, "/humanoid_get_current_gait_name call failed, retry in 0.5s");
+            if (get_current_gait_name_service_client_.call(srv)) {
+                if (srv.response.success) {
+                    return srv.response.gait_name;
+                } else {
+                    ROS_WARN("Failed to get current gait name - service returned success: false");
+                    return "";
                 }
-                else
-                {
-                    ROS_DEBUG_THROTTLE(5.0, "/humanoid_get_current_gait_name is not available yet");
-                }
+            } else {
+                ROS_ERROR("Failed to call /humanoid_get_current_gait_name service");
                 return "";
             }
-
-            gait_name_retry_time_ = ros::Time(0);
-            gait_name_service_available_ = true;
-            if (srv.response.success)
-            {
-                return srv.response.gait_name;
-            }
-            ROS_WARN_THROTTLE(5.0, "Failed to get current gait name - service returned success: false");
-            return "";
         }
 
         void updateSingleStepTurning()
@@ -2217,7 +1950,6 @@ namespace ocs2
         ros::Publisher stop_pub_;
         ros::Publisher vel_control_pub_;
         ros::Publisher whole_torso_ctrl_pub_;
-        ros::Publisher more_posture_reset_pub_;
         geometry_msgs::Twist cmdVel_;
 
         ros::ServiceClient change_arm_mode_service_client_;
@@ -2226,13 +1958,11 @@ namespace ocs2
         ros::ServiceClient get_arm_mode_service_client_;
 
         ros::ServiceClient enable_wbc_arm_trajectory_control_client_;
-        ros::ServiceClient reset_arm_traj_to_stand_client_;
         ros::ServiceClient vr_waist_control_service_client_;  // VR腰部控制动态Q矩阵服务客户端
         ros::ServiceClient auto_gait_mode_service_client_;    // GaitReceiver自动步态模式服务客户端
         ros::ServiceClient control_mode_client_;              // MPC控制模式切换服务客户端
         ros::ServiceClient switch_to_next_controller_client_; // 切换控制器服务客户端
         ros::ServiceServer arm_collision_control_service_;
-        ros::ServiceServer reset_vr_torso_state_service_;
         ros::ServiceServer bootstrap_wheel_arm_mode_service_;
 
         // 腰部控制相关的订阅者和发布者
@@ -2253,8 +1983,7 @@ namespace ocs2
         bool suppress_next_quest3_head_fixed_intent_{false};
         bool quest3_arm_reset_head_snapshot_active_{false};
         int arm_ctrl_mode_current_{2};
-        int arm_ctrl_mode_{1};  // #4019: VR 未收到 MPC 发布前视为 mode1，首次 X+A 应 1→2 激活；#3992 的 dual_feed 守卫已单独修复
-        bool arm_ctrl_mode_dual_feed_{false};
+        int arm_ctrl_mode_{1};
         
         std::string head_ctrl_mode_{"vr_follow"};
         std::string last_head_ctrl_mode_;
@@ -2282,11 +2011,10 @@ namespace ocs2
         // 腰部控制相关变量
         bool torso_control_enabled_;
         bool control_torso_{false};  // 是否允许启动腰部控制
-        bool resetJointToDefault_{true}; // 进入增量控制时是否重置关节到默认位置
         bool enable_vr_stop_robot_{true};  // 是否允许 VR 手柄 X+Y 触发 stop_robot
         bool single_hand_torso_active_;  // 单手摇杆控躯干模式激活标志（来自 /single_hand_torso_active）
         ros::Subscriber single_hand_torso_active_sub_;
-
+        
         // 末端力控制相关变量
         bool hand_wrench_enabled_;  // 末端力施加状态
         double current_hand_wrench_item_mass_;
@@ -2339,8 +2067,6 @@ namespace ocs2
         
         ros::ServiceClient get_current_gait_service_client_;
         ros::ServiceClient get_current_gait_name_service_client_;
-        ros::Time gait_name_retry_time_;                 // 步态名服务失败后的下次重试时刻
-        bool gait_name_service_available_{false};        // 本次进程里是否成功调用过步态名服务
         
         // 控制器切换保护相关变量
         bool controller_switching_{false};              // 标志控制器是否正在切换
@@ -2351,8 +2077,6 @@ namespace ocs2
         ros::Subscriber is_rl_controller_sub_;          // RL控制器状态订阅者
         ros::Subscriber controller_switch_event_sub_;
         bool is_rl_controller_{false};                 // 当前是否为RL控制器
-        std::mutex active_controller_name_mutex_;
-        std::string active_controller_name_{"mpc"};  // latched 切换事件会覆盖该安全默认值
         
         bool vr_torso_arm_locked_{false};              // 手臂是否被锁定（用于X+B奇偶判断）
     };

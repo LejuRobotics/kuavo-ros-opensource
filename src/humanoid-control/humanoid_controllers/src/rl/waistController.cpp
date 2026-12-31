@@ -35,33 +35,25 @@ WaistController::WaistController(ros::NodeHandle& nh, size_t joint_waist_num,
   // 模式2相关
   raw_mode2_waist_target_q_.resize(joint_waist_num_);
   raw_mode2_waist_target_q_.setZero();
-  buffered_mode2_waist_target_q_.resize(joint_waist_num_);
-  buffered_mode2_waist_target_q_.setZero();
   mode2_waist_target_received_ = false;
-  buffered_mode2_waist_target_received_ = false;
-  buffered_waist_enable_ = false;
   
   // 控制参数
   waist_kp_.resize(joint_waist_num_);
   waist_kd_.resize(joint_waist_num_);
   
-  // 初始化互斥的 generic/action 腰部输入订阅者。
+  // 初始化订阅者（订阅/robot_waist_motion_data话题）
   if (joint_waist_num_ > 0)
   {
     waist_traj_sub_ = nh_.subscribe<kuavo_msgs::robotWaistControl>(
       "/robot_waist_motion_data", 10,
       boost::bind(&WaistController::waistTrajectoryCallback, this, _1));
-    action_waist_traj_sub_ = nh_.subscribe<kuavo_msgs::robotWaistControl>(
-      "/robot_action_waist_motion_data", 10,
-      boost::bind(&WaistController::offlineActionWaistTrajectoryCallback, this, _1));
     
     // 订阅腰部控制使能话题
     enable_waist_control_sub_ = nh_.subscribe<std_msgs::Bool>(
       "/humanoid_controller/enable_waist_control", 10,
       boost::bind(&WaistController::enableWaistControlCallback, this, _1));
     
-    ROS_INFO("[WaistController] Subscribed to generic/action waist inputs and "
-             "/humanoid_controller/enable_waist_control (is_real=%d)", is_real_);
+    ROS_INFO("[WaistController] Subscribed to /humanoid_controller/enable_waist_control (is_real=%d)", is_real_);
   }
 }
 
@@ -71,13 +63,6 @@ WaistController::~WaistController()
 
 void WaistController::reset()
 {
-  {
-    std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-    offline_action_input_active_.store(false, std::memory_order_relaxed);
-    external_input_owner_epoch_.fetch_add(1, std::memory_order_acq_rel);
-    clearExternalInputTargetsLocked();
-  }
-
   // 重置插值状态
   waist_is_interpolating_ = false;
   
@@ -85,8 +70,8 @@ void WaistController::reset()
   desire_waist_q_ = current_waist_pos_;
   desire_waist_v_ = current_waist_vel_;
   
-  // 重置模式2的目标（已在 input owner 锁内清理）
-  buffered_waist_enable_ = false;
+  // 重置模式2的目标
+  mode2_waist_target_received_ = false;
   
   // 重置滤波器状态到当前位置
   if (waist_filter_initialized_)
@@ -189,8 +174,6 @@ void WaistController::update(const ros::Time& time,
     waist_filter_initialized_ = true;
     ROS_INFO("[WaistController] First-order filter initialized: dt=%.4f s, cutoff=%.1f Hz", dt, mode2_cutoff_freq_);
   }
-
-  applyBufferedExternalCommandIfReady();
   
   // 根据当前模式更新期望状态
   if (waist_control_mode_ == 1)
@@ -271,55 +254,6 @@ bool WaistController::changeMode(int target_mode)
   return true;
 }
 
-void WaistController::setExternalCommandBufferCallback(std::function<bool()> callback)
-{
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  external_command_buffer_callback_ = std::move(callback);
-}
-
-void WaistController::setOfflineActionInputActive(bool active)
-{
-  std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-  const bool previous = offline_action_input_active_.load(std::memory_order_relaxed);
-  if (previous == active)
-  {
-    return;
-  }
-
-  // Publish ownership before releasing the mutex. Both producer callbacks take
-  // the same mutex before checking it, so no callback from the old owner can
-  // write a target after this cleanup.
-  offline_action_input_active_.store(active, std::memory_order_relaxed);
-  external_input_owner_epoch_.fetch_add(1, std::memory_order_acq_rel);
-  clearExternalInputTargetsLocked();
-  if (active)
-  {
-    // Ownership can be transferred while the waist is already in mode 2. In
-    // that case changeMode(2) is a no-op, so seed a measured-pose hold here as
-    // well. This prevents the prepare->first-action-frame gap from commanding
-    // a zero waist target.
-    desire_waist_q_ = current_waist_pos_;
-    desire_waist_v_ = current_waist_vel_;
-    raw_mode2_waist_target_q_ = current_waist_pos_;
-    mode2_waist_target_received_ = true;
-    if (waist_filter_initialized_)
-    {
-      waist_joint_pos_filter_.reset(current_waist_pos_);
-      waist_joint_vel_filter_.reset(current_waist_vel_);
-    }
-  }
-  ROS_INFO("[WaistController] Mode-2 input owner -> %s; cleared stale external targets",
-           active ? "offline action" : "generic/VR");
-}
-
-void WaistController::clearExternalInputTargetsLocked()
-{
-  raw_mode2_waist_target_q_.setZero();
-  buffered_mode2_waist_target_q_.setZero();
-  mode2_waist_target_received_ = false;
-  buffered_mode2_waist_target_received_ = false;
-}
-
 void WaistController::applyModeChange(int target_mode)
 {
   if (target_mode == waist_control_mode_)
@@ -332,58 +266,46 @@ void WaistController::applyModeChange(int target_mode)
   if (target_mode == 1)
   {
     // 模式1：RL控制
-    // 使用 smoothstep 从当前位置平滑过渡到默认腰部位置（与 ArmController 一致）
-
+    // 目标设置为默认腰部位置，通过低通滤波器平滑过渡
+    // 不重置滤波器，让滤波器从当前状态平滑过渡到默认位置
+    
+    // 检查当前位置和默认位置的差异
     Eigen::VectorXd error = default_waist_pos_ - current_waist_pos_;
     double error_norm = error.norm();
     std::cout << "error_norm" << error_norm << std::endl;
     std::cout << "default_waist_pos_" << default_waist_pos_.transpose() << std::endl;
     std::cout << "current_waist_pos_" << current_waist_pos_.transpose() << std::endl;
-
-    // 保存当前期望位置作为插值起点（平滑衔接当前状态）
-    desire_waist_q_ = current_waist_pos_;
-    desire_waist_v_ = current_waist_vel_;
-
-    waist_interpolation_start_time_ = ros::Time::now();
-    waist_interpolation_start_pos_ = current_waist_pos_;
-    // 动态计算时长：最大关节偏差 / 插值速度 (0.5 rad/s)，下限 0.1s
-    const double max_dist = error.cwiseAbs().maxCoeff();
-    const double waist_interp_velocity = 0.5;
-    waist_interpolation_duration_ = std::max(1.5 * max_dist / waist_interp_velocity, 0.1);
-
-    waist_is_interpolating_ = true;
+    // 使用阈值（0.05 rad，约3度）来判断是否需要插值
+    const double waist_tracking_error_threshold = 0.02;
+    
+    if (error_norm > waist_tracking_error_threshold)
+    {
+      // 差异较大，标记为插值状态，使用低通滤波器平滑过渡到默认位置
+      waist_is_interpolating_ = true;
+      ROS_INFO("[WaistController] Switching to Mode 1: will use low-pass filter to transition to default position (error=%.4f rad, cutoff=%.1f Hz)", 
+               error_norm, mode2_cutoff_freq_);
+    }
+    else
+    {
+      // 差异较小，直接设置为默认位置，不需要插值
+      desire_waist_q_ = default_waist_pos_;
+      desire_waist_v_ = Eigen::VectorXd::Zero(joint_waist_num_);
+      waist_is_interpolating_ = false;
+      ROS_INFO("[WaistController] Switching to Mode 1: already at default position");
+    }
     mode2_waist_target_received_ = false;
-
-    ROS_INFO("[WaistController] Switching to Mode 1: smoothstep to default (error=%.4f rad, duration=%.2f s)",
-             error_norm, waist_interpolation_duration_);
-
+    
     ROS_INFO("[WaistController] Switching to Mode 1: RL control");
   }
   else if (target_mode == 2)
   {
-    if (offline_action_input_active_.load(std::memory_order_acquire))
+    mode2_waist_target_received_ = false;
     {
-      // MoRE prepare transfers ownership before switching mode. Hold the
-      // measured pose until the first action frame arrives; commanding zero in
-      // the prepare->first-frame gap creates a visible waist snap.
-      desire_waist_q_ = current_waist_pos_;
-      desire_waist_v_ = current_waist_vel_;
-      raw_mode2_waist_target_q_ = current_waist_pos_;
-      mode2_waist_target_received_ = true;
-      if (waist_filter_initialized_)
-      {
-        waist_joint_pos_filter_.reset(current_waist_pos_);
-        waist_joint_vel_filter_.reset(current_waist_vel_);
-      }
-    }
-    else
-    {
-      mode2_waist_target_received_ = false;
       desire_waist_q_.setZero();
       desire_waist_v_.setZero();
       raw_mode2_waist_target_q_.setZero();
+      waist_is_interpolating_ = true;  // 模式2始终填充命令消息
     }
-    waist_is_interpolating_ = true;  // 模式2始终填充命令消息
     ROS_INFO("[WaistController] Switching to Mode 2: external control (cutoff=%.1f Hz, target_received=%d)", 
              mode2_cutoff_freq_, mode2_waist_target_received_);
   }
@@ -392,28 +314,49 @@ void WaistController::applyModeChange(int target_mode)
 void WaistController::updateMode1(double dt)
 {
   // 模式1：RL控制
-  // 如果正在插值到默认位置，使用 smoothstep 平滑过渡（与 ArmController 一致）
+  // 如果正在插值到默认位置，使用低通滤波器平滑过渡
   if (waist_is_interpolating_)
   {
-    const double elapsed = (ros::Time::now() - waist_interpolation_start_time_).toSec();
-    const double duration = std::max(waist_interpolation_duration_, 0.001);
-    double alpha = std::min(elapsed / duration, 1.0);
-
-    if (alpha >= 1.0)
+    // 使用低通滤波器从当前位置平滑过渡到默认位置
+    desire_waist_q_ = waist_joint_pos_filter_.update(default_waist_pos_);
+    
+    // 通过位置差分计算速度
+    static Eigen::VectorXd prev_filtered_pos_mode1;
+    static bool first_call_mode1 = true;
+    
+    if (first_call_mode1)
     {
-      // 插值完成，RL控制器接管
+      prev_filtered_pos_mode1 = desire_waist_q_;
+      first_call_mode1 = false;
+    }
+    
+    if (prev_filtered_pos_mode1.size() != joint_waist_num_)
+    {
+      prev_filtered_pos_mode1 = desire_waist_q_;
+    }
+    
+    // 计算速度：v = (q_current - q_prev) / dt
+    Eigen::VectorXd computed_vel = (desire_waist_q_ - prev_filtered_pos_mode1) / dt;
+    
+    // 对计算出的速度进行低通滤波
+    desire_waist_v_ = waist_joint_vel_filter_.update(computed_vel);
+    
+    prev_filtered_pos_mode1 = desire_waist_q_;
+    
+    // 检查误差，如果小于阈值则结束插值，让RL控制器完全接管
+    Eigen::VectorXd error = default_waist_pos_ - desire_waist_q_;
+    double error_norm = error.norm();
+    const double waist_tracking_error_threshold = 0.02;
+    
+    if (error_norm <= waist_tracking_error_threshold)
+    {
+      // 误差小于阈值，结束插值
+      waist_joint_pos_filter_.reset(default_waist_pos_);
       desire_waist_q_ = default_waist_pos_;
       desire_waist_v_ = Eigen::VectorXd::Zero(joint_waist_num_);
       waist_is_interpolating_ = false;
-      ROS_INFO("[WaistController] Mode 1 smoothstep completed (elapsed=%.2f s)", elapsed);
-    }
-    else
-    {
-      // smoothstep: s = 3τ² - 2τ³，零速起止
-      const double s = alpha * alpha * (3.0 - 2.0 * alpha);
-      desire_waist_q_ = waist_interpolation_start_pos_
-                      + s * (default_waist_pos_ - waist_interpolation_start_pos_);
-      desire_waist_v_ = (default_waist_pos_ - waist_interpolation_start_pos_) / duration;
+      first_call_mode1 = true;  // 重置静态变量，为下次插值做准备
+      ROS_INFO("[WaistController] Mode 1 interpolation completed, RL controller takes over (error=%.4f rad)", error_norm);
     }
   }
   // 插值完成后，不更新命令消息，让RL控制器完全接管
@@ -466,44 +409,6 @@ void WaistController::updateMode2(double dt)
 
 void WaistController::waistTrajectoryCallback(const kuavo_msgs::robotWaistControl::ConstPtr& msg)
 {
-  std::uint64_t owner_epoch = 0;
-  {
-    std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-    if (offline_action_input_active_.load(std::memory_order_relaxed))
-    {
-      ROS_DEBUG_THROTTLE(1.0, "[WaistController] Ignore generic waist target while offline action owns input");
-      return;
-    }
-    owner_epoch = external_input_owner_epoch_.load(std::memory_order_acquire);
-  }
-
-  // Avoid owner->manager / manager->owner lock inversion. The epoch check
-  // below also rejects a message delayed across a complete action session.
-  std::function<bool()> external_command_buffer_callback;
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    external_command_buffer_callback = external_command_buffer_callback_;
-  }
-  const bool should_buffer =
-      external_command_buffer_callback && external_command_buffer_callback();
-
-  std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-  if (offline_action_input_active_.load(std::memory_order_relaxed) ||
-      external_input_owner_epoch_.load(std::memory_order_acquire) != owner_epoch)
-  {
-    ROS_DEBUG_THROTTLE(1.0, "[WaistController] Ignore generic waist target while offline action owns input");
-    return;
-  }
-  if (should_buffer)
-  {
-    if (storeMode2WaistTarget(*msg, buffered_mode2_waist_target_q_))
-    {
-      buffered_mode2_waist_target_received_ = true;
-    }
-    ROS_DEBUG_THROTTLE(1.0, "[WaistController] Buffer waist trajectory until manipulation controller is active");
-    return;
-  }
-
   // 只在模式2（外部控制）时处理
   if (waist_control_mode_ != 2)
   {
@@ -518,160 +423,42 @@ void WaistController::waistTrajectoryCallback(const kuavo_msgs::robotWaistContro
     return;
   }
   
-  if (!storeMode2WaistTarget(*msg, raw_mode2_waist_target_q_))
+  // 检查消息数据维度
+  if (msg->data.data.size() != joint_waist_num_)
   {
+    ROS_WARN("[WaistController] Waist trajectory dimension mismatch: expected=%zu, got=%zu",
+             joint_waist_num_, msg->data.data.size());
     return;
   }
-
+  
+  // 腰部关节角度限制（与WaistKinematics和Python SDK保持一致）
+  // waist_yaw_joint: [-180°, 180°] = [-π, π]
+  static constexpr double WAIST_YAW_MIN_DEG = -30.0;
+  static constexpr double WAIST_YAW_MAX_DEG = 30.0;
+  
+  // 提取目标位置（从度转换为弧度，添加角度限制）
+  for (size_t i = 0; i < joint_waist_num_; ++i)
+  {
+    double angle_deg = msg->data.data[i];
+    
+    // 限制角度范围（与Python SDK保持一致：-180°到180°）
+    if (angle_deg < WAIST_YAW_MIN_DEG || angle_deg > WAIST_YAW_MAX_DEG)
+    {
+      ROS_WARN("[WaistController] Waist joint %zu angle %.2f° exceeds limit [%.0f°, %.0f°], clamping",
+               i, angle_deg, WAIST_YAW_MIN_DEG, WAIST_YAW_MAX_DEG);
+      angle_deg = std::clamp(angle_deg, WAIST_YAW_MIN_DEG, WAIST_YAW_MAX_DEG);
+    }
+    
+    raw_mode2_waist_target_q_(i) = angle_deg * M_PI / 180.0;  // 度转弧度
+  }
+  
   // 标记已收到模式2输入（期望速度和位置将在 updateMode2 的三次多项式插值中计算）
   mode2_waist_target_received_ = true;
 }
 
-void WaistController::offlineActionWaistTrajectoryCallback(
-    const kuavo_msgs::robotWaistControl::ConstPtr& msg)
-{
-  std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-  if (!offline_action_input_active_.load(std::memory_order_relaxed))
-  {
-    ROS_DEBUG_THROTTLE(1.0, "[WaistController] Ignore offline-action waist target while generic input owns control");
-    return;
-  }
-
-  // Offline actions do not participate in the generic auto-switch/buffer path:
-  // MoRE must establish mode 2 and enable waist replacement before transferring
-  // ownership to this input.
-  if (waist_control_mode_ != 2)
-  {
-    ROS_WARN_THROTTLE(1.0,
-                      "[WaistController] Offline-action waist target received in mode %d (expected 2). Ignoring.",
-                      waist_control_mode_);
-    return;
-  }
-  if (!waist_control_enabled_ || joint_waist_num_ == 0)
-  {
-    ROS_WARN_THROTTLE(1.0,
-                      "[WaistController] Offline-action waist target ignored: enabled=%d, joint_waist_num_=%zu",
-                      waist_control_enabled_, joint_waist_num_);
-    return;
-  }
-  if (!storeMode2WaistTarget(*msg, raw_mode2_waist_target_q_))
-  {
-    return;
-  }
-
-  mode2_waist_target_received_ = true;
-}
-
-void WaistController::applyBufferedExternalCommandIfReady()
-{
-  if (!buffered_waist_enable_ && !buffered_mode2_waist_target_received_)
-  {
-    return;
-  }
-
-  std::function<bool()> external_command_buffer_callback;
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    external_command_buffer_callback = external_command_buffer_callback_;
-  }
-  if (external_command_buffer_callback && external_command_buffer_callback())
-  {
-    return;
-  }
-
-  if (buffered_waist_enable_)
-  {
-    waist_control_enabled_ = true;
-    if (waist_control_mode_ == 1)
-    {
-      changeMode(2);
-    }
-    buffered_waist_enable_ = false;
-    ROS_INFO("[WaistController] Applied buffered waist enable after manipulation controller became active");
-  }
-
-  if (buffered_mode2_waist_target_received_ && waist_control_mode_ == 2 && waist_control_enabled_)
-  {
-    raw_mode2_waist_target_q_ = buffered_mode2_waist_target_q_;
-    mode2_waist_target_received_ = true;
-    buffered_mode2_waist_target_received_ = false;
-    ROS_INFO("[WaistController] Applied buffered waist trajectory after manipulation controller became active");
-  }
-}
-
-bool WaistController::storeMode2WaistTarget(const kuavo_msgs::robotWaistControl& msg,
-                                            Eigen::VectorXd& target_q) const
-{
-  if (msg.data.data.size() != joint_waist_num_)
-  {
-    ROS_WARN("[WaistController] Waist trajectory dimension mismatch: expected=%zu, got=%zu",
-             joint_waist_num_, msg.data.data.size());
-    return false;
-  }
-  if (target_q.size() != static_cast<int>(joint_waist_num_))
-  {
-    target_q = Eigen::VectorXd::Zero(joint_waist_num_);
-  }
-
-  static constexpr double WAIST_YAW_MIN_DEG = -30.0;
-  static constexpr double WAIST_YAW_MAX_DEG = 30.0;
-  for (size_t i = 0; i < joint_waist_num_; ++i)
-  {
-    double angle_deg = msg.data.data[i];
-    if (angle_deg < WAIST_YAW_MIN_DEG || angle_deg > WAIST_YAW_MAX_DEG)
-    {
-      ROS_WARN_THROTTLE(2.0,
-                        "[WaistController] Waist joint %zu angle %.2f° exceeds limit [%.0f°, %.0f°], clamping",
-                        i, angle_deg, WAIST_YAW_MIN_DEG, WAIST_YAW_MAX_DEG);
-      angle_deg = std::clamp(angle_deg, WAIST_YAW_MIN_DEG, WAIST_YAW_MAX_DEG);
-    }
-    target_q(i) = angle_deg * M_PI / 180.0;
-  }
-  return true;
-}
-
 void WaistController::enableWaistControlCallback(const std_msgs::Bool::ConstPtr& msg)
 {
-  const bool enable = msg->data;
-  std::uint64_t owner_epoch = 0;
-  {
-    std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-    if (offline_action_input_active_.load(std::memory_order_relaxed))
-    {
-      ROS_DEBUG_THROTTLE(
-          1.0,
-          "[WaistController] Ignore generic waist enable while offline action owns input");
-      return;
-    }
-    owner_epoch = external_input_owner_epoch_.load(std::memory_order_acquire);
-  }
-
-  // Do not hold the input-owner mutex while asking the controller manager;
-  // manager callbacks can synchronously enter MoRE and transfer ownership.
-  std::function<bool()> external_command_buffer_callback;
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    external_command_buffer_callback = external_command_buffer_callback_;
-  }
-  const bool should_buffer =
-      enable && external_command_buffer_callback && external_command_buffer_callback();
-
-  std::lock_guard<std::mutex> input_lock(input_owner_mutex_);
-  if (offline_action_input_active_.load(std::memory_order_relaxed) ||
-      external_input_owner_epoch_.load(std::memory_order_acquire) != owner_epoch)
-  {
-    ROS_DEBUG_THROTTLE(
-        1.0,
-        "[WaistController] Ignore generic waist enable after input ownership changed");
-    return;
-  }
-
-  if (should_buffer)
-  {
-    buffered_waist_enable_ = true;
-    ROS_DEBUG_THROTTLE(1.0, "[WaistController] Buffer waist external control enable until manipulation controller is active");
-    return;
-  }
+  bool enable = msg->data;
   
   if (enable != waist_control_enabled_)
   {

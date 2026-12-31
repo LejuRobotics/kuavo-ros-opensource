@@ -61,13 +61,7 @@ MRT_ROS_Interface::~MRT_ROS_Interface() {
 /******************************************************************************************************/
 void MRT_ROS_Interface::resetMpcNode(const TargetTrajectories& initTargetTrajectories) {
   auto initCopy = initTargetTrajectories;
-  uint64_t generation = 0;
-  {
-    // 先记下这一次重置。回调线程可能在服务返回前就收到策略，不能靠计数瞬间变成 0 来判断。
-    std::lock_guard<std::mutex> lock(policyCountMutex_);
-    generation = ++resetRequestedGeneration_;
-  }
-  std::thread([this, initCopy, generation]() mutable {
+  std::thread([this, initCopy]() mutable {
     this->reset();
 
     ocs2_msgs::reset resetSrv;
@@ -78,37 +72,9 @@ void MRT_ROS_Interface::resetMpcNode(const TargetTrajectories& initTargetTraject
       ROS_ERROR_STREAM("Failed to call service to reset MPC, retrying...");
     }
 
-    bool reset_done = false;
-    for (int attempt = 1; attempt <= 3 && ::ros::ok(); ++attempt) {
-      {
-        std::lock_guard<std::mutex> lock(policyCountMutex_);
-        if (generation != resetRequestedGeneration_)
-          return;
-      }
-      if (attempt > 1)
-        ROS_ERROR_STREAM("MPC reset service failed, retry " << attempt << "/3.");
-      const bool called = mpcResetServiceClient_.call(resetSrv);
-      reset_done = called && static_cast<bool>(resetSrv.response.done);
-      if (reset_done)
-        break;
-      ROS_ERROR_STREAM("MPC reset service did not complete (call=" << (called ? "true" : "false")
-                       << " done=" << (static_cast<bool>(resetSrv.response.done) ? "true" : "false") << ").");
-    }
-    {
-      std::lock_guard<std::mutex> lock(policyCountMutex_);
-      // 更新的重置已经发出时，这一轮不能再宣布完成，也不能清掉新一轮的计数。
-      // 服务失败时不推进完成代号，后续策略不能代替重置成功。
-      if (generation != resetRequestedGeneration_ || !reset_done)
-      {
-        if (generation == resetRequestedGeneration_ && !reset_done)
-          ROS_ERROR_STREAM("MPC reset failed, this generation stays incomplete.");
-        return;
-      }
-      policyReceiveCount_ = 0;
-      policiesSinceReset_ = 0;
-      resetCompletedGeneration_ = generation;
-    }
+    mpcResetServiceClient_.call(resetSrv);
     ROS_INFO_STREAM("MPC node has been reset.");
+    policyReceiveCount_ = 0;
   }).detach();
 }
 
@@ -132,24 +98,8 @@ void MRT_ROS_Interface::pauseResumeMpcNode(bool pause) {
       ROS_INFO_STREAM("MPC node has been resumed.");
     }
     this->reset();
-    std::lock_guard<std::mutex> lock(policyCountMutex_);
     policyReceiveCount_ = 0;
-    policiesSinceReset_ = 0;
   }).detach();
-}
-
-size_t MRT_ROS_Interface::getPolicyReceiveCount() const {
-  std::lock_guard<std::mutex> lock(policyCountMutex_);
-  return policyReceiveCount_;
-}
-
-MRT_ROS_Interface::ResetObservation MRT_ROS_Interface::getResetObservation() const {
-  std::lock_guard<std::mutex> lock(policyCountMutex_);
-  ResetObservation observation;
-  observation.requested = resetRequestedGeneration_;
-  observation.completed = resetCompletedGeneration_;
-  observation.policies_since_reset = policiesSinceReset_;
-  return observation;
 }
 
 /******************************************************************************************************/
@@ -284,9 +234,7 @@ void MRT_ROS_Interface::mpcPolicyCallback(const ocs2_msgs::mpc_flattened_control
   if (pause_flag_)
   {
     ROS_INFO_STREAM("[MRT_ROS_Interface] MPC is paused, skipping policy callback");
-    std::lock_guard<std::mutex> lock(policyCountMutex_);
-    policyReceiveCount_ = 0;
-    policiesSinceReset_ = 0;
+    policyReceiveCount_=0;
     return;
   }
   // read new policy and command from msg
@@ -296,10 +244,7 @@ void MRT_ROS_Interface::mpcPolicyCallback(const ocs2_msgs::mpc_flattened_control
   readPolicyMsg(*msg, *commandPtr, *primalSolutionPtr, *performanceIndicesPtr);
 
   this->moveToBuffer(std::move(commandPtr), std::move(primalSolutionPtr), std::move(performanceIndicesPtr));
-  std::lock_guard<std::mutex> lock(policyCountMutex_);
-  ++policyReceiveCount_;
-  if (resetCompletedGeneration_ != 0 && resetCompletedGeneration_ == resetRequestedGeneration_)
-    ++policiesSinceReset_;
+  policyReceiveCount_++;
 }
 
 /******************************************************************************************************/

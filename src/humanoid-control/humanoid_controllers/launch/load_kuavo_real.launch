@@ -5,17 +5,10 @@
     <env name="ROSCONSOLE_FORMAT" value="[${severity} ][${time:%Y-%m-%d-%H:%M:%S}][${node}]: ${message}"/>
 
     <arg name="vr_remote_control" default="false"/>
-    <!-- 默认关闭，开启后才发布并录制VR链路延迟诊断话题。 -->
-    <arg name="enable_vr_latency_diagnostics" default="false"/>
-    <arg name="enable_vr_transform_diagnostics" default="false"/>
-    <arg name="ik_solution_timeout_s" default="0.2"/>
     <arg name="robot_type"         default="2"/>
     <arg name="rviz"                default="false" />
     <arg name="multiplot"          default="false"/>
     <arg name="robot_version"      default="$(optenv ROBOT_VERSION 40)"/>
-    <arg name="rosbag_topic_config" default="$(find humanoid_controllers)/config/log_topics.yaml"/>
-    <arg name="vr_latency_rosbag_topic_config" default="$(find humanoid_controllers)/config/log_topics_vr_latency.yaml"/>
-    <param name="/enable_vr_latency_diagnostics" value="$(arg enable_vr_latency_diagnostics)" type="bool"/>
     <!-- load the robot version manager -->
     <include file="$(find humanoid_controllers)/launch/robot_version_manager.launch">
       <arg name="robot_version" value="$(arg robot_version)"/>
@@ -23,7 +16,7 @@
     </include>
 
     <arg name="use_external_mpc"   default="true"/>
-    <arg name="wbc_frequency"      default="1000"/>
+    <arg name="wbc_frequency"      default="500"/>
     <arg name="sensor_frequency"   default="1000"/>
     <arg name="use_joystick"       default="true"/>
     <arg name="with_estimation"    default="true"/>
@@ -37,33 +30,13 @@
     <arg name="use_estimator_contact"   default="false"/>
     <arg name="only_half_up_body" default="false"/>
     <arg name="stand_up_protect" default="true"/>
-    <arg name="use_sit_init" default="false" doc="If true, robot will move to sit pose instead of squat pose on startup"/>
-    <!-- 是否启用 rosbag 录制 -->
-    <arg name="record_bag" default="true" doc="If true, start rosbag recording nodelet"/>
     <arg name="redundant_imu" default="false"/>
     <arg name="joint_protect_enable" default="false" />
     <arg name="cmd_truncation_enable" default="false" />
     <arg name="leg_disable_mode" default="true" doc="If true, when any leg joint fails, all leg joints (1-12) will be disabled" />
-    <arg name="lejuclaw_high_freq_switch" default="false" doc="Use high-frequency continuous claw control by default; a live /quest_joystick_data stream also enables it." />
-    <arg name="lejuclaw_vr_stream_timeout_ms" default="1000" doc="Timeout in ms before the Quest joystick stream is considered inactive." />
     <arg name="ruiwo_cxx_sdk" default="true"/>
-    <arg name="arm_move_spd"      default="2.0"/>
+    <arg name="arm_move_spd"      default="1.2"/>
     <arg name="waist_move_spd"      default="1.8"/>
-    <!-- SG100 optional command filter parameter. -->
-    <arg name="sg100_cmd_filter_alpha" default="0.2"/>
-    <!-- 位置模式 PID。驱动先读这些参数，缺省才用代码里的同一组值。 -->
-    <arg name="sg100_test_profile" default="false" />
-    <arg name="sg100_left_port" default="$(eval '/dev/lefthand' if arg('sg100_test_profile') else '/dev/LJ485A')" />
-    <arg name="sg100_right_port" default="$(eval '/dev/righthand' if arg('sg100_test_profile') else '/dev/LJ485B')" />
-    <arg name="sg100_baudrate" default="1000000" />
-    <arg name="sg100_startup_grip" default="$(eval not arg('sg100_test_profile'))" />
-    <arg name="sg100_output_limit_units" default="$(eval 'sdk' if arg('sg100_test_profile') else 'normalized')" />
-    <arg name="sg100_init_retry" default="true" />
-    <arg name="sg100_init_retry_interval" default="5.0" />
-    <arg name="sg100_kp" default="10.0"/>
-    <arg name="sg100_ki" default="0.0"/>
-    <arg name="sg100_kd" default="$(eval '0.2' if arg('sg100_test_profile') else '0.02')"/>
-    <arg name="sg100_output_limit" default="$(eval '0.6' if arg('sg100_test_profile') else '0.5')"/>
 
     <!-- 如需使用手柄搬箱子和走楼梯，需要设置为 false -->
     <arg name="joy_execute_action" default="true"/>
@@ -79,28 +52,18 @@
     <arg name="with_coredump" value="" unless="$(arg coredump)"/>
     <arg name="with_ik" default="true"/>
     <arg name="with_mm_ik" default="true"/>
-    <!-- 电源板/电池/灯带检测仅在 5 代(major==5)与轮臂(major==6)机型启动；
-         ROBAN(1X)与 4 代双足(4X)不启动这三项检测。 -->
-    <arg name="with_led" default="$(eval (arg('robot_version') // 10) % 10 in (5, 6))"/>
+    <arg name="with_led" default="true"/>
     <arg name="led_for_state" default="true" doc="是否启动启动状态灯光监控（启动中绿灯闪烁→准备站立绿灯常亮→站立完成白灯常亮→跌倒红灯闪烁）"/>
-    <arg name="with_battery" default="$(eval (arg('robot_version') // 10) % 10 in (5, 6))"/>
+    <arg name="with_battery" default="true"/>
     
     <!-- -->
     <arg name="teach_pendant" default="0"/>
-
-    <!-- 启动期 EC 驱动器固件与参数校验 -->
-    <arg name="check_firmware_param" default="false" doc="硬件层启动后对 youda EC 驱动器固件版本与全量参数进行校验，与标准定义 JSON 比对；默认关闭，需要时显式 check_firmware_param:=true"/>
-    <arg name="allow_mismatch" default="false" doc="true=校验不一致时仅告警继续启动；false=严格模式，不一致即中止启动"/>
-
+    
     <!-- RL相关参数 -->
-    <arg name="rl_controllers_config" default="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/rl_controllers.yaml"/>
-    <arg name="rl_param" default="" doc="Legacy fallback; set rl_controllers_config empty to use it"/>
+    <arg name="rl_param"  default="$(find humanoid_controllers)/config/kuavo_v$(arg robot_version)/rl/skw_rl_param.info"/>
     <arg name="network_model_file" default="$(find humanoid_controllers)/model/networks"/>
     <arg name="init_fall_down_state" default="false"/>
     <arg name="is_rl_start" default="false" doc="If true, bypass MPC controller and start directly with the first RL controller from rl_controllers.yaml"/>
-    <!-- #4288: G12 自启腰部深度相机 + depth_inpainter，产出 /camera/depth/depth_history_array -->
-    <arg name="enable_depth_loco_autostart" default="$(eval arg('joystick_type') == 'h12')"
-         doc="Start depth_inpainter and SSH-start waist Orbbec for depth_loco. Default true only for G12 (joystick_type:=h12). Override with true/false."/>
 
     <!-- multiplot -->
     <group if="$(arg multiplot)">
@@ -118,7 +81,6 @@
     <param name="use_joint_filter"     value="$(arg use_joint_filter)"/>
     <param name="network_model_file"   value="$(arg network_model_file)"/>
     <param name="rl_param"             value="$(arg rl_param)"/>
-    <param name="rl_controllers_config" value="$(arg rl_controllers_config)"/>
     <param name="is_rl_start"           value="$(arg is_rl_start)"/>
     <param name="joystick_type"  value="$(arg joystick_type)"/>
     <param name="only_half_up_body"   value="$(arg only_half_up_body)"/>
@@ -138,7 +100,7 @@
     <param name="enable_pull_up_protect" value="true"/>
     <param name="pull_up_force_threshold" value="0.70"/>
     <param name="pull_up_force_threshold_roban" value="0.50"/>
-    <param name="torso_interpolation_max_velocity" value="0.1"/>
+    <param name="torso_interpolation_max_velocity" value="0.06"/>
     <param name="init_fall_down_state" value="$(arg init_fall_down_state)"/>
     <!-- Launch script to collect kuavo-launch information -->
     <node pkg="humanoid_controllers" type="collect_launch_info.sh" name="collect_launch_info" />
@@ -146,8 +108,6 @@
     
     <!-- teach_pendant=1, teach pendant mode -->
     <param name="teach_pendant"  value="$(arg teach_pendant)"/>
-    <param name="check_firmware_param" value="$(arg check_firmware_param)"/>
-    <param name="allow_mismatch"       value="$(arg allow_mismatch)"/>
 
     <param name="arm_move_spd"  value="$(arg arm_move_spd)"/>
     <param name="arm_move_spd_half_up_body" value="$(arg arm_move_spd_half_up_body)"/>
@@ -157,23 +117,6 @@
     <param name="/mpc/schedule/enable" value="false"/>
     <param name="/mpc/schedule/start_time" value="-1.0"/>
     <param name="/timeout_warning_ms" value="20"/>
-
-    <!-- SG100 hand params -->
-    <param name="sg100_startup_grip" value="$(arg sg100_startup_grip)" />
-    <param name="sg100_output_limit_units" value="$(arg sg100_output_limit_units)" />
-    <param name="sg100_init_retry" value="$(arg sg100_init_retry)" />
-    <param name="sg100_init_retry_interval" value="$(arg sg100_init_retry_interval)" />
-    <param name="sg100_left_port" value="$(arg sg100_left_port)" />
-    <param name="sg100_right_port" value="$(arg sg100_right_port)" />
-    <param name="sg100_baudrate" value="$(arg sg100_baudrate)" />
-    <param name="sg100_control_rate" value="100.0" />
-    <param name="sg100_publish_joint_states" value="true" />
-    <param name="sg100_cmd_filter_alpha" value="$(arg sg100_cmd_filter_alpha)" />
-    <param name="sg100_debug_state" value="false" />
-    <param name="sg100_kp" value="$(arg sg100_kp)" type="double" />
-    <param name="sg100_ki" value="$(arg sg100_ki)" type="double" />
-    <param name="sg100_kd" value="$(arg sg100_kd)" type="double" />
-    <param name="sg100_output_limit" value="$(arg sg100_output_limit)" type="double" />
 
     <!-- 自动清理 .ros 文件夹参数 -->
     <!-- 最大日志大小为 34GB，日志大小大于 34GB 时删除日志 -->
@@ -234,20 +177,6 @@
         <param name="cali" value="true" />
     </group>
     
-    <!-- 启动时强制清零，避免沿用上一次 session 的 /use_sit_init 残留导致站姿启动变蹲姿 -->
-    <param name="/use_sit_init" value="false" />
-    <param name="/use_sit_init" value="$(arg use_sit_init)" />
-    <!-- 启动时清零，避免沿用上一次 session 的 ready 导致 HW 抢跑 -->
-    <param name="/hardware_sit_prep_ready" value="false" />
-    <rosparam param="/hardware_prep_joint_pos_deg">[]</rosparam>
-    <rosparam param="/hardware_prep_joint_pos_offset_deg">[]</rosparam>
-    <rosparam param="/hardware_prep_joint_pos_leg_first_deg">[]</rosparam>
-    <rosparam param="/hardware_prep_joint_pos_arm_clear_deg">[]</rosparam>
-    <rosparam param="/hardware_prep_moves">[]</rosparam>
-    <param name="/hardware_prep_two_phase" value="false" />
-    <param name="/hardware_prep_reverse_leg_first" value="false" />
-    <param name="/hardware_prep_reverse_arm_clear" value="false" /> 
-    
     <node pkg="nodelet" type="nodelet" name="nodelet_manager" args="manager" respawn="false" 
        output="screen" required="true" clear_params="true"
        launch-prefix="$(find humanoid_controllers)/scripts/start_node.sh $(arg with_coredump)">
@@ -256,8 +185,6 @@
 
     <param name="hardware/is_ready" value="0"/>
     <param name="hardware/ready_to_start" value="0"/>
-    <param name="lejuclaw_high_freq_switch" value="$(arg lejuclaw_high_freq_switch)"/>
-    <param name="lejuclaw_vr_stream_timeout_ms" value="$(arg lejuclaw_vr_stream_timeout_ms)" type="int"/>
     <node pkg="nodelet" type="nodelet" name="nodelet_controller" args="load HumanoidControllerNodelet nodelet_manager" respawn="false" output="screen" required="true" />
     <node pkg="nodelet" type="nodelet" name="ekf_se" args="load RobotLocalization/EkfNodelet nodelet_manager" respawn="false" output="screen" required="true" launch-prefix="taskset -c 12">
       <rosparam command="load" file="$(find humanoid_estimation)/params/ekf_template.yaml" />
@@ -269,14 +196,7 @@
       <node pkg="nodelet" type="nodelet" name="nodelet_hardware" args="load HardwareNodeletCXX nodelet_manager" respawn="false" output="screen" required="true"  />
     </group>
 
-    <group if="$(arg record_bag)">
-      <include file="$(find humanoid_interface)/launch/rosbag_nodelet.launch">
-        <arg name="topic_config" value="$(eval arg('vr_latency_rosbag_topic_config') if arg('enable_vr_latency_diagnostics') else arg('rosbag_topic_config'))"/>
-      </include>
-    </group>
-
-    <!-- 物理急停桥接：电源板 stop_int 置位即发布 /stop_robot，停控制器/硬件/rosbag -->
-    <node pkg="humanoid_controllers" type="physical_estop_bridge_node.py" name="physical_estop_bridge" output="screen" launch-prefix="$(find humanoid_controllers)/scripts/start_node.sh $(arg with_coredump)"/>
+    <include file="$(find humanoid_interface)/launch/rosbag_nodelet.launch"/>
     <group if="$(arg use_joystick)">
       <group if="$(eval arg('joystick_type') == 'h12')">
 
@@ -340,17 +260,11 @@
 
     <!-- 启动上位机服务节点 -->
     <group if="$(eval arg('robot_version') >= 40)">
-      <node pkg="humanoid_controllers" type="upper_computer_service.py" name="upper_computer_service" output="screen">
-        <param name="autostart_waist_depth_camera" value="$(arg enable_depth_loco_autostart)"/>
-      </node>
+      <node pkg="humanoid_controllers" type="upper_computer_service.py" name="upper_computer_service" output="screen" />
     </group>
 
     <group if="$(arg vr_remote_control)">
-      <include file="$(find noitom_hi5_hand_udp_python)/launch/launch_quest3_ik.launch">
-        <arg name="enable_vr_latency_diagnostics" value="$(arg enable_vr_latency_diagnostics)"/>
-        <arg name="enable_vr_transform_diagnostics" value="$(arg enable_vr_transform_diagnostics)"/>
-        <arg name="ik_solution_timeout_s" value="$(arg ik_solution_timeout_s)"/>
-      </include>
+      <include file="$(find noitom_hi5_hand_udp_python)/launch/launch_quest3_ik.launch"/>
     </group>
 
     <!-- 添加播放音乐参数 -->
@@ -358,9 +272,9 @@
 
     <!-- 音频服务跳过条件：
          1. music == 'disable' 时禁用
-         2. version%100 == 53 时禁用（53/200053/300053/400053/500053，与上位机服务冲突）
+         2. robot_version == 53 时禁用（与上位机服务冲突）
     -->
-    <group if="$(eval arg('music') != 'disable' and int(arg('robot_version')) % 100 != 53)">
+    <group if="$(eval arg('music') != 'disable' and arg('robot_version') != 53)">
         <!-- 设置音频文件路径参数 -->
         <param name="audio_path" value="/home/lab/.config/lejuconfig/music" type="string"/>
 
@@ -370,15 +284,12 @@
 
 
     <group if="$(arg with_ik)">
-      <include file="$(find motion_capture_ik)/launch/ik_node.launch">
-          <arg name="robot_version" value="$(arg robot_version)"/>
-      </include>
+      <include file="$(find motion_capture_ik)/launch/ik_node.launch"/>
     </group>
 
     <group if="$(arg with_mm_ik)">
       <group if="$(eval arg('robot_version') >= 30)">
       <include file="$(find mobile_manipulator_controllers)/launch/mobile_manipulator_controller.launch">
-        <arg name="robot_version" value="$(arg robot_version)"/>
         <arg name="sqp_mpc" value="1"/>
         <arg name="rviz"    value="false"/>
         <arg name="visualize_mm"   value="false"/>
@@ -397,8 +308,6 @@
     <group if="$(arg with_battery)">
       <include file="$(find kuavo_led_controller)/launch/battery_info.launch">
         <arg name="BATTERY" value="enable"/>
-        <!-- 当 LED 同时启用时, 电池信息通过 LED 节点的 _query_battery_hw 服务获取, 避免串口冲突 -->
-        <arg name="backend" value="$(eval 'ros_service' if arg('with_led') else 'serial')" />
       </include>
     </group>
 
@@ -410,130 +319,7 @@
 
     </group>
 
-    <!-- ==================== kuavo_mocap_gmr (Motion Capture GMR) ==================== -->
-    <arg name="with_mocap_gmr" default="false" doc="Enable motion capture GMR"/>
-    <arg name="gmr_use_sim" default="false" doc="Use simulated motion instead of OptiTrack"/>
-    <!-- Common GMR configuration -->
-    <arg name="gmr_robot" default="kuavo_s52" doc="Target robot type for GMR"/>
-    <arg name="gmr_format" default="motive_streaming" doc="Motion format (lafan1, motive_bj, motive_sz)"/>
-    <arg name="gmr_cali_arm_pose_deg" default="75.0" doc="Calibration arm pose angle"/>
-    <arg name="gmr_fps" default="100.0" doc="GMR publishing rate (Hz)"/>
-    <arg name="gmr_enable_viewer" default="false" doc="Enable MuJoCo viewer for GMR"/>
-    <!-- CPU affinity: bind GMR process to specific P-cores (Ultra 7 255H: P-cores 0-5) -->
-    <arg name="gmr_cpu_cores" default="[]" doc="CPU cores to bind GMR process"/>
-    <arg name="pico_gmr_vpn_mode" default="false" doc="Enable VPN session authorization mode (UDP TeleopCommand)"/>
-    <arg name="pico_diagnostic_sync_max_valid_rtt_ms" default="$(eval 200.0 if arg('pico_gmr_vpn_mode') else 20.0)" doc="PICO clock-sync sample RTT limit in ms"/>
-    <arg name="pico_diagnostic_sync_max_valid_residual_ms" default="$(eval 10.0 if arg('pico_gmr_vpn_mode') else 5.0)" doc="PICO clock-sync model residual P95 limit in ms"/>
-    <!-- OptiTrack streaming parameters (when gmr_use_sim=false) -->
-    <arg name="gmr_server_ip" default="192.168.200.160" doc="OptiTrack server IP"/>
-    <arg name="gmr_client_ip" default="192.168.200.117" doc="Client (robot) IP"/>
-    <arg name="gmr_use_multicast" default="false" doc="Use multicast for OptiTrack"/>
-    <!-- Simulation parameters (when gmr_use_sim=true) -->
-    <arg name="gmr_data_file" default="" doc="Path to recorded motion file (.pkl or .bvh), empty for synthetic"/>
-    <arg name="gmr_loop" default="true" doc="Loop motion data"/>
-    <arg name="gmr_human_height" default="1.75" doc="Simulated human height (meters)"/>
-
-    <group if="$(arg with_mocap_gmr)">
-      <!-- Use gmr_streaming.launch for real OptiTrack -->
-      <group unless="$(arg gmr_use_sim)">
-        <include file="$(find kuavo_mocap_gmr)/launch/gmr_streaming.launch">
-          <arg name="server_ip" value="$(arg gmr_server_ip)"/>
-          <arg name="client_ip" value="$(arg gmr_client_ip)"/>
-          <arg name="use_multicast" value="$(arg gmr_use_multicast)"/>
-          <arg name="robot" value="$(arg gmr_robot)"/>
-          <arg name="format" value="$(arg gmr_format)"/>
-          <arg name="cali_arm_pose_deg" value="$(arg gmr_cali_arm_pose_deg)"/>
-          <arg name="fps" value="$(arg gmr_fps)"/>
-          <arg name="enable_viewer" value="$(arg gmr_enable_viewer)"/>
-          <arg name="cpu_cores" value="$(arg gmr_cpu_cores)"/>
-          <arg name="vpn_mode" value="$(arg pico_gmr_vpn_mode)"/>
-        </include>
-      </group>
-      <!-- Use gmr_sim.launch for simulated motion -->
-      <group if="$(arg gmr_use_sim)">
-        <include file="$(find kuavo_mocap_gmr)/launch/gmr_sim.launch">
-          <arg name="robot" value="$(arg gmr_robot)"/>
-          <arg name="format" value="$(arg gmr_format)"/>
-          <arg name="fps" value="$(arg gmr_fps)"/>
-          <arg name="data_file" value="$(arg gmr_data_file)"/>
-          <arg name="loop" value="$(arg gmr_loop)"/>
-          <arg name="human_height" value="$(arg gmr_human_height)"/>
-          <arg name="cali_arm_pose_deg" value="$(arg gmr_cali_arm_pose_deg)"/>
-          <arg name="enable_viewer" value="$(arg gmr_enable_viewer)"/>
-        </include>
-      </group>
-    </group>
-
-    <!-- ==================== kuavo_pico_gmr (PICO Body Tracking GMR) ==================== -->
-    <arg name="with_pico_gmr" default="false" doc="Enable PICO body tracking GMR"/>
-    <arg name="pico_enable_amp_walk" default="true" doc="Enable G12-priority/PICO walking only in AMP controllers"/>
-    <arg name="pico_robot" default="kuavo_s52" doc="Target robot type for PICO GMR (GMR IK only supports kuavo_s52)"/>
-    <arg name="pico_human_height" default="1.75" doc="PICO user human height (meters)"/>
-    <arg name="pico_enable_viewer" default="false" doc="Enable MuJoCo viewer for PICO GMR"/>
-    <arg name="pico_enable_gmr_smoothing" default="true" doc="Enable Gaussian filter smoothing"/>
-    <arg name="pico_gmr_gaussian_sigma" default="1.0" doc="Gaussian kernel sigma"/>
-    <arg name="pico_gmr_velocity_clip" default="20.0" doc="Velocity clipping threshold"/>
-    <arg name="pico_gmr_velocity_deadzone" default="0.05" doc="Velocity deadzone"/>
-    <arg name="pico_enable_dexhand_control" default="true" doc="Enable dexterous hand control in GMR mode (via /pico/joy)"/>
-    <arg name="pico_diagnostic_allow_legacy" default="true" doc="Allow old bare VRData packets"/>
-    <arg name="pico_diagnostic_log_enable" default="false" doc="Write PICO diagnostic JSONL logs"/>
-    <!-- 末端执行器类型: none / qiangnao / qiangnao_touch / jodell / lejuclaw / revo2 -->
-    <arg name="pico_end_effector_type" default="qiangnao" doc="End effector type for PICO GMR dexhand control"/>
-    <!-- 头控参数（GMR 和 Teleop 路径共享） -->
-    <arg name="pico_enable_head_control" default="true" doc="Enable independent head control node"/>
-    <arg name="pico_head_control_mode" default="vr_follow" doc="Head control mode (fixed/auto_track_active/fixed_main_hand/vr_follow)"/>
-    <!-- CPU affinity: bind PICO retarget process to specific P-cores (Ultra 7 255H: P-cores 0-5) -->
-    <arg name="pico_cpu_cores" default="[]" doc="CPU cores to bind PICO retarget process (empty=no binding)"/>
-
-    <group if="$(arg with_pico_gmr)">
-      <!-- 设置末端执行器类型，供 pico_dexhand_control_node.py 读取 -->
-      <param name="/end_effector_type" value="$(arg pico_end_effector_type)"/>
-      <include file="$(find kuavo_pico_gmr)/launch/pico_streaming.launch">
-        <arg name="robot" value="$(arg pico_robot)"/>
-        <arg name="human_height" value="$(arg pico_human_height)"/>
-        <arg name="enable_pico_amp_walk" value="$(arg pico_enable_amp_walk)"/>
-        <arg name="enable_viewer" value="$(arg pico_enable_viewer)"/>
-        <arg name="enable_gmr_smoothing" value="$(arg pico_enable_gmr_smoothing)"/>
-        <arg name="gmr_gaussian_sigma" value="$(arg pico_gmr_gaussian_sigma)"/>
-        <arg name="gmr_velocity_clip" value="$(arg pico_gmr_velocity_clip)"/>
-        <arg name="gmr_velocity_deadzone" value="$(arg pico_gmr_velocity_deadzone)"/>
-        <arg name="enable_dexhand_control" value="$(arg pico_enable_dexhand_control)"/>
-        <arg name="enable_head_control" value="$(arg pico_enable_head_control)"/>
-        <arg name="head_control_mode" value="$(arg pico_head_control_mode)"/>
-        <arg name="cpu_cores" value="$(arg pico_cpu_cores)"/>
-        <arg name="vpn_mode" value="$(arg pico_gmr_vpn_mode)"/>
-        <arg name="diagnostic_allow_legacy" value="$(arg pico_diagnostic_allow_legacy)"/>
-        <arg name="diagnostic_log_enable" value="$(arg pico_diagnostic_log_enable)"/>
-        <arg name="diagnostic_sync_max_valid_rtt_ms" value="$(arg pico_diagnostic_sync_max_valid_rtt_ms)"/>
-        <arg name="diagnostic_sync_max_valid_residual_ms" value="$(arg pico_diagnostic_sync_max_valid_residual_ms)"/>
-      </include>
-    </group>
-
-
-    <!-- #4288 / CHANGELOG: 上下楼梯深度预处理自启（G12 load_kuavo_real 路径） -->
-    <group if="$(arg enable_depth_loco_autostart)">
-      <include file="$(find image_processing)/launch/depth_inpainter.launch"/>
-    </group>
-
     <!-- 启动手臂贝塞尔节点（统一在此处启动，避免与websocket启动冲突） -->
     <include file="$(find humanoid_plan_arm_trajectory)/launch/humanoid_plan_arm_trajectory.launch"/>
 
-    <!-- 握手功能 -->
-    <arg name="with_handshake" default="false" doc="Enable handshake node"/>
-    <group if="$(arg with_handshake)">
-      <include file="$(find kuavo_handshake)/launch/handshake_standalone.launch"/>
-    </group>
-
-    <!-- 头部控制。也可在机器起来后单独 roslaunch noitom_hi5_hand_udp_python head_control_node.launch -->
-    <arg name="with_head_control_node" default="true" doc="启动 head_control_node。PICO 自有头控时关掉"/>
-    <arg name="head_control_mode" default="" doc="留空时头控使用 fixed；可指定 fixed / vr_follow / track_hand。VR 启动仅在当前 fixed 时自动切换"/>
-    <arg name="head_track_target" default="both_hands_midpoint" doc="head_control_mode:=track_hand 时：both_hands_midpoint / left_hand / right_hand / active_hand"/>
-    <group if="$(arg with_head_control_node)">
-      <include file="$(find noitom_hi5_hand_udp_python)/launch/head_control_node.launch">
-        <arg name="head_control_mode" value="$(arg head_control_mode)"/>
-        <arg name="head_track_target" value="$(arg head_track_target)"/>
-      </include>
-    </group>
-
-    <param name="/sg100/test_profile" type="bool" value="$(arg sg100_test_profile)" />
 </launch>

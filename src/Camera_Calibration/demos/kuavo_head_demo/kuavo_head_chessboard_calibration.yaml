@@ -11,15 +11,15 @@ verbose: true
 models:
   - name: camera_to_base
     type: chain
-    frame: $(arg head_camera_frame)
+    frame: head_camera_color_optical_frame
   - name: tag_to_base
     type: chain
     frame: checkerboard_link
 
 # 关节零位偏置（弧度，标量）
 free_params:
-   - zhead_1_joint
-   - zhead_2_joint
+  - zhead_1_joint
+  - zhead_2_joint
 
 # 不标定相机外参（全 false）；若将来要估 camera_base 6DOF，再把对应轴改为 true
 free_frames:
@@ -50,7 +50,8 @@ error_blocks:
     type: outrageous
     param: camera_base
     joint_scale: 0.0
-    position_scale: 0.8
-    rotation_scale: 0.8
+    position_scale: 0.1
+    rotation_scale: 0.1
 
   
+

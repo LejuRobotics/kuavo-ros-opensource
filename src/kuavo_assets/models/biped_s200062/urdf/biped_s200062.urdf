@@ -282,7 +282,7 @@
     name="base_to_joint"
     type="fixed">
     <origin
-      xyz="0.098 0 0.31064321"
+      xyz="0.098 0 0.27064321"
       rpy="0 0 0" />
     <parent
       link="base_link" />
@@ -469,7 +469,7 @@
     name="waist_yaw_joint"
     type="revolute">
     <origin
-      xyz="0 0 0.250"
+      xyz="0 0 0.235"
       rpy="0 0 0" />
     <parent
       link="waist_link" />
@@ -498,7 +498,7 @@
     </inertial>
     <visual>
       <origin
-        xyz="0 0 0"
+        xyz="0 -0.081 0"
         rpy="0 0 0" />
       <geometry>
         <mesh
@@ -515,7 +515,7 @@
     name="zarm_l1_joint"
     type="revolute">
     <origin
-      xyz="0 0.2527 0.227"
+      xyz="0 0.2527 0.242"
       rpy="0 0 0" />
     <parent
       link="waist_yaw_link" />
@@ -896,12 +896,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_f_bar_2_joint" type="revolute">
+  <joint name="l_f_bar_2" type="fixed">
     <origin xyz="0.011329 0 0.0063767" rpy="0 0 0" />
     <parent link="l_f_bar_1" />
     <child link="l_f_bar_2" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="l_f_bar_3">
@@ -934,12 +932,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_f_finger_joint" type="revolute">
+  <joint name="l_f_finger_joint" type="fixed">
     <origin xyz="-0.0081591 0 -0.047301" rpy="0 0 0" />
     <parent link="l_f_bar_3" />
     <child link="l_f_finger" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="l_f_bar_4">
@@ -953,12 +949,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_f_bar_4_joint" type="revolute">
+  <joint name="l_f_bar_4_joint" type="fixed">
     <origin xyz="0.02 0 -0.09" rpy="0 0 0" />
     <parent link="l_twofinger_base" />
     <child link="l_f_bar_4" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="l_b_bar_1">
@@ -991,12 +985,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_b_bar_2_joint" type="revolute">
+  <joint name="l_b_bar_2_joint" type="fixed">
     <origin xyz="-0.011329 0 0.0063767" rpy="0 0 0" />
     <parent link="l_b_bar_1" />
     <child link="l_b_bar_2" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="l_b_bar_3">
@@ -1029,12 +1021,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_b_finger_joint" type="revolute">
+  <joint name="l_b_finger_joint" type="fixed">
     <origin xyz="0.0081591 0 -0.047301" rpy="0 0 0" />
     <parent link="l_b_bar_3" />
     <child link="l_b_finger" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="l_b_bar_4">
@@ -1048,12 +1038,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_b_bar_4_joint" type="revolute">
+  <joint name="l_b_bar_4_joint" type="fixed">
     <origin xyz="-0.02 0 -0.09" rpy="0 0 0" />
     <parent link="l_twofinger_base" />
     <child link="l_b_bar_4" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <!-- Left d405 camera connect (interface link) -->
@@ -1075,7 +1063,7 @@
   </joint>
 
   <!-- Left d405 camera base -->
-  <link name="camera_l_base">
+  <link name="l_d405_camera_base">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
@@ -1086,10 +1074,10 @@
       </material>
     </visual>
   </link>
-  <joint name="l_hand_camera_joint" type="fixed">
+  <joint name="l_d405_camera_base_joint" type="fixed">
     <origin xyz="0.00835 0 -0.021" rpy="0 0 0" />
     <parent link="l_d405_camera_connect" />
-    <child link="camera_l_base" />
+    <child link="l_d405_camera_base" />
   </joint>
 
   <!-- Left d405 camera -->
@@ -1106,7 +1094,7 @@
   </link>
   <joint name="l_camera_joint" type="fixed">
     <origin xyz="0.01085 0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_l_base" />
+    <parent link="l_d405_camera_base" />
     <child link="l_d405_camera" />
   </joint>
   <link
@@ -1127,7 +1115,7 @@
     </inertial>
     <visual>
       <origin
-        xyz="0 0 0"
+        xyz="0 0.081 0"
         rpy="0 0 0" />
       <geometry>
         <mesh
@@ -1144,7 +1132,7 @@
     name="zarm_r1_joint"
     type="revolute">
     <origin
-      xyz="0 -0.2527 0.227"
+      xyz="0 -0.2527 0.242"
       rpy="0 0 0" />
     <parent
       link="waist_yaw_link" />
@@ -1525,12 +1513,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_f_bar_2_joint" type="revolute">
+  <joint name="r_f_bar_2" type="fixed">
     <origin xyz="0.011329 0 0.0063767" rpy="0 0 0" />
     <parent link="r_f_bar_1" />
     <child link="r_f_bar_2" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="r_f_bar_3">
@@ -1563,12 +1549,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_f_finger_joint" type="revolute">
+  <joint name="r_f_finger_joint" type="fixed">
     <origin xyz="-0.0081591 0 -0.047301" rpy="0 0 0" />
     <parent link="r_f_bar_3" />
     <child link="r_f_finger" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="r_f_bar_4">
@@ -1582,12 +1566,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_f_bar_4_joint" type="revolute">
+  <joint name="r_f_bar_4_joint" type="fixed">
     <origin xyz="0.02 0 -0.09" rpy="0 0 0" />
     <parent link="r_twofinger_base" />
     <child link="r_f_bar_4" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="r_b_bar_1">
@@ -1620,12 +1602,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_b_bar_2_joint" type="revolute">
+  <joint name="r_b_bar_2_joint" type="fixed">
     <origin xyz="-0.011329 0 0.0063767" rpy="0 0 0" />
     <parent link="r_b_bar_1" />
     <child link="r_b_bar_2" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="r_b_bar_3">
@@ -1658,12 +1638,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_b_finger_joint" type="revolute">
+  <joint name="r_b_finger_joint" type="fixed">
     <origin xyz="0.0081591 0 -0.047301" rpy="0 0 0" />
     <parent link="r_b_bar_3" />
     <child link="r_b_finger" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <link name="r_b_bar_4">
@@ -1677,12 +1655,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_b_bar_4_joint" type="revolute">
+  <joint name="r_b_bar_4_joint" type="fixed">
     <origin xyz="-0.02 0 -0.09" rpy="0 0 0" />
     <parent link="r_twofinger_base" />
     <child link="r_b_bar_4" />
-    <axis xyz="0 1 0" />
-    <limit lower="-0.698" upper="0.698" effort="5" velocity="5" />
   </joint>
 
   <!-- Right d405 camera connect (interface link) -->
@@ -1704,7 +1680,7 @@
   </joint>
 
   <!-- Right d405 camera base -->
-  <link name="camera_r_base">
+  <link name="r_d405_camera_base">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
@@ -1715,10 +1691,10 @@
       </material>
     </visual>
   </link>
-  <joint name="r_hand_camera_joint" type="fixed">
+  <joint name="r_d405_camera_base_joint" type="fixed">
     <origin xyz="0.00835 0 -0.021" rpy="0 0 0" />
     <parent link="r_d405_camera_connect" />
-    <child link="camera_r_base" />
+    <child link="r_d405_camera_base" />
   </joint>
 
   <!-- Right d405 camera -->
@@ -1735,7 +1711,7 @@
   </link>
   <joint name="r_camera_joint" type="fixed">
     <origin xyz="0.01085 -0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_r_base" />
+    <parent link="r_d405_camera_base" />
     <child link="r_d405_camera" />
   </joint>
   <link
@@ -1756,7 +1732,7 @@
     </inertial>
     <visual>
       <origin
-        xyz="0 0 -0.140473"
+        xyz="0 0 0"
         rpy="0 0 0" />
       <geometry>
         <mesh
@@ -1779,7 +1755,7 @@
     name="zhead_1_joint"
     type="revolute">
     <origin
-      xyz="0 0 0.43935"
+      xyz="0 0 0.3164"
       rpy="0 0 0" />
     <parent
       link="waist_yaw_link" />
@@ -1825,7 +1801,7 @@
     name="zhead_2_joint"
     type="revolute">
     <origin
-      xyz="0 0 0"
+      xyz="0 0 0.13795"
       rpy="0 0 0" />
     <parent
       link="zhead_1_link" />
@@ -1853,9 +1829,9 @@
     </visual>
   </link>
   <joint name="camera_base_joint" type="fixed">
-    <origin xyz="0.099478 0 0.032897" rpy="0 0.3406 0" />
+    <origin xyz="0.099478 0 0.032897" rpy="0 0.35805 0" />
     <parent link="zhead_2_link" />
-    <child link="head_camera_base" />
+    <child link="camera_base" />
   </joint>
   <link name="camera">
     <inertial>
@@ -1866,7 +1842,7 @@
   </link>
   <joint name="camera" type="fixed">
     <origin xyz="0.011715 0.0475 0.014311" rpy="0 0 0" />
-    <parent link="head_camera_base" />
+    <parent link="camera_base" />
     <child link="camera" />
   </joint>
   <link
@@ -1912,46 +1888,4 @@
       link="radar" />
   </joint>
 
-  <link name="camera_l_color_link" />
-  <joint name="camera_l_color_frame" type="fixed">
-    <origin xyz="0.0109 0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_l_base" />
-    <child link="camera_l_color_link" />
-  </joint>
-  <link name="camera_l_depth_link" />
-  <joint name="camera_l_depth_frame" type="fixed">
-    <origin xyz="0.0109 -0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_l_base" />
-    <child link="camera_l_depth_link" />
-  </joint>
-  <link name="cam_l_link" />
-  <joint name="camera_to_realcam_l_frame" type="fixed">
-    <origin xyz="0.0146 0.00 0.021" rpy="0 0 0" />
-    <parent link="camera_l_base" />
-    <child link="cam_l_link" />
-  </joint>
-  <link name="camera_r_color_link" />
-  <joint name="camera_r_color_frame" type="fixed">
-    <origin xyz="0.0109 0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_r_base" />
-    <child link="camera_r_color_link" />
-  </joint>
-  <link name="camera_r_depth_link" />
-  <joint name="camera_r_depth_frame" type="fixed">
-    <origin xyz="0.0109 -0.009 0.021" rpy="0 0 0" />
-    <parent link="camera_r_base" />
-    <child link="camera_r_depth_link" />
-  </joint>
-  <link name="cam_r_link" />
-  <joint name="camera_to_realcam_r_frame" type="fixed">
-    <origin xyz="0.0146 0.00 0.021" rpy="0 0 0" />
-    <parent link="camera_r_base" />
-    <child link="cam_r_link" />
-  </joint>
-  <link name="cam_h_link" />
-  <joint name="camera_to_realcam_h_frame" type="fixed">
-    <origin xyz="0 0 0" rpy="0 0 0" />
-    <parent link="camera" />
-    <child link="cam_h_link" />
-  </joint>
 </robot>
